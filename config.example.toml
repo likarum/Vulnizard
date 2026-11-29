@@ -12,6 +12,8 @@ history_years = 2
 # distros = advisories of Linux distributions; it skips itself while no inventory reports system packages
 # Can also be changed in the UI (Admin → Vulnerability sources), which overrides this file
 sources = ["nvd", "cisa_kev", "epss", "vulnrichment", "distros"]
+# Vulnrichment is read from GitHub: a token in the environment variable GITHUB_TOKEN, when
+# there is one, is sent to GitHub (and nowhere else) to raise its request limit.
 
 [inventory]
 # Preview, not part of the first release: inventory sources (collector, Git file),

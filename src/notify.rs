@@ -372,6 +372,10 @@ fn is_internal_v4(v4: Ipv4Addr) -> bool {
         || o[0] == 0 // "this network" 0.0.0.0/8
         || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // documentation 192.0.2.0/24
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // documentation 198.51.100.0/24
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // documentation 203.0.113.0/24
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast 192.88.99.0/24
         || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
         || o[0] >= 224 // multicast, reserved 240.0.0.0/4, broadcast
 }
@@ -407,9 +411,19 @@ fn is_internal(ip: IpAddr) -> bool {
                 // covers ::1 and :: as well (0.0.0.1 and 0.0.0.0 are internal)
                 return is_internal_v4(v4);
             }
+            // An IPv4 address behind a translator: the local NAT64 prefix
+            // 64:ff9b:1::/48 (any of its /96) and IPv4-translated ::ffff:0:0:0/96
+            if (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) || (s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0) {
+                return true;
+            }
             (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated, still routed inside)
                 || (s[0] & 0xff00) == 0xff00 // multicast ff00::/8
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo 2001::/32
+                || (s[0] == 0x2001 && s[1] == 0xdb8) // documentation 2001:db8::/32
+                || (s[0] & 0xfff0) == 0x3ff0 // documentation 3fff::/20
+                || (s[0] == 0x100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
         }
     }
 }
@@ -419,6 +433,9 @@ pub fn client_for(target: &Target) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy named in the environment would resolve the name itself: the address
+        // checked would no longer be the one reached
+        .no_proxy()
         .user_agent(concat!("vulnizard/", env!("CARGO_PKG_VERSION")));
     if let Some((host, addrs)) = &target.pinned {
         builder = builder.resolve_to_addrs(host, addrs);
@@ -676,6 +693,17 @@ mod tests {
             "http://[fd00::1]/",
             "http://[fe80::1]/",
             "http://[ff02::1]/",
+            "http://192.0.2.1/",
+            "http://198.51.100.7/",
+            "http://203.0.113.9/",
+            "http://192.88.99.1/",
+            "http://[64:ff9b:1::a00:1]/",    // local NAT64 of 10.0.0.1
+            "http://[::ffff:0:10.0.0.1]/",   // IPv4-translated
+            "http://[fec0::1]/",
+            "http://[2001:0:1::1]/",         // Teredo
+            "http://[2001:db8::1]/",
+            "http://[3fff::1]/",
+            "http://[100::1]/",
             "http://user:pass@8.8.8.8/",
             "http://localhost/",
         ] {

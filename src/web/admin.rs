@@ -671,7 +671,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                                 button.small.secondary type="submit" name="action" value="grant_admin" { "Make administrator" }
                             }
                             @if mfa.enrolled() {
-                                button.small.danger type="submit" name="action" value="reset_mfa" title="Removes the second factors of this account and closes its sessions (lost device)" { "Reset two-step sign-in" }
+                                button.small.danger type="submit" name="action" value="reset_mfa" title="Removes the second factors of this account, closes its sessions and revokes its API tokens (lost device)" { "Reset two-step sign-in" }
                             }
                         }
                     }

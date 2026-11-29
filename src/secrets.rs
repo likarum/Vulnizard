@@ -108,6 +108,7 @@ pub fn key_for(db_path: &Path) -> Result<Key> {
     }
     let key = match std::fs::read_to_string(&path) {
         Ok(text) => {
+            warn_if_readable_by_others(&path);
             let bytes = hex::decode(text.trim()).map_err(|_| anyhow!("{} is not a key file", path.display()))?;
             Key::try_from(bytes.as_slice()).map_err(|_| anyhow!("{} is not a key file", path.display()))?
         }
@@ -144,6 +145,27 @@ fn write_key_file(path: &Path, key: &Key) -> std::io::Result<()> {
     }
     let mut file = options.open(path)?;
     writeln!(file, "{}", hex::encode(key))
+}
+
+/// A key file other accounts of the machine can read protects nothing: it is
+/// said in the log (a credential handed by the service manager is its own business)
+fn warn_if_readable_by_others(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let handed = std::env::var_os("CREDENTIALS_DIRECTORY").is_some_and(|dir| path.starts_with(dir));
+        if let Ok(meta) = std::fs::metadata(path) {
+            if !handed && meta.permissions().mode() & 0o077 != 0 {
+                tracing::warn!(
+                    "the key file {} can be read by other accounts (mode {:o}): restrict it to its owner (chmod 600)",
+                    path.display(),
+                    meta.permissions().mode() & 0o777
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]

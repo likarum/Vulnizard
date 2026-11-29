@@ -498,7 +498,8 @@ impl Database {
             return Ok(false);
         }
         let owners: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM memberships WHERE organization_id = ?1 AND role = 'owner'",
+            "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.organization_id = ?1 AND m.role = 'owner' AND u.disabled = 0",
             params![org_id],
             |r| r.get(0),
         )?;
@@ -723,7 +724,8 @@ impl Database {
     /// enrols again if a second factor is required.
     pub fn reset_mfa(&self, user_id: i64) -> Result<()> {
         let tx = self.write_tx()?;
-        for table in ["mfa_totp", "mfa_passkeys", "mfa_recovery_codes", "mfa_pending", "sessions"] {
+        // The tokens too: one made by whoever held the account would outlive the reset
+        for table in ["mfa_totp", "mfa_passkeys", "mfa_recovery_codes", "mfa_pending", "sessions", "api_tokens"] {
             tx.execute(&format!("DELETE FROM {table} WHERE user_id = ?1"), params![user_id])?;
         }
         tx.commit()?;

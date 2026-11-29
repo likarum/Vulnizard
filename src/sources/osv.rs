@@ -182,6 +182,9 @@ fn stored_time(db: &Database, key: &str) -> Result<Option<DateTime<Utc>>> {
     Ok(db.get_metadata(key)?.and_then(|text| DateTime::parse_from_rfc3339(&text).ok()).map(|d| d.with_timezone(&Utc)))
 }
 
+/// Largest entry of a source archive accepted once decompressed
+const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Reads an archive: what each advisory says, and the date of the most
 /// recently changed one
 fn parse_archive(data: &[u8], ecosystem: &str) -> Result<(Advisories, Option<DateTime<Utc>>)> {
@@ -195,7 +198,8 @@ fn parse_archive(data: &[u8], ecosystem: &str) -> Result<(Advisories, Option<Dat
             continue;
         }
         content.clear();
-        if file.read_to_string(&mut content).is_err() {
+        // One advisory is a few kilobytes: an entry that expands far beyond is skipped
+        if (&mut file).take(MAX_ENTRY_BYTES + 1).read_to_string(&mut content).is_err() || content.len() as u64 > MAX_ENTRY_BYTES {
             continue;
         }
         let Ok(advisory) = serde_json::from_str::<OsvVulnerability>(&content) else {

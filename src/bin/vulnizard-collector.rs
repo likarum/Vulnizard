@@ -356,6 +356,8 @@ fn run(cli: &Cli) -> Result<()> {
         .map_err(|_| anyhow!("the token of the inventory source is expected in ${}", cli.token_env))?;
     let response = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        // A redirect would send the inventory to another address
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .post(format!("{}/api/inventory", server.trim_end_matches('/')))
         .bearer_auth(token.trim())

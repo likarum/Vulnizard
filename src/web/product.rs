@@ -1321,7 +1321,8 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
     };
     let at = nonempty(&q.at)
         .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-        .map(|d| d.min(today))
+        // Between a day no history can precede and today: the arithmetic below stays in range
+        .map(|d| d.clamp(NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or(today), today))
         .unwrap_or(today);
     // The window always contains the selected day
     let to = if at < today - Duration::days(days - 1) { at + Duration::days(days / 2).min(today - at) } else { today };

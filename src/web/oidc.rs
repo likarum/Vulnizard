@@ -470,6 +470,14 @@ fn resolve_account(st: &AppState, config: &Provider, identity: &Identity) -> Res
             names.extend(identity.email.as_deref());
         }
         if let Some(id) = db.find_provisioned_account(config.scope, &names).map_err(internal)? {
+            // A disabled account is refused before anything is written about it
+            let disabled: bool = db
+                .conn()
+                .query_row("SELECT disabled FROM users WHERE id = ?1", [id], |r| r.get(0))
+                .map_err(|e| internal(e.into()))?;
+            if disabled {
+                return Err("This account is disabled.".into());
+            }
             db.set_oidc_subject(id, &identity.key).map_err(internal)?;
             found = db.find_oidc_account(&identity.key).map_err(internal)?;
         }
@@ -524,13 +532,15 @@ fn resolve_account(st: &AppState, config: &Provider, identity: &Identity) -> Res
                     }
                 }
                 Scope::Organization(org) => {
-                    // Any role held there, executive included, stands: the default never replaces it
-                    if db.org_role(account.id, org)?.is_none() {
+                    // Any role held there, executive included, stands: the default never replaces
+                    // it. A role recorded there counts even while the account cannot use it (an
+                    // organization requiring a second factor it has not set up hides it).
+                    if db.org_role(account.id, org)?.is_none() && !db.is_direct_member(account.id, config.scope)? {
                         db.set_org_member(org, account.id, role)?;
                     }
                 }
                 Scope::Project(project) => {
-                    if db.project_role(account.id, project)?.is_none() {
+                    if db.project_role(account.id, project)?.is_none() && !db.is_direct_member(account.id, config.scope)? {
                         db.set_project_member(project, account.id, role)?;
                     }
                 }

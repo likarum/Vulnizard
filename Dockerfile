@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Vulnizard: one binary, one SQLite file.
 #   docker build -t vulnizard .
-#   docker run -d --name vulnizard -p 8000:8000 -v vulnizard-data:/data vulnizard
+#   docker run -d --name vulnizard -p 127.0.0.1:8000:8000 -v vulnizard-data:/data vulnizard
+#   (published on this machine only: put a reverse proxy with HTTPS in front to serve others)
 #   docker exec -it vulnizard vulnizard user create admin --admin
 FROM rust:1-bookworm AS build
 WORKDIR /src

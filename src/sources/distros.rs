@@ -18,6 +18,9 @@ const DISTROS: &[(&str, &str, u32)] = &[("Debian", "https://osv-vulnerabilities.
 /// An export larger than this is refused
 const MAX_EXPORT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Largest entry of a source archive accepted once decompressed
+const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+
 pub struct DistrosSource {
     client: reqwest::blocking::Client,
 }
@@ -52,7 +55,8 @@ impl DistrosSource {
                 continue;
             }
             content.clear();
-            if file.read_to_string(&mut content).is_err() {
+            // One advisory is a few kilobytes: an entry that expands far beyond is skipped
+            if (&mut file).take(MAX_ENTRY_BYTES + 1).read_to_string(&mut content).is_err() || content.len() as u64 > MAX_ENTRY_BYTES {
                 continue;
             }
             advisories.extend(parse_record(&content, family, oldest));

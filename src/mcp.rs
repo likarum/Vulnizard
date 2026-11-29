@@ -318,9 +318,13 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
+/// Write tools that remove something or decide on a CVE: a client asks the
+/// person before calling them, where it may call the others by itself
+const DESTRUCTIVE_TOOLS: [&str; 4] = ["set_cve_status", "unsubscribe", "choose_components", "update_application_version"];
+
 fn write_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     let mut t = tool(name, description, properties, required);
-    t["annotations"] = json!({ "readOnlyHint": false, "destructiveHint": false });
+    t["annotations"] = json!({ "readOnlyHint": false, "destructiveHint": DESTRUCTIVE_TOOLS.contains(&name) });
     t
 }
 
@@ -1239,6 +1243,16 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 18);
         assert!(!names.contains(&"subscribe"));
+        // Among the write tools, those that remove something or decide on a CVE say so: a
+        // client asks the person before calling them
+        let hints: Vec<(String, bool)> = write_tool_definitions()
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap().to_string(), t["annotations"]["destructiveHint"].as_bool().unwrap()))
+            .collect();
+        for (name, destructive) in &hints {
+            assert_eq!(*destructive, DESTRUCTIVE_TOOLS.contains(&name.as_str()), "{name}");
+        }
+        assert!(DESTRUCTIVE_TOOLS.iter().all(|d| hints.iter().any(|(name, _)| name == d)));
 
         let refused = handle_line(
             &db,

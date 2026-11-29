@@ -53,6 +53,34 @@ Fixes from the second security audit (0.3.2), continued.
   instance** (#115), inside the writing transaction that ends a synchronization. It is
   read through an index now, and a project holds at most 500 subscriptions.
 
+### Smaller points of the audit (#124)
+
+- `vulnizard log verify` without `--key` no longer answers OK: it says `SIGNER NOT VERIFIED`
+  and ends with status 2, since an export re-signed with any key passed.
+- Behind a reverse proxy that adds its own `X-Forwarded-For` line (HAProxy), the address
+  of a client was read from the line the client sent. An entry of `web.trusted_proxies`
+  that is not an IP address is reported at startup instead of being silently ignored.
+- The default role of an SSO provider no longer replaces a role already recorded; an SSO
+  identity is no longer linked to a disabled provisioned account.
+- An organization keeps an owner who can sign in: disabled accounts no longer count.
+  Removing a member from an organization removes their roles on its projects too.
+- Resetting two-step sign-in revokes the API tokens of the account as well; a sign-in
+  begun with the old password no longer finishes after a password change.
+- The organization page said that requiring a second factor left the rest of an account
+  unaffected, the opposite of what it does since 0.3.0.
+- Notification targets: a proxy named in the environment is no longer used (it resolved
+  the name itself, past the address check), and more reserved ranges are refused (local
+  NAT64, IPv4-translated, site-local, Teredo, documentation).
+- Git inventory: the GitHub kind only accepts `https://github.com/…` (the token of another
+  forge was sent to GitHub), and an unreadable file is no longer quoted in the error.
+- MCP: the tools that remove something or decide on a CVE are announced as destructive, so
+  that a client asks before calling them.
+- A project description is bounded on the server as in the form; an out-of-range date in
+  the History view no longer fails.
+- The command line removes control characters from the text it prints; the collector no
+  longer follows redirects; a key file readable by other accounts is reported; what a
+  source archive expands to is bounded.
+
 ## 0.3.4
 
 Fixes from the second security audit (0.3.2), continued.

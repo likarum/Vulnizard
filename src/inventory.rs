@@ -28,7 +28,9 @@ pub fn parse_inventory(text: &str) -> Result<Vec<Component>> {
             .ok_or_else(|| anyhow!("the inventory has no \"components\" list"))?,
         _ => bail!("the inventory must be a list of components"),
     };
-    serde_json::from_value(list).context("a component of the inventory is invalid (name is required)")
+    // The detail of the error quotes what was read: it is not kept, the file may be
+    // anything a URL answers
+    serde_json::from_value(list).map_err(|_| anyhow!("a component of the inventory is invalid (each is an object with a name)"))
 }
 
 fn parse_cyclonedx(bom: &Value) -> Vec<Component> {
@@ -140,6 +142,11 @@ impl GitSource {
             if !clean(&self.path, 300) {
                 bail!("invalid file path (relative path of the inventory file in the repository)");
             }
+        }
+        // The file of a GitHub repository is read from raw.githubusercontent.com, and the
+        // token goes there: another host under this provider would send it to GitHub
+        if self.provider == "github" && !repository.starts_with("https://github.com/") {
+            bail!("a GitHub repository is written https://github.com/<owner>/<repository>; for another forge, choose its own kind or \"raw file\"");
         }
         if self.token.is_some() && !repository.starts_with("https://") {
             bail!("an access token is only sent over https");
@@ -299,5 +306,14 @@ mod tests {
         }
         assert!(git("svn", "https://example.org/x").validate().is_err());
         assert!(git("forgejo", "ssh://git@example.org/x").validate().is_err());
+        // A GitHub source names github.com: its file is read from raw.githubusercontent.com,
+        // and the token of another forge must not go there
+        assert!(git("github", "https://github.com/me/infra").validate().is_ok());
+        for elsewhere in ["https://ghe.corp.example/me/infra", "https://github.com.evil.example/me/infra", "http://github.com/me/infra"] {
+            assert!(git("github", elsewhere).validate().is_err(), "{elsewhere}");
+        }
+        // What cannot be read as components is not quoted back
+        let refused = parse_inventory(r#"[{"name": 7}, "s3cret-value-of-another-file"]"#).unwrap_err().to_string();
+        assert!(!refused.contains("s3cret") && !refused.contains('7'), "{refused}");
     }
 }

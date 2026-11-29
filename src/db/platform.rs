@@ -513,6 +513,9 @@ impl Database {
             .execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
         self.conn()
             .execute("DELETE FROM api_tokens WHERE user_id = ?1", params![user_id])?;
+        // A sign-in begun with the old password does not finish after the change
+        self.conn()
+            .execute("DELETE FROM mfa_pending WHERE user_id = ?1", params![user_id])?;
         Ok(())
     }
 
@@ -766,8 +769,15 @@ impl Database {
             "DELETE FROM memberships WHERE organization_id = ?1 AND user_id = ?2",
             params![org_id, user_id],
         )?;
+        // Removed from the organization: the roles held on its projects go with it
+        tx.execute(
+            "DELETE FROM project_memberships WHERE user_id = ?2
+             AND project_id IN (SELECT id FROM projects WHERE organization_id = ?1)",
+            params![org_id, user_id],
+        )?;
         let owners: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM memberships WHERE organization_id = ?1 AND role = 'owner'",
+            "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.organization_id = ?1 AND m.role = 'owner' AND u.disabled = 0",
             params![org_id],
             |r| r.get(0),
         )?;
@@ -900,7 +910,8 @@ pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: 
         params![org_id, user_id, role.as_str()],
     )?;
     let owners: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM memberships WHERE organization_id = ?1 AND role = 'owner'",
+        "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.organization_id = ?1 AND m.role = 'owner' AND u.disabled = 0",
         params![org_id],
         |r| r.get(0),
     )?;
