@@ -3,6 +3,41 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+Fixes from the second security audit (0.3.2), continued.
+
+### Changed
+
+- **A password reset by an administrator removes the second factors of the account**
+  (#118), from the administration page and with `vulnizard user passwd`. A passkey signs
+  in by itself: one registered by whoever knew the old password survived the reset. The
+  account signs in with the new password and enrols again if two-step sign-in is required.
+  Changing one's own password in Settings is unchanged.
+- A project owns at most 20 notification destinations (#113). Those it already has stay.
+
+### Fixed
+
+- **A version changed and changed back left its CVEs closed** (#111). An upgrade past the
+  fix closes the CVEs that no longer affect the application; back at the vulnerable
+  version (a rollback, or an inventory that reported a wrong version once), nothing
+  reopened them, and they counted as resolved. An entry closed by a version change is now
+  to review again as soon as its CVE affects the version the application is at, whether
+  the version comes back or the sources are corrected. A CVE a person closed stays closed.
+- **A "not applicable" set by the rescan was copied to an affected version** (#112). When
+  the sources narrow a range, the rescan sets aside the entries that no longer match; an
+  inventory moving one machine of a group to a version that is affected copied that onto
+  the new entry, for good. Only decisions are carried over now, and an entry carried that
+  way by an earlier version comes back to review at the next rescan.
+- **One destination could hold the notifications of everyone** (#113). Sends leave one
+  after the other for all organizations. An e-mail now has 45 seconds in all (a mail
+  server accepting the connection on port 465 and staying silent held the scheduler
+  without limit), and a destination that fails three times in a row is left alone for 15
+  minutes.
+- **One client could keep password sign-in busy for everyone** (#117) by trying a new
+  username each time: nothing counted its attempts across usernames. A client now holds
+  at most 8 of the 36 places where passwords are checked.
+
 ## 0.3.4
 
 Fixes from the second security audit (0.3.2), continued.
