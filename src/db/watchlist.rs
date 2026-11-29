@@ -1040,11 +1040,12 @@ impl Database {
         match vendor {
             Some(v) => {
                 // The NVD often names a vendor `<name>_project` (sudo_project)
-                sql.push_str("name_key(vendor) IN (?2, ?2 || 'project') AND (name_key(product) = ?1 OR name_variant(product, ?3))");
+                sql.push_str("vendor_key IN (?2, ?2 || 'project') AND (product_key = ?1 OR name_variant(product, ?3))");
                 params_vec.push(Box::new(versions::name_key(v)));
                 params_vec.push(Box::new(product.to_string()));
             }
-            None => sql.push_str("name_key(product) = ?1"),
+            // The stored key, served by an index (`db::keys`)
+            None => sql.push_str("product_key = ?1"),
         }
 
         let mut stmt = self.conn().prepare(&sql)?;

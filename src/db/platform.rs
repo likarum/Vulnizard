@@ -914,8 +914,31 @@ pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: 
 // Subscriptions & notifications
 // ==========================================
 
+/// Subscriptions a project may hold
+pub const MAX_PROJECT_SUBSCRIPTIONS: i64 = 500;
+
+/// Projects subscribed to a vendor or product a CVE (`?1`) affects. Read from
+/// the products of the CVE to the subscriptions naming their vendor, in that
+/// order (`CROSS JOIN` holds it): a few index lookups, whatever the number of
+/// subscriptions of the instance.
+pub const SUBSCRIBED_PROJECTS: &str = "SELECT DISTINCT s.project_id
+     FROM affected_products_normalized ap
+     CROSS JOIN subscriptions s ON s.vendor = ap.vendor AND (s.product = '' OR s.product = ap.product)
+     WHERE ap.cve_id = ?1";
+
 impl Database {
     pub fn subscribe(&self, project_id: i64, vendor: &str, product: &str) -> Result<()> {
+        let (held, already): (i64, bool) = self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(MAX(vendor = ?2 AND product = ?3), 0) FROM subscriptions WHERE project_id = ?1",
+            params![project_id, vendor, product],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !already && held >= MAX_PROJECT_SUBSCRIPTIONS {
+            return Err(super::watchlist::UserFacing(format!(
+                "A project holds at most {MAX_PROJECT_SUBSCRIPTIONS} subscriptions: remove some, or subscribe to a vendor instead of each of its products."
+            ))
+            .into());
+        }
         self.conn().execute(
             "INSERT OR IGNORE INTO subscriptions (project_id, vendor, product) VALUES (?1, ?2, ?3)",
             params![project_id, vendor, product],
@@ -1052,12 +1075,7 @@ impl Database {
                  FROM cve_changes ch LEFT JOIN cves c ON c.cve_id = ch.cve_id
                  WHERE ch.id > ?1 AND ch.id <= ?2 ORDER BY ch.id",
             )?;
-            let mut projects = tx.prepare(
-                "SELECT DISTINCT s.project_id FROM subscriptions s
-                 JOIN affected_products_normalized ap
-                   ON ap.vendor = s.vendor AND (s.product = '' OR ap.product = s.product)
-                 WHERE ap.cve_id = ?1",
-            )?;
+            let mut projects = tx.prepare(SUBSCRIBED_PROJECTS)?;
             let mut upsert_report = tx.prepare(
                 "INSERT INTO reports (project_id, day) VALUES (?1, ?2)
                  ON CONFLICT(project_id, day) DO UPDATE SET day = excluded.day RETURNING id",

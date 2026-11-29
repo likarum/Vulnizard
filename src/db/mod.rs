@@ -13,6 +13,7 @@ mod distro;
 mod executive;
 mod inventory;
 mod invitations;
+mod keys;
 mod lifecycle;
 mod mfa;
 mod osv;
@@ -694,6 +695,12 @@ impl Database {
             self.migrate_acceptance_expiry()?;
         }
 
+        // Migration -> v34: stored keys and indexes for what every synchronization matches
+        if schema_version < 34 {
+            tracing::info!("Upgrading database schema to v34 (indexed product keys; a large database takes a moment)");
+            self.migrate_match_keys()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -774,7 +781,7 @@ impl Database {
 
             for product in products {
                 self.conn.execute(
-                    "INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included, product_key, vendor_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, name_key(?3), name_key(?2))",
                     params![cve_id, product.vendor, product.product, product.version, product.version_start, product.version_end, product.cpe, product.version_start_excluded, product.version_end_included],
                 )?;
                 count += 1;
@@ -848,6 +855,7 @@ impl Database {
         self.migrate_executive()?;
         self.migrate_tracked_event()?;
         self.migrate_acceptance_expiry()?;
+        self.migrate_match_keys()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -994,8 +1002,8 @@ impl Database {
             for product in incoming_products {
                 self.conn.execute(
                     r#"
-                    INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included, product_key, vendor_key)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, name_key(?3), name_key(?2))
                     "#,
                     params![
                         cve.cve_id,
@@ -1529,8 +1537,8 @@ impl Database {
                 for product in &products {
                     self.conn.execute(
                         r#"
-                        INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                        INSERT INTO affected_products_normalized (cve_id, vendor, product, version, version_start, version_end, cpe, start_excluded, end_included, product_key, vendor_key)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, name_key(?3), name_key(?2))
                         "#,
                         params![
                             cve_id,
@@ -1776,14 +1784,14 @@ mod tests {
     fn test_database_initialization() {
         let (db, _temp_dir) = create_test_db();
 
-        // Check schema version is 33
+        // Check schema version is 34
         let version: String = db.conn.query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
             [],
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "33");
+        assert_eq!(version, "34");
     }
 
     #[test]
