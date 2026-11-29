@@ -806,7 +806,10 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
             let (account, _) = db
                 .get_credentials(&username)?
                 .ok_or_else(|| anyhow::anyhow!("No web account named '{}'", username))?;
-            db.set_password(account.id, &auth::hash_password(&read_password(password_stdin, &account.username)?)?)?;
+            if db.reset_password(account.id, &auth::hash_password(&read_password(password_stdin, &account.username)?)?)? {
+                db.log_security_event(&db::Actor::system("cli"), Some(account.id), "mfa_reset", Some("with the password reset"))?;
+                println!("Two-step sign-in reset for '{}': the passkeys and codes of the account are removed", account.username);
+            }
             println!("Password updated for '{}'", account.username);
         }
         UserAction::ResetMfa { username } => {

@@ -119,7 +119,10 @@ organization, which administrators can open from the UI.
 Security defaults: the server listens on loopback only, self-registration is
 off (`web.allow_registration`), webhooks cannot target private addresses
 (`web.allow_private_webhooks`), logins are throttled per username, and changing
-a password revokes sessions and API tokens.
+a password revokes sessions and API tokens. A password reset by an administrator
+(or `vulnizard user passwd`) also removes the second factors of the account: a
+passkey signs in by itself, so one registered by whoever knew the old password
+would otherwise survive the reset.
 
 Behind a reverse proxy with HTTPS, set `web.secure_cookies = true` and
 `web.base_url`; the proxy must forward the original `Host` header.
