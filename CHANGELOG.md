@@ -3,6 +3,27 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+Fixes from the second security audit (0.3.2), continued.
+
+### Security
+
+- **The tracked CVEs of a project were read whole before one page was answered** (#109).
+  `GET /api/organizations/{org}/projects/{project}/watchlist` and MCP `list_watchlist`
+  loaded every entry with its description, then kept a page: on a project of 200,000
+  entries one request by a reader cost about 1 GB of memory, and a few at once could
+  exhaust the machine. The page is now cut by the database (0.1 s and a few megabytes on
+  the same project). MCP `list_watchlist` over several projects lists the most recent
+  entries first, all projects together.
+- **The figures and the organization page loaded the whole decision history** (#110, in
+  part). The Overview, `/api/summary`, MCP `get_summary` and the integrity check of the
+  organization page read every event of the history into memory at each view: with a
+  million events, 1 to 2.7 GB per view. The figures are now counted from one short line
+  per entry answered by the database, and the chain is followed one event at a time: a few
+  megabytes whatever the history. The History, Overdue and Audit views, and MCP
+  `get_evolution`, `get_state_at` and `get_audit_log`, still read the history whole.
+
 ## 0.3.3
 
 Fixes from the second security audit (0.3.2).
