@@ -284,6 +284,14 @@ pub const CVE_SOURCES: [(&str, &str); 8] = [
     ("nuclei", "Nuclei templates"),
 ];
 
+/// Sources whose condition an index of `cves` serves; listing the others
+/// reads the table (see `list_cves`)
+const INDEXED_SOURCES: [&str; 3] = ["nvd", "cisa_kev", "epss"];
+
+fn source_reads_the_table(source: &str) -> bool {
+    !INDEXED_SOURCES.contains(&source)
+}
+
 /// SQL condition selecting the CVEs a source has data on. Which source wrote
 /// what is not recorded: it is told from the fields only that source fills.
 /// `table` prefixes the columns of `cves` ("c." or "cves.").
@@ -1329,6 +1337,11 @@ impl Database {
         }
         if let Some(source) = &filter.source {
             let condition = source_condition(source, "c.").ok_or_else(|| anyhow::Error::new(super::watchlist::UserFacing(unknown_source(source))))?;
+            // No index serves these: a source with few CVEs makes the whole
+            // table be read. As rare at once as keyword searches.
+            if source_reads_the_table(source) && _keyword_slot.is_none() {
+                _keyword_slot = Some(KeywordSlot::take()?);
+            }
             sql.push_str(" AND ");
             sql.push_str(&condition);
         }
@@ -1675,6 +1688,13 @@ mod tests {
 
         // One or two characters would match about every description
         let db = Database::open_in_memory().unwrap();
+        // Listing a source no index serves is counted like a keyword search; the three
+        // sources read through an index are not, and every source is one or the other
+        for (source, _) in CVE_SOURCES {
+            assert_eq!(source_reads_the_table(source), !["nvd", "cisa_kev", "epss"].contains(&source), "{source}");
+            assert!(source_condition(source, "c.").is_some());
+            assert!(db.list_cves(&CveFilter { source: Some(source.into()), ..Default::default() }, 10, 0).is_ok(), "{source}");
+        }
         let short = db.list_cves(&CveFilter { search: Some("ab".into()), ..Default::default() }, 10, 0).err().unwrap();
         assert!(short.is::<crate::db::watchlist::UserFacing>());
         // An identifier prefix is served by the index, whatever its length

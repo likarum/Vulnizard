@@ -27,6 +27,8 @@ use crate::rbac::{Permission, Role};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const PAGE_SIZE: i64 = 20;
+/// Deepest page of the CVE, vendor and weakness lists, as on the web
+const MAX_PAGE: i64 = 500;
 
 /// On whose behalf the tools run
 pub enum Caller {
@@ -597,8 +599,9 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     opt_str(args, key).ok_or_else(|| anyhow!("missing required argument '{key}'"))
 }
 
+/// Pages go as deep as on the web and no deeper: a far page is a long scan
 fn offset(args: &Value, size: i64) -> i64 {
-    (args.get("page").and_then(Value::as_i64).unwrap_or(1).clamp(1, 100_000) - 1) * size
+    (args.get("page").and_then(Value::as_i64).unwrap_or(1).clamp(1, MAX_PAGE) - 1) * size
 }
 
 impl Mcp<'_> {
@@ -1097,6 +1100,14 @@ mod tests {
             r["result"]["isError"].as_bool().unwrap(),
             r["result"]["content"][0]["text"].as_str().unwrap().to_string(),
         )
+    }
+
+    #[test]
+    fn pages_go_no_deeper_than_on_the_web() {
+        assert_eq!(offset(&json!({}), PAGE_SIZE), 0);
+        assert_eq!(offset(&json!({ "page": 3 }), PAGE_SIZE), 2 * PAGE_SIZE);
+        assert_eq!(offset(&json!({ "page": 100_000 }), PAGE_SIZE), (MAX_PAGE - 1) * PAGE_SIZE);
+        assert_eq!(offset(&json!({ "page": -4 }), 50), 0);
     }
 
     #[test]
