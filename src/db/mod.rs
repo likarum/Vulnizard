@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+mod acceptance;
 mod access;
 mod admin_ops;
 mod deadlines;
@@ -22,6 +23,7 @@ mod setup;
 mod sso;
 mod tracked;
 mod trail;
+pub use acceptance::*;
 pub use access::*;
 pub use destinations::*;
 pub use distro::*;
@@ -686,6 +688,12 @@ impl Database {
             self.migrate_tracked_event()?;
         }
 
+        // Migration -> v33: a risk may be accepted until a day
+        if schema_version < 33 {
+            tracing::info!("Upgrading database schema to v33 (expiry of accepted risks)");
+            self.migrate_acceptance_expiry()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -839,6 +847,7 @@ impl Database {
         self.migrate_invitations()?;
         self.migrate_executive()?;
         self.migrate_tracked_event()?;
+        self.migrate_acceptance_expiry()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1767,14 +1776,14 @@ mod tests {
     fn test_database_initialization() {
         let (db, _temp_dir) = create_test_db();
 
-        // Check schema version is 32
+        // Check schema version is 33
         let version: String = db.conn.query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
             [],
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "32");
+        assert_eq!(version, "33");
     }
 
     #[test]

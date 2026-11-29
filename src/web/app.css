@@ -386,9 +386,9 @@ table.fit col.act { width: 124px; }
 table.fit col.actions { width: 190px; }
 table.fit td.actions button, table.fit td.actions .btn { margin-bottom: 4px; white-space: nowrap; }
 table.fit td.actions input[type="text"] { width: 100%; }
-/* Decided: no description, the application takes what is left */
+/* Decided: no description, the application takes what is left. The actions
+   hold the same form as an entry to review (a risk is accepted again). */
 table.decided col.app { width: auto; }
-table.decided col.actions { width: 110px; }
 /* A list of seven or eight columns: the date over its time and narrower
    names at any width, which leaves room to its text. The last resort is for
    it too: under the width it needs to stay readable (see below), it scrolls
@@ -451,7 +451,6 @@ table.dense col.project { width: 10%; }
   table.fit col.version { width: 136px; }
   table.fit col.actions { width: 134px; }
   table.decided col.app { width: auto; }
-  table.decided col.actions { width: 90px; }
   table.fit.dense { min-width: 960px; }
   table.dense col.who { width: 12%; }
   table.dense col.app { width: 13%; }
@@ -714,6 +713,8 @@ details.add p:last-child { margin-bottom: 0; }
 .timetravel .when { margin-bottom: 10px; }
 .timetravel form.row { margin-bottom: 0; }
 .timetravel label { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+/* The day an accepted risk holds until: its word above the date, in a column as narrow as the actions */
+form.row label.until { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .timetravel a.button { text-align: center; }
 
 /* Feature shown but not available in this release */

@@ -166,6 +166,9 @@ pub struct StatusForm {
     status: String,
     #[serde(default)]
     comment: String,
+    /// Last day an accepted risk holds (YYYY-MM-DD); empty: no end
+    #[serde(default)]
+    until: String,
     #[serde(default)]
     back: String,
 }
@@ -189,7 +192,12 @@ pub async fn watchlist_status(
         if comment.is_some_and(|c| c.chars().count() > 500) {
             return Err(AppError::Bad("Comment is too long.".into()));
         }
-        if !db.set_watchlist_status(project.id, entry_id, status, &actor, comment)? {
+        let until = match status {
+            CveStatus::Accepted => crate::db::parse_acceptance_end(&form.until, chrono::Utc::now().date_naive())
+                .map_err(AppError::Bad)?,
+            _ => None,
+        };
+        if !db.set_watchlist_status_until(project.id, entry_id, status, &actor, comment, until)? {
             return Err(AppError::NotFound);
         }
         Ok(redirect(back_or(

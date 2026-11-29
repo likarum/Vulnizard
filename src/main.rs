@@ -353,12 +353,15 @@ enum WatchAction {
         /// Project name (default: "default")
         #[arg(long, default_value = "default")]
         project: String,
-        /// New status: treated, not_applicable, untreated
+        /// New status: treated, accepted, not_applicable, untreated
         #[arg(long)]
         status: String,
         /// Notes
         #[arg(long)]
         notes: Option<String>,
+        /// With `accepted`: last day the acceptance holds (YYYY-MM-DD); the entry then goes back to review
+        #[arg(long)]
+        until: Option<String>,
     },
     /// Show watchlist summary
     Summary {
@@ -1272,7 +1275,7 @@ fn cmd_watch(db: &Database, action: WatchAction) -> Result<()> {
             }
         }
 
-        WatchAction::Status { cve_id, app, project, status, notes } => {
+        WatchAction::Status { cve_id, app, project, status, notes, until } => {
             let app_obj = db.resolve_application(&project, &app, None)?;
             let app_id = app_obj.id.expect("Application must have ID");
 
@@ -1286,8 +1289,19 @@ fn cmd_watch(db: &Database, action: WatchAction) -> Result<()> {
                 return Ok(());
             }
 
-            if db.update_watchlist_status(app_id, &cve_id, cve_status, notes.as_deref())? {
+            let until = match (cve_status, until.as_deref()) {
+                (CveStatus::Accepted, Some(day)) => {
+                    db::parse_acceptance_end(day, chrono::Utc::now().date_naive()).map_err(|e| anyhow::anyhow!(e))?
+                }
+                (_, Some(_)) => anyhow::bail!("--until only goes with --status accepted"),
+                (_, None) => None,
+            };
+
+            if db.update_watchlist_status(app_id, &cve_id, cve_status, notes.as_deref(), until)? {
                 println!("{} marked as '{}' for application '{}'.", cve_id, cve_status, app);
+                if let Some(day) = until {
+                    println!("The acceptance holds until {day}; the entry then goes back to review.");
+                }
             } else {
                 println!("Failed to update status.");
             }

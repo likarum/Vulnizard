@@ -78,6 +78,8 @@ pub struct TriageItem {
     pub detected_at: String,
     /// When the decision in force was taken (`None` while to review)
     pub decided_at: Option<String>,
+    /// Last day an accepted risk holds, when it was accepted until a day
+    pub accepted_until: Option<String>,
     /// Where the entry stands against its remediation deadline today, with
     /// the delays of its organization (see `crate::deadlines`)
     pub deadline: Option<crate::deadlines::Deadline>,
@@ -447,7 +449,8 @@ impl Database {
 const TRIAGE_SELECT: &str = "
     SELECT w.id, w.cve_id, w.status, w.priority, a.name, a.version, o.name, p.name,
            c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), c.description, a.grp, w.version_unknown,
-           w.created_at, CASE WHEN w.status != 'untreated' THEN COALESCE(w.treated_at, w.updated_at) END
+           w.created_at, CASE WHEN w.status != 'untreated' THEN COALESCE(w.treated_at, w.updated_at) END,
+           w.accepted_until
     FROM watchlist_entries w
     JOIN applications a ON a.id = w.app_id
     JOIN projects p ON p.id = a.project_id
@@ -474,6 +477,7 @@ fn triage_row(r: &rusqlite::Row) -> rusqlite::Result<TriageItem> {
         version_unknown: r.get(12)?,
         detected_at: r.get(13)?,
         decided_at: r.get(14)?,
+        accepted_until: r.get(15)?,
         deadline: None,
     })
 }

@@ -17,6 +17,8 @@ pub const EVENT_TYPES: &[(&str, &str)] = &[
     ("service", "New probable service discovered"),
     // Not a CVE change either: a CVE that starts to affect a tracked application
     ("tracked", "New CVE on a tracked application"),
+    // An accepted risk that reaches the day it was accepted until
+    ("acceptance", "Accepted risk expiring or expired"),
 ];
 
 /// Tracked state of a CVE at a given time.

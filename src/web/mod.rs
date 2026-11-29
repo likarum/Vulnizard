@@ -1292,6 +1292,25 @@ mod tests {
         let audit = app.get("/product/acme/infra?view=audit", Some(&viewer)).await.body;
         assert!(audit.contains("behind VPN") && audit.contains("<strong>editor</strong>"));
         assert!(app.get("/product?view=history", Some(&viewer)).await.body.contains("behind VPN"));
+        // A risk is accepted until a day to come; accepted again, the day changes and shows
+        let decided = "/product/acme/infra?view=vulnerabilities&show=handled";
+        let handled = app.get(decided, Some(&editor)).await.body;
+        assert!(handled.contains("Accept again…") && handled.contains("name=\"until\"") && !handled.contains(">until 2"));
+        assert!(!app.get(decided, Some(&viewer)).await.body.contains("name=\"until\""));
+        for refused in ["2000-01-01", "soon"] {
+            let body = format!("status=accepted&comment=still+behind+VPN&until={refused}");
+            assert_eq!(app.post(&triage, Some(&editor), &body).await.status, StatusCode::BAD_REQUEST);
+        }
+        let later = (chrono::Utc::now().date_naive() + chrono::Duration::days(90)).to_string();
+        let body = format!("status=accepted&comment=still+behind+VPN&until={later}");
+        assert_eq!(app.post(&triage, Some(&editor), &body).await.status, StatusCode::SEE_OTHER);
+        let handled = app.get(decided, Some(&viewer)).await.body;
+        assert!(handled.contains(&format!("until {later}")));
+        let audit = app.get("/product/acme/infra?view=audit", Some(&viewer)).await.body;
+        assert!(audit.contains(&format!("still behind VPN (until {later})")));
+        // The day of a decision that is not an acceptance is not read
+        assert_eq!(app.post(&triage, Some(&editor), "status=treated&until=soon").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post(&triage, Some(&editor), "status=accepted&comment=behind+VPN").await.status, StatusCode::SEE_OTHER);
         // The return page is never an external URL
         let evil = app
             .post(&triage, Some(&editor), "status=untreated&back=https%3A%2F%2Fevil.example%2F")

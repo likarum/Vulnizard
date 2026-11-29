@@ -270,6 +270,7 @@ mod tests {
 
         db.migrate_tracked_event().unwrap();
         assert_eq!(db.schema_version().unwrap(), 32);
+        db.conn().execute("UPDATE metadata SET value = '33' WHERE key = 'schema_version'", []).unwrap();
         assert_eq!(events_of(news), ["created", "kev", "tracked"]);
         assert_eq!(events_of(scores), ["metrics"]);
         assert!(events_of(silent).is_empty());

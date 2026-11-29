@@ -389,7 +389,8 @@ impl Database {
     /// Get watchlist entry by app and CVE
     pub fn get_watchlist_entry(&self, app_id: i64, cve_id: &str) -> Result<Option<WatchlistEntry>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, app_id, cve_id, status, priority, assigned_to, notes, created_at, updated_at, treated_at
+            "SELECT id, app_id, cve_id, status, priority, assigned_to, notes, created_at, updated_at, treated_at,
+                    accepted_until
              FROM watchlist_entries WHERE app_id = ?1 AND cve_id = ?2"
         )?;
 
@@ -407,6 +408,7 @@ impl Database {
                 created_at: row.get(7)?,
                 updated_at: row.get(8)?,
                 treated_at: row.get(9)?,
+                accepted_until: row.get(10)?,
             })
         }).optional()?;
 
@@ -420,6 +422,7 @@ impl Database {
         cve_id: &str,
         status: CveStatus,
         notes: Option<&str>,
+        until: Option<chrono::NaiveDate>,
     ) -> Result<bool> {
         let entry_id: Option<i64> = self
             .conn()
@@ -430,7 +433,7 @@ impl Database {
             )
             .optional()?;
         match entry_id {
-            Some(id) => self.change_entry_status(id, status, &crate::db::Actor::system("cli"), notes),
+            Some(id) => self.decide_entry(id, status, &crate::db::Actor::system("cli"), notes, until),
             None => Ok(false),
         }
     }
@@ -450,7 +453,8 @@ impl Database {
                 a.name as app_name, a.version as app_version,
                 p.name as project_name,
                 COALESCE(o.name, ''),
-                c.cvss_v3_score, c.description, c.kev_known_exploited, w.version_unknown
+                c.cvss_v3_score, c.description, c.kev_known_exploited, w.version_unknown,
+                w.accepted_until
                FROM watchlist_entries w
                JOIN applications a ON w.app_id = a.id
                JOIN projects p ON a.project_id = p.id
@@ -510,6 +514,7 @@ impl Database {
                     created_at: row.get(7)?,
                     updated_at: row.get(8)?,
                     treated_at: row.get(9)?,
+                    accepted_until: row.get(18)?,
                 },
                 app_name: row.get(10)?,
                 app_version: row.get(11)?,
@@ -990,6 +995,7 @@ impl Database {
             created_at: None,
             updated_at: None,
             treated_at: None,
+            accepted_until: None,
         };
 
         let entry_id = self.upsert_watchlist_entry(&entry)?;
