@@ -591,52 +591,106 @@ pub struct Figures {
     pub resolved_avg_days: BySeverity<Option<f64>>,
 }
 
-/// Mean of whole days, to one decimal; `None` of nothing
-fn mean(days: &[i64]) -> Option<f64> {
-    if days.is_empty() {
-        return None;
-    }
-    Some((days.iter().sum::<i64>() as f64 / days.len() as f64 * 10.0).round() / 10.0)
+/// Sum and number of whole days, for their mean
+#[derive(Debug, Clone, Copy, Default)]
+struct Days {
+    sum: i64,
+    count: i64,
 }
 
-/// The executive figures of these entries as of `today`, the averages of
-/// resolution being taken over the `period_days` days ending today (at least
-/// one, at most [`MAX_DAYS`]). The only place they are computed: narrow the
-/// tracks to the scope wanted before calling (`Database::figures` does).
-pub fn figures(tracks: &[EntryTrack], today: NaiveDate, period_days: i64) -> Figures {
-    let period_days = period_days.clamp(1, i64::from(MAX_DAYS));
-    let since = today - Duration::days(period_days - 1);
-    let (mut open, mut overdue) = ([0i64; 5], [0i64; 5]);
-    let mut late: Vec<i64> = Vec::new();
-    let mut took: [Vec<i64>; 5] = Default::default();
-    for track in tracks {
-        let Some(deadline) = track.deadline(today) else { continue };
-        let band = band(track.cvss);
+impl Days {
+    fn add(&mut self, days: i64) {
+        self.sum += days;
+        self.count += 1;
+    }
+
+    /// Mean to one decimal; `None` of nothing
+    fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| (self.sum as f64 / self.count as f64 * 10.0).round() / 10.0)
+    }
+}
+
+/// The executive figures being counted, one entry at a time: what it keeps
+/// does not grow with the number of entries. The only place they are computed.
+pub struct Tally {
+    today: NaiveDate,
+    since: NaiveDate,
+    period_days: i64,
+    open: [i64; 5],
+    overdue: [i64; 5],
+    late: Days,
+    latest: Option<i64>,
+    took: [Days; 5],
+}
+
+impl Tally {
+    /// Figures as of `today`, the averages of resolution being taken over the
+    /// `period_days` days ending today (at least one, at most [`MAX_DAYS`])
+    pub fn new(today: NaiveDate, period_days: i64) -> Self {
+        let period_days = period_days.clamp(1, i64::from(MAX_DAYS));
+        Tally {
+            today,
+            since: today - Duration::days(period_days - 1),
+            period_days,
+            open: [0; 5],
+            overdue: [0; 5],
+            late: Days::default(),
+            latest: None,
+            took: Default::default(),
+        }
+    }
+
+    /// Counts one entry: where it stands against its deadline, the score its
+    /// CVE has today, and the day of the decision in force when it is decided
+    pub fn add(&mut self, deadline: Deadline, cvss: Option<f64>, decided: Option<NaiveDate>) {
+        let band = band(cvss);
         match deadline.resolved_in_days() {
             None => {
-                open[band] += 1;
+                self.open[band] += 1;
                 if deadline.is_overdue() {
-                    overdue[band] += 1;
-                    late.push(deadline.overdue_days());
+                    self.overdue[band] += 1;
+                    self.late.add(deadline.overdue_days());
+                    self.latest = self.latest.max(Some(deadline.overdue_days()));
                 }
             }
             Some(days) => {
-                if track.decided.is_some_and(|on| on >= since && on <= today) {
-                    took[band].push(days);
+                if decided.is_some_and(|on| on >= self.since && on <= self.today) {
+                    self.took[band].add(days);
                 }
             }
         }
     }
-    let every: Vec<i64> = took.iter().flatten().copied().collect();
-    Figures {
-        as_of: today,
-        open: BySeverity::new(open.iter().sum(), open),
-        overdue: BySeverity::new(overdue.iter().sum(), overdue),
-        overdue_days: Lateness { avg: mean(&late), max: late.iter().copied().max() },
-        period_days,
-        resolved: BySeverity::new(every.len() as i64, took.each_ref().map(|days| days.len() as i64)),
-        resolved_avg_days: BySeverity::new(mean(&every), took.each_ref().map(|days| mean(days))),
+
+    pub fn finish(self) -> Figures {
+        let mut every = Days::default();
+        for days in &self.took {
+            every.sum += days.sum;
+            every.count += days.count;
+        }
+        Figures {
+            as_of: self.today,
+            open: BySeverity::new(self.open.iter().sum(), self.open),
+            overdue: BySeverity::new(self.overdue.iter().sum(), self.overdue),
+            overdue_days: Lateness { avg: self.late.mean(), max: self.latest },
+            period_days: self.period_days,
+            resolved: BySeverity::new(every.count, self.took.map(|days| days.count)),
+            resolved_avg_days: BySeverity::new(every.mean(), self.took.map(|days| days.mean())),
+        }
     }
+}
+
+/// The executive figures of these entries as of `today`, from their replayed
+/// history: what `Database::figures` must answer without replaying it (the
+/// tests hold one to the other).
+#[cfg(test)]
+pub fn figures(tracks: &[EntryTrack], today: NaiveDate, period_days: i64) -> Figures {
+    let mut tally = Tally::new(today, period_days);
+    for track in tracks {
+        if let Some(deadline) = track.deadline(today) {
+            tally.add(deadline, track.cvss, track.decided);
+        }
+    }
+    tally.finish()
 }
 
 #[cfg(test)]

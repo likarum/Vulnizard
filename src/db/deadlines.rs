@@ -153,9 +153,80 @@ impl Database {
     ///
     /// The one reading that counts the projects the reader is only executive
     /// of (`Reach::Summary`): the entries counted never leave this function.
+    ///
+    /// The history is not loaded: the database answers one short line per
+    /// entry (its first event, and the last one that says a status), counted
+    /// as it is read. The result is the one `crate::deadlines::tracks` then
+    /// `figures` give on the same events, which a test holds it to.
     pub fn figures(&self, reader: Option<i64>, project_id: Option<i64>, org: Option<&str>, period_days: i64) -> Result<Figures> {
-        let tracks = self.tracks_reaching(reader, project_id, org, super::Reach::Summary)?;
-        Ok(crate::deadlines::figures(&tracks, chrono::Utc::now().date_naive(), period_days))
+        self.figures_as_of(reader, project_id, org, period_days, chrono::Utc::now().date_naive())
+    }
+
+    fn figures_as_of(
+        &self,
+        reader: Option<i64>,
+        project_id: Option<i64>,
+        org: Option<&str>,
+        period_days: i64,
+        today: chrono::NaiveDate,
+    ) -> Result<Figures> {
+        use crate::deadlines::{day_of, Deadline, DeadlineState, Tally};
+        let reach = super::Reach::Summary;
+        let policies = self.deadline_policies()?;
+        let mut tally = Tally::new(today, period_days);
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT o.name, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), first.at, said.status, said.at, g.removed
+             FROM (
+                 SELECT e.entry_id,
+                        MIN(e.id) AS first_id,
+                        -- the last event that says a status: a detection or a decision
+                        MAX(CASE WHEN e.kind != 'removed' AND e.status IS NOT NULL THEN e.id END) AS said_id,
+                        -- whether the entry left with its application: a removal is then its last event
+                        COALESCE(MAX(CASE WHEN e.kind = 'removed' THEN e.id END), 0) = MAX(e.id) AS removed
+                 FROM watchlist_events e
+                 JOIN organizations o ON o.id = e.organization_id
+                 WHERE (?2 IS NULL OR e.project_id = ?2)
+                   AND (?3 IS NULL OR o.name = ?3)
+                   AND (?1 IS NULL
+                        OR EXISTS(SELECT 1 FROM {org_view} a WHERE a.organization_id = o.id AND a.user_id = ?1)
+                        OR EXISTS(SELECT 1 FROM {project_view} pa WHERE pa.project_id = e.project_id AND pa.user_id = ?1))
+                 GROUP BY e.entry_id
+             ) g
+             JOIN watchlist_events first ON first.id = g.first_id
+             JOIN organizations o ON o.id = first.organization_id
+             LEFT JOIN watchlist_events said ON said.id = g.said_id
+             LEFT JOIN cves c ON c.cve_id = first.cve_id",
+            org_view = reach.org_view(),
+            project_view = reach.project_view(),
+        ))?;
+        let mut rows = stmt.query(params![reader, project_id, org])?;
+        while let Some(r) = rows.next()? {
+            let (cvss, kev): (Option<f64>, bool) = (r.get(1)?, r.get::<_, i64>(2)? != 0);
+            let Some(detected) = day_of(r.get_ref(3)?.as_str()?) else { continue };
+            let removed = r.get::<_, i64>(6)? != 0;
+            let status: Option<String> = r.get(4)?;
+            // Day of the decision in force; a decision reopened since is none
+            let decided = match (status.as_deref(), r.get::<_, Option<String>>(5)?) {
+                (Some(status), Some(at)) if status != "untreated" => match day_of(&at) {
+                    Some(day) => Some(day),
+                    None => continue,
+                },
+                _ => None,
+            };
+            let delay_days = policies.of_org(r.get_ref(0)?.as_str()?).days(cvss, kev);
+            let due = detected + chrono::Duration::days(i64::from(delay_days));
+            let state = match decided {
+                Some(on) => DeadlineState::Decided {
+                    took_days: (on - detected).num_days().max(0),
+                    late_days: (on - due).num_days().max(0),
+                },
+                // Removed while to review, or never said to be anything: it stands nowhere
+                None if removed || status.is_none() => continue,
+                None => DeadlineState::Open { days_left: (due - today).num_days() },
+            };
+            tally.add(Deadline { delay_days, detected, due, state }, cvss, decided);
+        }
+        Ok(tally.finish())
     }
 
     /// Gives each entry its deadline as of today (`TriageItem::deadline`),
@@ -491,5 +562,28 @@ mod tests {
         let month = db.figures(Some(alice), Some(elsewhere), None, 30).unwrap();
         assert_eq!((month.resolved.total, month.resolved_avg_days.total, month.resolved_avg_days.critical), (0, None, None));
         assert_eq!(db.figures(Some(alice), Some(elsewhere), None, 90).unwrap().resolved.total, 2);
+
+        // The figures are read without replaying the history: they are the ones the replayed
+        // history gives, for every scope, reader and period, with entries to review, decided,
+        // reopened, removed while decided and removed while to review, under two sets of delays
+        db.delete_application_by_id(infra, apps[0].id.unwrap(), &actor).unwrap();
+        let mut again = Application::new(infra, "widget".into());
+        again.version = Some("2.0".into());
+        again.id = Some(db.create_application(&again).unwrap());
+        db.scan_app_for_cves(&again).unwrap();
+        db.set_watchlist_status(infra, entry(infra, "CVE-2024-8002"), CveStatus::Treated, &actor, None).unwrap();
+        db.conn().execute("UPDATE watchlist_events SET at = datetime(at, '-3 days') WHERE kind = 'detected'", []).unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let mut compared = 0;
+        for reader in [None, Some(alice), Some(bob)] {
+            for (project, org) in [(None, None), (Some(infra), None), (Some(elsewhere), None), (None, Some("acme")), (None, Some("other")), (None, Some("nowhere"))] {
+                for period in [1, 30, 90, 400] {
+                    let replayed = crate::deadlines::figures(&db.tracks_reaching(reader, project, org, crate::db::Reach::Summary).unwrap(), today, period);
+                    assert_eq!(db.figures(reader, project, org, period).unwrap(), replayed, "{reader:?} {project:?} {org:?} {period}");
+                    compared += replayed.open.total + replayed.resolved.total;
+                }
+            }
+        }
+        assert!(compared > 0);
     }
 }

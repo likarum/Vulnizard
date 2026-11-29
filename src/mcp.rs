@@ -689,21 +689,14 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 Some(_) => vec![self.target(args)?.id],
                 None => self.projects()?.into_iter().map(|(id, _, _)| id).collect(),
             };
-            let mut entries = Vec::new();
-            for id in ids {
-                entries.extend(db.list_watchlist_entries(None, Some(id), None, status)?);
-            }
-            // Whatever the case: a name is typed by hand on both sides
-            if let Some(wanted) = opt_str(args, "application") {
-                let wanted = wanted.trim().to_lowercase();
-                entries.retain(|e| e.app_name.to_lowercase() == wanted);
-            }
             let (limit, offset) = page_of(args, 50)?;
             let overdue = args.get("overdue").and_then(Value::as_bool).unwrap_or(false);
+            // The page is cut by the database, whatever the size of the projects
+            let policies = db.deadline_policies()?;
+            let (total, entries) =
+                db.watchlist_page(&ids, status, opt_str(args, "application"), overdue, &policies, limit, offset)?;
             // The start of each description is enough to recognise a CVE in a list; `get_cve` has the rest
-            let entries = crate::deadlines::entries_json(entries, &db.deadline_policies()?, overdue, Some(DESCRIPTION_CHARS));
-            let total = entries.len();
-            let entries: Vec<Value> = entries.into_iter().skip(offset).take(limit).collect();
+            let entries = crate::deadlines::entries_json(entries, &policies, false, Some(DESCRIPTION_CHARS));
             json!({ "total": total, "offset": offset, "limit": limit, "entries": entries })
         }
         "get_summary" => {
