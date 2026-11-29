@@ -690,7 +690,13 @@ pub fn check_credentials(
         return Err(AppError::TooMany);
     }
     let credentials = db.get_credentials(username)?;
-    let _slot = st.login_guard.slot().ok_or(AppError::TooMany)?;
+    // Who asks, whatever the username: one client holds a share of the places only
+    let client = match from {
+        Attempt::Client(address) => format!("client|{address}"),
+        Attempt::KnownDevice(mark) => format!("device|{mark}"),
+        Attempt::Session(user_id) => format!("session|{user_id}"),
+    };
+    let _slot = st.login_guard.slot_for(&client).ok_or(AppError::TooMany)?;
     let account = match credentials {
         Some((account, hash)) => auth::verify_password(password, &hash).then_some(account),
         None => {
