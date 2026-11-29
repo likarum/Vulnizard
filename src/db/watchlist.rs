@@ -304,7 +304,7 @@ impl Database {
         let entries: Vec<(i64, String, String, Option<String>)> = {
             let mut stmt = self.conn().prepare(
                 "SELECT id, cve_id, status, notes FROM watchlist_entries
-                 WHERE app_id = ?1 AND status IN ('untreated', 'not_applicable')",
+                 WHERE app_id = ?1 AND status IN ('untreated', 'not_applicable', 'treated')",
             )?;
             let rows = stmt
                 .query_map(params![app_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -318,29 +318,52 @@ impl Database {
             if status == "untreated" && !matches {
                 self.change_entry_status(entry_id, CveStatus::NotApplicable, &actor, Some(NO_LONGER_MATCHES))?;
                 withdrawn += 1;
-            } else if status == "not_applicable" && matches && notes.as_deref() == Some(NO_LONGER_MATCHES) && self.set_aside_by_rescan(entry_id)? {
+            } else if status == "not_applicable" && matches && self.set_aside_by_rescan(entry_id, notes.as_deref())? {
                 self.change_entry_status(entry_id, CveStatus::Untreated, &actor, Some("matches the application again"))?;
+                back += 1;
+            } else if status == "treated" && matches && self.closed_by_upgrade(entry_id, notes.as_deref())? {
+                // Closed because a version change left the affected versions, and the
+                // sources now say this version is affected: nobody decided it was fixed
+                self.change_entry_status(entry_id, CveStatus::Untreated, &actor, Some(AFFECTED_AGAIN))?;
                 back += 1;
             }
         }
         Ok((withdrawn, back))
     }
 
-    /// Whether the last decision on an entry is the rescan setting it aside
-    /// (and not a person saying it does not apply)
-    fn set_aside_by_rescan(&self, entry_id: i64) -> Result<bool> {
-        let last: Option<(Option<i64>, Option<String>)> = self
+    /// Comment of the last decision on an entry and whether a person took it;
+    /// `None` when no history is kept (project outside an organization)
+    fn last_decision(&self, entry_id: i64) -> Result<Option<(bool, Option<String>)>> {
+        Ok(self
             .conn()
             .query_row(
-                "SELECT user_id, comment FROM watchlist_events WHERE entry_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1",
+                "SELECT user_id IS NOT NULL, comment FROM watchlist_events WHERE entry_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1",
                 params![entry_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
-        Ok(match last {
-            Some((user, comment)) => user.is_none() && comment.as_deref() == Some(NO_LONGER_MATCHES),
-            // No history kept (project outside an organization): the note tells
-            None => true,
+            .optional()?)
+    }
+
+    /// Whether the decision in force on an entry is the rescan setting it
+    /// aside (and not a person saying it does not apply). That decision copied
+    /// to another version of the application by an inventory is the same one.
+    pub(super) fn set_aside_by_rescan(&self, entry_id: i64, notes: Option<&str>) -> Result<bool> {
+        let automatic = |text: Option<&str>| text.is_some_and(|t| t == NO_LONGER_MATCHES || (t.starts_with(CARRIED_OVER) && t.ends_with(NO_LONGER_MATCHES)));
+        Ok(match self.last_decision(entry_id)? {
+            Some((by_a_person, comment)) => !by_a_person && automatic(comment.as_deref()),
+            // No history kept: the note tells
+            None => automatic(notes),
+        })
+    }
+
+    /// Whether the decision in force on an entry is its closing by a version
+    /// change (`rescan_after_upgrade`), whoever changed the version: nobody
+    /// said the CVE was fixed, only that the version had left its range.
+    pub(super) fn closed_by_upgrade(&self, entry_id: i64, notes: Option<&str>) -> Result<bool> {
+        let by_upgrade = |text: Option<&str>| text.is_some_and(|t| t.starts_with(CLOSED_BY_UPGRADE));
+        Ok(match self.last_decision(entry_id)? {
+            Some((_, comment)) => by_upgrade(comment.as_deref()),
+            None => by_upgrade(notes),
         })
     }
 
@@ -822,6 +845,13 @@ pub const PACKAGE_ECOSYSTEMS: [&str; 5] = ["Go", "npm", "PyPI", "crates.io", "Ma
 
 /// Comment of an entry set aside by the rescan: it no longer matches its
 /// application (the sources corrected their data, or the matching changed)
+/// Start of the comment of an entry closed because a version change took the
+/// application out of the affected versions (followed by the version)
+pub const CLOSED_BY_UPGRADE: &str = "no longer affected after upgrade to ";
+/// Comment of an entry closed that way and put back to review
+pub const AFFECTED_AGAIN: &str = "affects the application again at this version";
+/// Start of the comment of a decision copied from another version of the application
+pub const CARRIED_OVER: &str = "decision carried over from version ";
 pub const NO_LONGER_MATCHES: &str = "no longer matches this application at this version, according to the sources";
 
 /// A name needs two letters or digits to be matched against product names:
@@ -1748,6 +1778,63 @@ mod tests {
         // Nothing moves when nothing changed
         db.rescan_all_applications().unwrap();
         assert_eq!(entry("CVE-2025-0001").1, "untreated");
+    }
+
+    #[test]
+    fn a_version_change_there_and_back_puts_the_cve_back_to_review() {
+        let db = Database::open_in_memory().unwrap();
+        let project = project(&db);
+        let alice = crate::db::Actor::user(db.get_user_by_username("alice").unwrap().unwrap().id.unwrap(), "alice");
+        package(&db, "CVE-2025-0101", "npm", "widget", Some(">=0 <2.0.0"));
+        package(&db, "CVE-2025-0102", "npm", "widget", Some(">=0 <2.0.0"));
+        let mut app = Application::new(project, "widget".into());
+        app.ecosystem = Some("npm".into());
+        app.version = Some("1.0.0".into());
+        assert_eq!(db.add_application_scanned(&mut app).unwrap(), 2);
+        let app_id = app.id.unwrap();
+        let entry = |cve: &str| -> (i64, String) {
+            db.conn()
+                .query_row("SELECT id, status FROM watchlist_entries WHERE cve_id = ?1", params![cve], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let last_comment = |cve: &str| -> (String, String) {
+            db.conn()
+                .query_row(
+                    "SELECT actor, comment FROM watchlist_events WHERE cve_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1",
+                    params![cve],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+
+        // Upgraded past the fix: both are closed by the upgrade
+        assert_eq!(db.change_application_version(app_id, "2.0.0", &alice).unwrap(), (0, 2));
+        assert_eq!((entry("CVE-2025-0101").1.as_str(), entry("CVE-2025-0102").1.as_str()), ("treated", "treated"));
+        assert_eq!(last_comment("CVE-2025-0101"), ("alice".to_string(), format!("{CLOSED_BY_UPGRADE}2.0.0")));
+        // A person says the second one really is fixed, whatever the version
+        db.change_entry_status(entry("CVE-2025-0102").0, CveStatus::Untreated, &alice, None).unwrap();
+        db.change_entry_status(entry("CVE-2025-0102").0, CveStatus::Treated, &alice, Some("patched by hand")).unwrap();
+
+        // Rolled back: the one only the upgrade had closed is to review again, under the
+        // name of who changed the version; the decision of a person stays
+        db.change_application_version(app_id, "1.0.0", &alice).unwrap();
+        assert_eq!(entry("CVE-2025-0101").1, "untreated");
+        assert_eq!(last_comment("CVE-2025-0101"), ("alice".to_string(), AFFECTED_AGAIN.to_string()));
+        assert_eq!(entry("CVE-2025-0102").1, "treated");
+        // Nothing moves when nothing changed
+        db.rescan_all_applications().unwrap();
+        assert_eq!((entry("CVE-2025-0101").1.as_str(), entry("CVE-2025-0102").1.as_str()), ("untreated", "treated"));
+
+        // Closed by an upgrade, then the sources say the new version is affected after all:
+        // the rescan puts it back to review
+        db.change_application_version(app_id, "2.0.0", &alice).unwrap();
+        assert_eq!(entry("CVE-2025-0101").1, "treated");
+        package(&db, "CVE-2025-0101", "npm", "widget", Some(">=0 <3.0.0"));
+        db.rescan_all_applications().unwrap();
+        assert_eq!(entry("CVE-2025-0101").1, "untreated");
+        assert_eq!(last_comment("CVE-2025-0101"), ("rescan".to_string(), AFFECTED_AGAIN.to_string()));
+        let org: i64 = db.conn().query_row("SELECT organization_id FROM projects WHERE id = ?1", params![project], |r| r.get(0)).unwrap();
+        assert!(db.check_audit_log(org).unwrap().intact());
     }
 
     #[test]

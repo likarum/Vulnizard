@@ -439,15 +439,28 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
-        let comment = format!(
-            "no longer affected after upgrade to {}",
-            app.version.as_deref().unwrap_or("?")
-        );
+        let comment = format!("{}{}", super::watchlist::CLOSED_BY_UPGRADE, app.version.as_deref().unwrap_or("?"));
         let mut closed = 0;
         for (entry_id, cve_id) in open {
             if !matching.contains(&cve_id) {
                 self.change_entry_status(entry_id, CveStatus::Treated, actor, Some(&comment))?;
                 closed += 1;
+            }
+        }
+        // The other way round: an entry closed by an earlier version change, whose CVE
+        // affects the version the application is now at (a rollback), is to review again
+        let closed_before: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT id, cve_id, notes FROM watchlist_entries WHERE app_id = ?1 AND status = 'treated'")?;
+            let rows = stmt
+                .query_map(params![app_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (entry_id, cve_id, notes) in closed_before {
+            if matching.contains(&cve_id) && self.closed_by_upgrade(entry_id, notes.as_deref())? {
+                self.change_entry_status(entry_id, CveStatus::Untreated, actor, Some(super::watchlist::AFFECTED_AGAIN))?;
             }
         }
         Ok((new_entries, closed))
