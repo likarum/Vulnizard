@@ -3,6 +3,43 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+Fixes from the second security audit (0.3.2).
+
+### Security
+
+- **Bash completion evaluated names read from the database** (#119). The names of
+  applications, projects and CVE ids were handed to `compgen -W`, which expands its word
+  list as the shell does: a name holding `$(…)` ran in the shell of whoever pressed TAB.
+  Only the projects of the command-line `default` user in `./vulnizard.db` were read, and
+  zsh was not affected. Names are now offered as literal words. Generate the script again
+  (`vulnizard completions generate bash`).
+- **Listing the CVEs of a source read the whole table without limit** (#114). Since 0.1.1
+  only a few keyword searches run at once; the `source` filter escaped that limit for the
+  sources no index serves (Vulnrichment, OSV, Exploit-DB, Metasploit, Nuclei), so about a
+  hundred simultaneous requests from any account made every page answer "busy". These
+  lists now take the same few places, and MCP `search_cves`, `list_vendors` and
+  `list_weaknesses` stop at page 500 like the web.
+- The name `expiry`, under which accepted risks go back to review, could be taken as a
+  username, and that account's decisions then read like the automatic process in the
+  audit export (#120). It is reserved, and a test now checks that every name an automatic
+  change is recorded under is.
+- "New probable service" messages reached Slack without escaping, with component names
+  reported by machines: a name could ping `@channel` or carry a disguised link (#123).
+  Every Slack message is now plain text.
+
+### Fixed
+
+- **Review of accepted risks** (#121). A decision taken while the hourly review ran
+  (closed, or accepted for longer) could be overwritten by the expiry; the entry is now
+  read again when it is written. An error on one entry no longer stops the review nor
+  loses the messages about the others.
+- A risk accepted for exactly 14 days was recalled at the next review (#122).
+- **Rescan after a synchronization** (#116, in part). An error on one application stopped
+  the rescan of the following ones, and the new CVEs already found were never notified.
+  Each application is now rescanned on its own.
+
 ## 0.3.2
 
 ### Added
