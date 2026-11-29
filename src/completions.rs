@@ -3,6 +3,20 @@
 pub const BASH_COMPLETION: &str = r#"#!/bin/bash
 # Bash completion for vulnizard
 
+# Candidates read from the database (names of projects and applications, CVE
+# ids) are data: they are never handed to `compgen -W`, which expands its word
+# list as the shell would. Usage: _vulnizard_candidates "$cur" command args...
+_vulnizard_candidates() {
+    local cur="$1" candidate
+    shift
+    COMPREPLY=()
+    while IFS= read -r candidate; do
+        if [[ -n "$candidate" && "$candidate" == "$cur"* ]]; then
+            COMPREPLY+=("$(printf '%q' "$candidate")")
+        fi
+    done < <("$@" 2>/dev/null)
+}
+
 _vulnizard() {
     local cur prev words cword
     if type _init_completion &>/dev/null; then
@@ -51,9 +65,7 @@ _vulnizard() {
     # Complete based on context
     case "$prev" in
         --project)
-            local projects
-            projects=$(vulnizard completions projects 2>/dev/null)
-            COMPREPLY=($(compgen -W "$projects" -- "$cur"))
+            _vulnizard_candidates "$cur" vulnizard completions projects
             return
             ;;
         --app)
@@ -65,13 +77,11 @@ _vulnizard() {
                     break
                 fi
             done
-            local apps
             if [[ -n "$proj" ]]; then
-                apps=$(vulnizard completions apps --project "$proj" 2>/dev/null)
+                _vulnizard_candidates "$cur" vulnizard completions apps --project "$proj"
             else
-                apps=$(vulnizard completions apps 2>/dev/null)
+                _vulnizard_candidates "$cur" vulnizard completions apps
             fi
-            COMPREPLY=($(compgen -W "$apps" -- "$cur"))
             return
             ;;
         --status)
@@ -147,9 +157,7 @@ _vulnizard() {
                     ;;
                 delete)
                     if [[ "$cur" != -* ]]; then
-                        local projects
-                        projects=$(vulnizard completions projects 2>/dev/null)
-                        COMPREPLY=($(compgen -W "$projects" -- "$cur"))
+                        _vulnizard_candidates "$cur" vulnizard completions projects
                     else
                         COMPREPLY=($(compgen -W "--help -h" -- "$cur"))
                     fi
@@ -194,9 +202,7 @@ _vulnizard() {
                         COMPREPLY=($(compgen -W "--app --project --status --notes --until --help -h" -- "$cur"))
                     else
                         # Suggest CVE IDs from watchlist
-                        local cves
-                        cves=$(vulnizard completions cves 2>/dev/null)
-                        COMPREPLY=($(compgen -W "$cves" -- "$cur"))
+                        _vulnizard_candidates "$cur" vulnizard completions cves
                     fi
                     ;;
                 summary)
@@ -515,3 +521,49 @@ _vulnizard() {
 
 _vulnizard "$@"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Names read from the database reach the completion as words, whatever
+    /// they hold: a name made of a command substitution is offered, escaped,
+    /// and nothing of it runs.
+    #[test]
+    fn bash_completion_never_evaluates_a_name_from_the_database() {
+        // No word list built from the database is handed to `compgen -W`
+        for variable in ["$apps", "$projects", "$cves"] {
+            assert!(!BASH_COMPLETION.contains(&format!("compgen -W \"{variable}\"")), "{variable}");
+        }
+        let Ok(bash) = std::process::Command::new("bash").arg("--version").output() else {
+            return; // no bash on this machine: the text check above stands alone
+        };
+        assert!(bash.status.success());
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("ran");
+        let script = dir.path().join("completion.bash");
+        std::fs::write(&script, BASH_COMPLETION).unwrap();
+        // A stand-in for the binary answers the names of two applications,
+        // one of which would create the marker file if it were evaluated
+        let driver = format!(
+            r#"vulnizard() {{ printf '%s\n' 'plain-app' 'x$(touch {marker})' 'y`touch {marker}`' 'two words'; }}
+source {script}
+COMP_WORDS=(vulnizard watch list --app "") COMP_CWORD=4
+_vulnizard
+printf '%s\n' "${{COMPREPLY[@]}}"
+COMP_WORDS=(vulnizard watch list --app pl) COMP_CWORD=4
+_vulnizard
+printf 'prefix:%s\n' "${{COMPREPLY[@]}}""#,
+            marker = marker.display(),
+            script = script.display()
+        );
+        let out = std::process::Command::new("bash").arg("--norc").arg("--noprofile").arg("-c").arg(&driver).output().unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!marker.exists(), "a name from the database was evaluated by the shell");
+        // The four names are offered, the unsafe ones escaped; a prefix narrows them
+        assert!(listed.lines().any(|l| l == "plain-app"), "{listed}");
+        assert!(listed.contains("x\\$\\(touch") && listed.contains("two\\ words"), "{listed}");
+        assert_eq!(listed.lines().filter(|l| l.starts_with("prefix:")).collect::<Vec<_>>(), ["prefix:plain-app"]);
+    }
+}

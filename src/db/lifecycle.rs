@@ -277,9 +277,9 @@ impl Database {
         if current == status.as_str() && current_until == until_day {
             return Ok(true);
         }
-        // Accepted for less than the notice of a reminder: its end alone will tell
+        // Accepted for no longer than the notice of a reminder: its end alone will tell
         let today = chrono::Utc::now().date_naive();
-        let reminded = until.is_some_and(|day| (day - today).num_days() < super::REMINDER_DAYS);
+        let reminded = until.is_some_and(|day| (day - today).num_days() <= super::REMINDER_DAYS);
         tx.execute(
             "UPDATE watchlist_entries
              SET status = ?1, updated_at = datetime('now'), notes = COALESCE(?2, notes),
@@ -295,6 +295,36 @@ impl Database {
             (None, why) => why.map(str::to_string),
         };
         self.log_event(entry_id, "status", Some(status.as_str()), Some(&current), actor, logged.as_deref())?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Puts back to review an accepted risk whose end is before `today`,
+    /// under the name of `actor`. The entry is read again inside the writing
+    /// transaction: one decided otherwise meanwhile, or accepted for longer,
+    /// is left as it is. Returns whether the entry went back to review.
+    pub(super) fn expire_acceptance(&self, entry_id: i64, today: &str, actor: &Actor) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let until: Option<String> = tx
+            .query_row(
+                "SELECT accepted_until FROM watchlist_entries
+                 WHERE id = ?1 AND status = 'accepted' AND accepted_until IS NOT NULL AND accepted_until < ?2",
+                params![entry_id, today],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(until) = until else {
+            return Ok(false);
+        };
+        let comment = format!("risk acceptance expired on {until}");
+        tx.execute(
+            "UPDATE watchlist_entries
+             SET status = 'untreated', updated_at = datetime('now'), notes = ?2, treated_at = NULL,
+                 accepted_until = NULL, expiry_reminded = 0
+             WHERE id = ?1",
+            params![entry_id, comment],
+        )?;
+        self.log_event(entry_id, "status", Some("untreated"), Some("accepted"), actor, Some(&comment))?;
         tx.commit()?;
         Ok(true)
     }

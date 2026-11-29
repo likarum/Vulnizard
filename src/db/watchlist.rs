@@ -247,34 +247,49 @@ impl Database {
         };
         let mut new_entries = Vec::new();
         for id in ids {
-            if let Some(app) = self.get_application(id)? {
-                // Ids only grow: what the scan adds to the application is above the last one it had
-                let last: i64 = self.conn().query_row(
-                    "SELECT COALESCE(MAX(id), 0) FROM watchlist_entries WHERE app_id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )?;
-                match self.scan_app_for_cves(&app).and_then(|(new, _)| Ok((new, self.settle_stale_entries(&app)?))) {
-                    Ok((new, (withdrawn, _))) => {
-                        if new > 0 {
-                            let mut stmt = self
-                                .conn()
-                                .prepare("SELECT id FROM watchlist_entries WHERE app_id = ?1 AND id > ?2 ORDER BY id")?;
-                            let added = stmt
-                                .query_map(params![id, last], |r| r.get::<_, i64>(0))?
-                                .collect::<std::result::Result<Vec<_>, _>>()?;
-                            new_entries.extend(added);
-                        }
-                        if withdrawn > 0 {
-                            tracing::info!("application '{}': {withdrawn} entries no longer match and were set aside", app.name);
-                        }
-                    }
-                    Err(e) if is_refusal(&e) => tracing::warn!("application '{}' skipped: {e}", app.name),
-                    Err(e) => return Err(e),
-                }
+            // One application that fails does not keep the others from being
+            // rescanned, nor what was already found from being returned
+            if let Err(e) = self.rescan_application(id, &mut new_entries) {
+                tracing::error!("application {id} not rescanned: {e:#}");
             }
         }
         Ok(new_entries)
+    }
+
+    /// Rescans one application; the ids of the entries it gained go to `new_entries`
+    fn rescan_application(&self, id: i64, new_entries: &mut Vec<i64>) -> Result<()> {
+        let Some(app) = self.get_application(id)? else {
+            return Ok(());
+        };
+        // Ids only grow: what the scan adds to the application is above the last one it had
+        let last: i64 = self.conn().query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM watchlist_entries WHERE app_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let scanned = self.scan_app_for_cves(&app);
+        // What the scan added is kept whatever happens next
+        if matches!(scanned, Ok((new, _)) if new > 0) {
+            let mut stmt =
+                self.conn().prepare("SELECT id FROM watchlist_entries WHERE app_id = ?1 AND id > ?2 ORDER BY id")?;
+            let added = stmt
+                .query_map(params![id, last], |r| r.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            new_entries.extend(added);
+        }
+        match scanned.and_then(|_| self.settle_stale_entries(&app)) {
+            Ok((withdrawn, _)) => {
+                if withdrawn > 0 {
+                    tracing::info!("application '{}': {withdrawn} entries no longer match and were set aside", app.name);
+                }
+                Ok(())
+            }
+            Err(e) if is_refusal(&e) => {
+                tracing::warn!("application '{}' skipped: {e}", app.name);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Brings the entries of an application in line with what matches it
