@@ -64,6 +64,10 @@ END;
 INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '13');
 "#;
 
+/// Destinations a project may own: each one is a send, one after the other,
+/// at every event of the project
+pub const MAX_PROJECT_DESTINATIONS: usize = 20;
+
 pub const DESTINATION_KINDS: [(&str, &str); 4] = [
     ("email", "Email"),
     ("ntfy", "ntfy topic"),

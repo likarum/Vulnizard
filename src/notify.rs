@@ -224,7 +224,7 @@ pub fn project_event(
         if !n.enabled || !n.events.iter().any(|e| e == kind) {
             continue;
         }
-        let sent = match n.kind.as_str() {
+        let sent = deliver(n.id, || match n.kind.as_str() {
             "webhook" => url_of(&n).and_then(|url| {
                 post_json(config, url, &json!({ "event": kind, "organization": org, "project": project, "title": title, "message": body }))
             }),
@@ -233,7 +233,7 @@ pub fn project_event(
             "ntfy" => url_of(&n).and_then(|url| post_ntfy(config, url, &title, body, 0.0, None)),
             "email" => send_email(config, &n, &format!("[Vulnizard] {title}"), body),
             other => Err(anyhow!("unknown notification type: {other}")),
-        };
+        });
         if let Err(e) = sent {
             tracing::warn!("notification to '{}' failed: {e:#}", n.name);
         }
@@ -586,8 +586,66 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         (Some(u), Some(p)) => builder.credentials(Credentials::new(u.clone(), p.clone())),
         _ => builder,
     };
-    builder.build().send(&message)?;
-    Ok(())
+    // The timeout above bounds each exchange, not the whole send, and not the TLS
+    // handshake of port 465: a server that accepts the connection and stays silent
+    // would hold the caller for ever. The send has a deadline of its own; past it
+    // the caller goes on, and the abandoned attempt ends with its connection.
+    let transport = builder.build();
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("smtp-send".into()).spawn(move || {
+        let _ = done.send(transport.send(&message).map(|_| ()).map_err(|e| anyhow!("{e}")));
+    })?;
+    match outcome.recv_timeout(SMTP_DEADLINE) {
+        Ok(sent) => sent,
+        Err(_) => bail!("the mail server did not finish within {} seconds", SMTP_DEADLINE.as_secs()),
+    }
+}
+
+/// Whole time given to one e-mail, connection and TLS included
+const SMTP_DEADLINE: Duration = Duration::from_secs(45);
+
+/// Failures in a row after which a destination is left alone for a while
+const FAILURES_BEFORE_PAUSE: u32 = 3;
+/// How long it is left alone
+const PAUSE: Duration = Duration::from_secs(15 * 60);
+
+fn failing() -> &'static std::sync::Mutex<std::collections::HashMap<i64, (u32, std::time::Instant)>> {
+    static FAILING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, (u32, std::time::Instant)>>> =
+        std::sync::OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
+/// Sends through a destination on behalf of the scheduler, which sends to
+/// every destination of every organization one after the other: one that
+/// failed several times in a row is left alone for a while instead of
+/// costing its timeout again at each message. The pause is kept in memory:
+/// a restart forgets it. A test send asked by a person does not go through here.
+pub fn deliver(destination_id: i64, send: impl FnOnce() -> Result<()>) -> Result<()> {
+    deliver_at(destination_id, std::time::Instant::now(), send)
+}
+
+fn deliver_at(destination_id: i64, now: std::time::Instant, send: impl FnOnce() -> Result<()>) -> Result<()> {
+    {
+        let failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, last)) = failing.get(&destination_id) {
+            if *count >= FAILURES_BEFORE_PAUSE && now.saturating_duration_since(*last) < PAUSE {
+                bail!("left alone for {} minutes after {count} failures in a row", PAUSE.as_secs() / 60);
+            }
+        }
+    }
+    let sent = send();
+    let mut failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+    match &sent {
+        Ok(()) => {
+            failing.remove(&destination_id);
+        }
+        Err(_) => {
+            let entry = failing.entry(destination_id).or_insert((0, now));
+            // After a pause, one more failure is enough to pause again
+            *entry = (entry.0.saturating_add(1), now);
+        }
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -733,6 +791,32 @@ mod tests {
         // A part with nothing in it is not announced
         d.expired.clear();
         assert!(!acceptance_summary(&config, &d).contains("expired"));
+    }
+
+    #[test]
+    fn a_destination_that_keeps_failing_is_left_alone_for_a_while() {
+        let start = std::time::Instant::now();
+        let later = |seconds: u64| start + Duration::from_secs(seconds);
+        // Identifiers no other test uses
+        let (dead, fine) = (-4_001, -4_002);
+        let mut attempts = 0;
+        let mut fail = |at| deliver_at(dead, at, || { attempts += 1; Err(anyhow!("refused")) });
+        // Three failures in a row, each really tried
+        for second in 0..3 {
+            assert_eq!(fail(later(second)).unwrap_err().to_string(), "refused");
+        }
+        // Then it is not tried at all for a quarter of an hour
+        let paused = fail(later(60)).unwrap_err().to_string();
+        assert!(paused.starts_with("left alone for 15 minutes"), "{paused}");
+        assert!(fail(later(14 * 60)).is_err());
+        // After the pause it is tried again; one more failure pauses it again
+        assert_eq!(fail(later(16 * 60)).unwrap_err().to_string(), "refused");
+        assert!(fail(later(17 * 60)).unwrap_err().to_string().starts_with("left alone"));
+        assert_eq!(attempts, 4);
+        // A success forgets the failures; another destination never noticed
+        assert!(deliver_at(dead, later(40 * 60), || Ok(())).is_ok());
+        assert_eq!(deliver_at(dead, later(41 * 60), || Err(anyhow!("refused"))).unwrap_err().to_string(), "refused");
+        assert!(deliver_at(fine, later(1), || Ok(())).is_ok());
     }
 
     #[test]

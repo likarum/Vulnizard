@@ -158,7 +158,7 @@ fn run_cycle(db_path: &Path, base: &Config, order: Option<SyncOrder>, queue: &Sy
     match db.process_changes() {
         Ok(dispatches) => {
             for d in &dispatches {
-                match notify::send(&config, d) {
+                match notify::deliver(d.notification.id, || notify::send(&config, d)) {
                     Ok(()) => tracing::info!(
                         "notification '{}' sent ({}/{}, {} changes)",
                         d.notification.name,
@@ -227,7 +227,7 @@ fn review_acceptances(db_path: &Path, base: &Config) {
     }
     let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
     for d in &dispatches {
-        match notify::send_acceptance(&config, d) {
+        match notify::deliver(d.notification.id, || notify::send_acceptance(&config, d)) {
             Ok(()) => tracing::info!(
                 "notification '{}' sent ({}/{}, {} acceptances expired, {} ending soon)",
                 d.notification.name,
@@ -254,7 +254,7 @@ fn notify_tracked(db: &Database, config: &Config, entry_ids: &[i64]) {
         }
     };
     for d in &dispatches {
-        match notify::send_tracked(config, d) {
+        match notify::deliver(d.notification.id, || notify::send_tracked(config, d)) {
             Ok(()) => tracing::info!(
                 "notification '{}' sent ({}/{}, {} new CVEs on tracked applications)",
                 d.notification.name,

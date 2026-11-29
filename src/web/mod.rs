@@ -5828,6 +5828,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_owns_a_bounded_number_of_destinations() {
+        let app = app(open_registration());
+        let admin = app.register("root").await;
+        app.post("/orgs", Some(&admin), "name=acme").await;
+        app.post("/projects", Some(&admin), "org=acme&name=infra").await;
+        app.post("/projects", Some(&admin), "org=acme&name=web").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let infra = db.find_project("acme", "infra").unwrap().unwrap();
+        let create = |project: &'static str, n: usize| {
+            let body = format!("kind=webhook&name=hook-{n}&url=https%3A%2F%2F8.8.8.8%2Fh{n}");
+            let app = &app;
+            let admin = &admin;
+            async move { app.post(&format!("/orgs/acme/projects/{project}/destinations"), Some(admin), &body).await.status }
+        };
+        // Each destination is one more send at every event of the project: twenty, no more
+        for n in 0..crate::db::MAX_PROJECT_DESTINATIONS {
+            assert_eq!(create("infra", n).await, StatusCode::SEE_OTHER, "{n}");
+        }
+        assert_eq!(create("infra", 99).await, StatusCode::BAD_REQUEST);
+        assert_eq!(db.list_project_destinations(infra).unwrap().len(), crate::db::MAX_PROJECT_DESTINATIONS);
+        // The count is that of the project: another one has its own
+        assert_eq!(create("web", 0).await, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_slack_destination_comes_with_the_way_to_get_its_address() {
         let app = app(open_registration());
         let admin = app.register("root").await;
