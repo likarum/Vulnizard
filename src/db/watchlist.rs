@@ -236,8 +236,8 @@ impl Database {
     }
 
     /// Rescans every application against the current CVE data.
-    /// Returns the number of new watchlist entries.
-    pub fn rescan_all_applications(&self) -> Result<i64> {
+    /// Returns the ids of the new watchlist entries.
+    pub fn rescan_all_applications(&self) -> Result<Vec<i64>> {
         let ids = {
             let mut stmt = self.conn().prepare("SELECT id FROM applications ORDER BY id")?;
             let ids = stmt
@@ -245,12 +245,26 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             ids
         };
-        let mut new_entries = 0;
+        let mut new_entries = Vec::new();
         for id in ids {
             if let Some(app) = self.get_application(id)? {
+                // Ids only grow: what the scan adds to the application is above the last one it had
+                let last: i64 = self.conn().query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM watchlist_entries WHERE app_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
                 match self.scan_app_for_cves(&app).and_then(|(new, _)| Ok((new, self.settle_stale_entries(&app)?))) {
                     Ok((new, (withdrawn, _))) => {
-                        new_entries += new;
+                        if new > 0 {
+                            let mut stmt = self
+                                .conn()
+                                .prepare("SELECT id FROM watchlist_entries WHERE app_id = ?1 AND id > ?2 ORDER BY id")?;
+                            let added = stmt
+                                .query_map(params![id, last], |r| r.get::<_, i64>(0))?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            new_entries.extend(added);
+                        }
                         if withdrawn > 0 {
                             tracing::info!("application '{}': {withdrawn} entries no longer match and were set aside", app.name);
                         }
@@ -375,7 +389,8 @@ impl Database {
     /// Get watchlist entry by app and CVE
     pub fn get_watchlist_entry(&self, app_id: i64, cve_id: &str) -> Result<Option<WatchlistEntry>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, app_id, cve_id, status, priority, assigned_to, notes, created_at, updated_at, treated_at
+            "SELECT id, app_id, cve_id, status, priority, assigned_to, notes, created_at, updated_at, treated_at,
+                    accepted_until
              FROM watchlist_entries WHERE app_id = ?1 AND cve_id = ?2"
         )?;
 
@@ -393,6 +408,7 @@ impl Database {
                 created_at: row.get(7)?,
                 updated_at: row.get(8)?,
                 treated_at: row.get(9)?,
+                accepted_until: row.get(10)?,
             })
         }).optional()?;
 
@@ -406,6 +422,7 @@ impl Database {
         cve_id: &str,
         status: CveStatus,
         notes: Option<&str>,
+        until: Option<chrono::NaiveDate>,
     ) -> Result<bool> {
         let entry_id: Option<i64> = self
             .conn()
@@ -416,7 +433,7 @@ impl Database {
             )
             .optional()?;
         match entry_id {
-            Some(id) => self.change_entry_status(id, status, &crate::db::Actor::system("cli"), notes),
+            Some(id) => self.decide_entry(id, status, &crate::db::Actor::system("cli"), notes, until),
             None => Ok(false),
         }
     }
@@ -436,7 +453,8 @@ impl Database {
                 a.name as app_name, a.version as app_version,
                 p.name as project_name,
                 COALESCE(o.name, ''),
-                c.cvss_v3_score, c.description, c.kev_known_exploited, w.version_unknown
+                c.cvss_v3_score, c.description, c.kev_known_exploited, w.version_unknown,
+                w.accepted_until
                FROM watchlist_entries w
                JOIN applications a ON w.app_id = a.id
                JOIN projects p ON a.project_id = p.id
@@ -496,6 +514,7 @@ impl Database {
                     created_at: row.get(7)?,
                     updated_at: row.get(8)?,
                     treated_at: row.get(9)?,
+                    accepted_until: row.get(18)?,
                 },
                 app_name: row.get(10)?,
                 app_version: row.get(11)?,
@@ -976,6 +995,7 @@ impl Database {
             created_at: None,
             updated_at: None,
             treated_at: None,
+            accepted_until: None,
         };
 
         let entry_id = self.upsert_watchlist_entry(&entry)?;
@@ -1348,7 +1368,7 @@ mod tests {
         assert_eq!(db.add_application_scanned(&mut narrow).unwrap(), 1);
         db.create_application(&Application::new(project, "widget".into())).unwrap();
         seed(&db, "CVE-2024-9998", "gadget");
-        assert_eq!(db.rescan_all_applications().unwrap(), 1);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 1);
         assert_eq!(count("watchlist_entries"), 2);
     }
 
@@ -1500,7 +1520,7 @@ mod tests {
         for id in ["CVE-2025-0001", "CVE-2025-0002", "CVE-2025-0003"] {
             package(&db, id, "npm", "widget", Some(">=0 <1.4.0"));
         }
-        assert_eq!(db.rescan_all_applications().unwrap(), 0);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 0);
         assert_eq!(entry("CVE-2025-0001").1, "not_applicable");
         assert_eq!(entry("CVE-2025-0002").1, "accepted");
         assert_eq!(entry("CVE-2025-0003").1, "not_applicable");

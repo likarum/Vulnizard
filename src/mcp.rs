@@ -379,13 +379,14 @@ fn write_tool_definitions() -> Vec<Value> {
         ),
         write_tool(
             "set_cve_status",
-            "Decide on a CVE tracked in a project: `treated` (fixed), `accepted` (risk accepted, justification required), `not_applicable`, or `untreated` (reopen). The decision is recorded in the audit history under the caller's name.",
+            "Decide on a CVE tracked in a project: `treated` (fixed), `accepted` (risk accepted, justification required), `not_applicable`, or `untreated` (reopen). A risk can be accepted `until` a day: the entry then goes back to review by itself, and a reminder is sent before; accepting again a risk already accepted changes that day. The decision is recorded in the audit history under the caller's name.",
             json!({
                 "org": org,
                 "project": project,
                 "cve_id": { "type": "string" },
                 "status": { "type": "string", "enum": ["treated", "accepted", "not_applicable", "untreated"] },
                 "comment": { "type": "string", "description": "Justification (required to accept a risk)" },
+                "until": { "type": "string", "description": "Only with `accepted`: last day the acceptance holds (YYYY-MM-DD, after today). Without it, the risk is accepted until decided otherwise." },
                 "application": { "type": "string", "description": "Only for this application, when the CVE affects several" },
             }),
             &["project", "cve_id", "status"],
@@ -1034,6 +1035,13 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             if comment.is_some_and(|c| c.chars().count() > 500) {
                 return Err(anyhow!("comment too long (500 characters at most)"));
             }
+            let until = match (status, opt_str(args, "until")) {
+                (CveStatus::Accepted, Some(day)) => {
+                    crate::db::parse_acceptance_end(day, chrono::Utc::now().date_naive()).map_err(|e| anyhow!(e))?
+                }
+                (_, Some(_)) => return Err(anyhow!("'until' only goes with the status 'accepted'")),
+                (_, None) => None,
+            };
             let application = opt_str(args, "application");
             let entries: Vec<(i64, String)> = db
                 .project_entries_for_cve(target.id, &cve_id)?
@@ -1045,13 +1053,17 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             }
             let actor = self.actor();
             for (entry_id, _) in &entries {
-                db.change_entry_status(*entry_id, status, &actor, comment)?;
+                db.decide_entry(*entry_id, status, &actor, comment, until)?;
             }
-            json!({
+            let mut decided = json!({
                 "cve_id": cve_id,
                 "status": status.as_str(),
                 "applications": entries.iter().map(|(_, app)| app.as_str()).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(day) = until {
+                decided["accepted_until"] = json!(day.to_string());
+            }
+            decided
         }
         _ => return Err(anyhow!("unknown tool")),
     })
@@ -1279,7 +1291,60 @@ mod tests {
         assert!(!err, "{text}");
         let (_, text) = tool_text(&db, "list_applications", json!({ "project": "io" }));
         assert!(text.contains("1.37.4"));
-        assert_eq!(db.rescan_all_applications().unwrap(), 0);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_risk_is_accepted_until_a_day_through_mcp() {
+        use crate::models::AffectedProduct;
+
+        let db = db();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        let org = db.create_org("acme", alice).unwrap();
+        let project = db.create_org_project(org, alice, "infra", None).unwrap();
+        let mut cve = Cve::new("CVE-2024-6000".into());
+        cve.affected_products.push(AffectedProduct {
+            vendor: Some("acme".into()),
+            product: Some("widget".into()),
+            version: Some("*".into()),
+            cpe: Some("cpe".into()),
+            ..Default::default()
+        });
+        db.upsert_cve(&cve).unwrap();
+        let server = Mcp {
+            db: &db,
+            caller: Caller::User(crate::db::Account { id: alice, username: "alice".into(), is_admin: false }),
+            allow_write: true,
+            request_sync: None,
+            inventory: true,
+        };
+        let decide = |extra: Value| {
+            let mut args = json!({ "org": "acme", "project": "infra", "cve_id": "CVE-2024-6000" });
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            server.call_tool("set_cve_status", &args)
+        };
+        server.call_tool("add_application", &json!({ "org": "acme", "project": "infra", "name": "widget", "version": "1.0" })).unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let later = (today + chrono::Duration::days(90)).to_string();
+
+        // The day is one to come, written as a date, and only means something for an accepted risk
+        for refused in [today.to_string(), "2000-01-01".to_string(), "next month".to_string()] {
+            assert!(decide(json!({ "status": "accepted", "comment": "isolated", "until": refused })).is_err());
+        }
+        assert!(decide(json!({ "status": "treated", "until": later })).is_err());
+
+        let accepted = decide(json!({ "status": "accepted", "comment": "isolated", "until": later })).unwrap();
+        assert_eq!((accepted["status"].as_str(), accepted["accepted_until"].as_str()), (Some("accepted"), Some(later.as_str())));
+        // The list says until when, and the audit log too
+        let listed = server.call_tool("list_watchlist", &json!({ "org": "acme", "project": "infra" })).unwrap();
+        assert_eq!(listed["entries"][0]["entry"]["accepted_until"], later);
+        let events = db.lifecycle_events(alice, Some(project)).unwrap();
+        assert_eq!(events.last().unwrap().comment, Some(format!("isolated (until {later})")));
+        // Accepted again without a day: it holds until decided otherwise
+        let kept = decide(json!({ "status": "accepted", "comment": "no fix planned" })).unwrap();
+        assert!(kept.get("accepted_until").is_none());
+        let listed = server.call_tool("list_watchlist", &json!({ "org": "acme", "project": "infra" })).unwrap();
+        assert!(listed["entries"][0]["entry"].get("accepted_until").is_none());
     }
 
     #[test]

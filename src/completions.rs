@@ -191,7 +191,7 @@ _vulnizard() {
                     ;;
                 status)
                     if [[ "$cur" == -* ]]; then
-                        COMPREPLY=($(compgen -W "--app --project --status --notes --help -h" -- "$cur"))
+                        COMPREPLY=($(compgen -W "--app --project --status --notes --until --help -h" -- "$cur"))
                     else
                         # Suggest CVE IDs from watchlist
                         local cves
@@ -458,7 +458,8 @@ _vulnizard() {
                                         '--app[Application name]:app:_vulnizard_apps' \
                                         '--project[Project name]:project:_vulnizard_projects' \
                                         '--status[New status]:status:(treated accepted not_applicable untreated)' \
-                                        '--notes[Notes]:notes:'
+                                        '--notes[Notes]:notes:' \
+                                        '--until[With accepted: last day the acceptance holds (YYYY-MM-DD)]:date:'
                                     ;;
                                 summary)
                                     _arguments \

@@ -914,6 +914,7 @@ mod tests {
             version_unknown: true,
             detected_at: "2026-01-01 00:00:00".into(),
             decided_at: None,
+            accepted_until: None,
             deadline: None,
         };
         let today = chrono::NaiveDate::from_ymd_opt(2026, 2, 5).unwrap();

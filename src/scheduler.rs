@@ -39,6 +39,9 @@ pub type SyncQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// How often the scheduler checks whether a periodic sync is due
 const TICK: Duration = Duration::from_secs(20);
 
+/// Time between two looks at the accepted risks that reach their end
+const ACCEPTANCE_REVIEW: Duration = Duration::from_secs(3600);
+
 /// Starts the scheduler thread. A message on `trigger` runs a cycle immediately.
 pub fn spawn(db_path: PathBuf, base: Config, trigger: Receiver<SyncOrder>, queue: SyncQueue) {
     std::thread::Builder::new()
@@ -55,7 +58,14 @@ pub fn spawn(db_path: PathBuf, base: Config, trigger: Receiver<SyncOrder>, queue
             let startup = interval(&db_path, &base).is_some();
             run_cycle(&db_path, &base, startup.then_some(SyncOrder { request: SyncRequest::All, by: None }), &queue);
             let mut last_run = Instant::now();
+            // Accepted risks reach their end whether a synchronization runs or not
+            review_acceptances(&db_path, &base);
+            let mut last_review = Instant::now();
             loop {
+                if last_review.elapsed() >= ACCEPTANCE_REVIEW {
+                    review_acceptances(&db_path, &base);
+                    last_review = Instant::now();
+                }
                 match trigger.recv_timeout(TICK) {
                     Ok(request) => {
                         run_cycle(&db_path, &base, Some(request), &queue);
@@ -123,7 +133,10 @@ fn run_cycle(db_path: &Path, base: &Config, order: Option<SyncOrder>, queue: &Sy
         }
         // Keep the watchlist of tracked applications up to date
         match db.rescan_all_applications() {
-            Ok(n) => tracing::info!("scheduler: watchlist rescan, {n} new entries"),
+            Ok(found) => {
+                tracing::info!("scheduler: watchlist rescan, {} new entries", found.len());
+                notify_tracked(&db, &config, &found);
+            }
             Err(e) => tracing::error!("scheduler: watchlist rescan failed: {e:#}"),
         }
         // Inventories read from Git repositories
@@ -190,6 +203,68 @@ fn sync_summary(db: &Database, sources: &[String], since: &str) -> (String, Stri
         "Synchronization finished"
     };
     (title.to_string(), lines.join("\n"))
+}
+
+/// Puts the accepted risks past their end back to review, recalls those
+/// about to end, and tells the destinations covering their projects
+fn review_acceptances(db_path: &Path, base: &Config) {
+    let db = match Database::connect(db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::error!("scheduler: cannot open database: {e:#}");
+            return;
+        }
+    };
+    let dispatches = match db.review_acceptances(chrono::Utc::now().date_naive()) {
+        Ok(dispatches) => dispatches,
+        Err(e) => {
+            tracing::error!("scheduler: review of the accepted risks failed: {e:#}");
+            return;
+        }
+    };
+    if dispatches.is_empty() {
+        return;
+    }
+    let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
+    for d in &dispatches {
+        match notify::send_acceptance(&config, d) {
+            Ok(()) => tracing::info!(
+                "notification '{}' sent ({}/{}, {} acceptances expired, {} ending soon)",
+                d.notification.name,
+                d.org,
+                d.project,
+                d.expired.len(),
+                d.expiring.len()
+            ),
+            Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
+        }
+    }
+}
+
+/// Sends the entries a rescan created to the destinations covering their projects
+fn notify_tracked(db: &Database, config: &Config, entry_ids: &[i64]) {
+    if entry_ids.is_empty() {
+        return;
+    }
+    let dispatches = match db.tracked_dispatches(entry_ids) {
+        Ok(dispatches) => dispatches,
+        Err(e) => {
+            tracing::error!("scheduler: new entries of tracked applications not sent: {e:#}");
+            return;
+        }
+    };
+    for d in &dispatches {
+        match notify::send_tracked(config, d) {
+            Ok(()) => tracing::info!(
+                "notification '{}' sent ({}/{}, {} new CVEs on tracked applications)",
+                d.notification.name,
+                d.org,
+                d.project,
+                d.entries.len()
+            ),
+            Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
+        }
+    }
 }
 
 fn notify_sync_finished(db: &Database, config: &Config, sources: &[String], since: &str) {

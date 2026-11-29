@@ -354,21 +354,33 @@ fn triage_actions(item: &TriageItem) -> Markup {
             " "
         }
     };
-    html! {
-        @if item.status == "untreated" {
-            (quick("treated", "Close", "small"))
+    // Accepting a risk, or accepting it again: why, and until when if it is to be evaluated again
+    let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1)).to_string();
+    let accept = |summary: &str, button: &str| -> Markup {
+        html! {
             details.inline {
-                summary { span.btn { "Accept risk…" } }
+                summary { span.btn { (summary) } }
                 form.row method="post" action=(action) {
                     input type="hidden" name="status" value="accepted";
                     input type="hidden" name="back" value=(back);
                     input type="text" name="comment" placeholder="Justification (required)" maxlength="500" size="32" required;
-                    button.small type="submit" { "Accept risk" }
+                    label.until title="Last day the acceptance holds: the entry then goes back to review, and a reminder is sent before. Empty: it holds until decided otherwise." {
+                        "until "
+                        input type="date" name="until" min=(tomorrow) value=[item.accepted_until.as_deref()];
+                    }
+                    button.small type="submit" { (button) }
                 }
             }
             " "
+        }
+    };
+    html! {
+        @if item.status == "untreated" {
+            (quick("treated", "Close", "small"))
+            (accept("Accept risk…", "Accept risk"))
             (quick("not_applicable", "Not applicable", "small secondary"))
         } @else {
+            @if item.status == "accepted" { (accept("Accept again…", "Accept again")) }
             (quick("untreated", "Reopen", "small secondary"))
         }
     }
@@ -769,7 +781,10 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                             td.nowrap.cvss { (views::cvss_badge(item.cvss)) }
                             td.app { (item.app_name) " " span.muted { (item.app_version.as_deref().unwrap_or("")) } @if !item.group.is_empty() { div { span.tag title="Group of inventory sources this decision holds for" { (item.group) } } } }
                             @if scope.all() { td.project { a href=(product_url(Some((&item.org, &item.project)), "vulnerabilities")) title=(item.project) { (item.project) } } }
-                            td { (status_badge(&item.status)) }
+                            td {
+                                (status_badge(&item.status))
+                                @if let Some(until) = &item.accepted_until { div.muted.nowrap title="Last day the acceptance holds: the entry then goes back to review" { "until " (until) } }
+                            }
                             td.right.actions {
                                 @if scope.can_in(&item.org, &item.project, Permission::Triage) { (triage_actions(item)) }
                             }
@@ -785,7 +800,7 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                 if scope.can_in(&item.org, &item.project, Permission::Triage) { triage_actions(item) } else { html! {} }
             }))
             p.muted {
-                strong { "Close" } " once fixed · " strong { "Accept risk" } " to keep it knowingly, with a justification · "
+                strong { "Close" } " once fixed · " strong { "Accept risk" } " to keep it knowingly, with a justification, until a day if it is to be evaluated again · "
                 strong { "Not applicable" } " if it does not concern your deployment."
             }
             p.muted {

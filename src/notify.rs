@@ -6,7 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::db::{ChangeRow, Database, Dispatch, Notification};
+use crate::db::{
+    AcceptanceDispatch, AcceptanceNotice, ChangeRow, Database, Dispatch, Notification, TrackedDispatch, TrackedEntry,
+    ACCEPTANCE_EVENT, REMINDER_DAYS, TRACKED_EVENT,
+};
 
 /// Maximum number of changes detailed in a Slack/email message
 const MAX_LISTED: usize = 30;
@@ -24,6 +27,178 @@ pub fn send(config: &Config, d: &Dispatch) -> Result<()> {
         "email" => send_email(config, n, &format!("[Vulnizard] {}", title_of(d)), &text_summary(config, d)),
         other => bail!("unknown notification type: {other}"),
     }
+}
+
+/// Sends the new CVEs of the tracked applications of a project through one
+/// destination covering it
+pub fn send_tracked(config: &Config, d: &TrackedDispatch) -> Result<()> {
+    let n = &d.notification;
+    let title = format!("{}/{}: {} new CVE(s) on tracked applications", d.org, d.project, d.entries.len());
+    let worst = d.entries.iter().filter_map(|e| e.cvss).fold(0.0, f64::max);
+    match n.kind.as_str() {
+        "webhook" => post_json(config, url_of(n)?, &tracked_payload(config, d)),
+        // Names of applications are typed by people or reported by machines:
+        // nothing of them is markup or a mention for Slack
+        "slack" => post_json(config, url_of(n)?, &json!({ "text": slack_plain(&tracked_summary(config, d)) })),
+        "ntfy" => post_ntfy(
+            config,
+            url_of(n)?,
+            &title,
+            &tracked_summary(config, d),
+            worst,
+            d.entries.first().map(|e| cve_url(config, &e.cve_id)),
+        ),
+        "email" => send_email(config, n, &format!("[Vulnizard] {title}"), &tracked_summary(config, d)),
+        other => bail!("unknown notification type: {other}"),
+    }
+}
+
+fn slack_plain(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn tracked_payload(config: &Config, d: &TrackedDispatch) -> serde_json::Value {
+    json!({
+        "event": TRACKED_EVENT,
+        "organization": d.org,
+        "project": d.project,
+        "notification": d.notification.name,
+        "entries": d.entries.iter().map(|e| json!({
+            "cve_id": e.cve_id,
+            "url": cve_url(config, &e.cve_id),
+            "application": e.application,
+            "version": e.version,
+            "cvss": e.cvss,
+            "kev": e.kev,
+            "description": e.description,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// One entry of a tracked application, on one line whatever its name holds:
+/// "- CVE (CVSS, known exploited) — application version"
+fn entry_head(cve_id: &str, cvss: Option<f64>, kev: bool, application: &str, version: Option<&str>) -> String {
+    let plain = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    let mut marks = Vec::new();
+    if let Some(score) = cvss {
+        marks.push(format!("CVSS {score:.1}"));
+    }
+    if kev {
+        marks.push("known exploited".to_string());
+    }
+    let marks = if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
+    let version = version.map(|v| format!(" {}", plain(v))).unwrap_or_default();
+    format!("- {cve_id}{marks} — {}{version}", plain(application))
+}
+
+fn tracked_line(config: &Config, e: &TrackedEntry) -> String {
+    format!(
+        "{} — {}",
+        entry_head(&e.cve_id, e.cvss, e.kev, &e.application, e.version.as_deref()),
+        cve_url(config, &e.cve_id)
+    )
+}
+
+/// Tells one destination covering a project about its accepted risks that
+/// reach their end: those back to review, and those to evaluate again soon
+pub fn send_acceptance(config: &Config, d: &AcceptanceDispatch) -> Result<()> {
+    let n = &d.notification;
+    let title = format!(
+        "{}/{}: {} accepted risk(s) to evaluate again",
+        d.org,
+        d.project,
+        d.expired.len() + d.expiring.len()
+    );
+    let all = || d.expired.iter().chain(&d.expiring);
+    let worst = all().filter_map(|a| a.cvss).fold(0.0, f64::max);
+    match n.kind.as_str() {
+        "webhook" => post_json(config, url_of(n)?, &acceptance_payload(config, d)),
+        "slack" => post_json(config, url_of(n)?, &json!({ "text": slack_plain(&acceptance_summary(config, d)) })),
+        "ntfy" => post_ntfy(
+            config,
+            url_of(n)?,
+            &title,
+            &acceptance_summary(config, d),
+            worst,
+            all().next().map(|a| cve_url(config, &a.cve_id)),
+        ),
+        "email" => send_email(config, n, &format!("[Vulnizard] {title}"), &acceptance_summary(config, d)),
+        other => bail!("unknown notification type: {other}"),
+    }
+}
+
+fn acceptance_payload(config: &Config, d: &AcceptanceDispatch) -> serde_json::Value {
+    let notices = |notices: &[AcceptanceNotice]| -> Vec<serde_json::Value> {
+        notices
+            .iter()
+            .map(|a| {
+                json!({
+                    "cve_id": a.cve_id,
+                    "url": cve_url(config, &a.cve_id),
+                    "application": a.application,
+                    "version": a.version,
+                    "cvss": a.cvss,
+                    "kev": a.kev,
+                    "accepted_until": a.until,
+                    "justification": a.justification,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "event": ACCEPTANCE_EVENT,
+        "organization": d.org,
+        "project": d.project,
+        "notification": d.notification.name,
+        "expired": notices(&d.expired),
+        "expiring": notices(&d.expiring),
+    })
+}
+
+fn acceptance_summary(config: &Config, d: &AcceptanceDispatch) -> String {
+    let mut out = format!("[{}/{}] Accepted risks to evaluate again\n", d.org, d.project);
+    let mut section = |heading: String, notices: &[AcceptanceNotice], word: &str| {
+        if notices.is_empty() {
+            return;
+        }
+        out.push_str(&heading);
+        out.push('\n');
+        for a in notices.iter().take(MAX_LISTED) {
+            out.push_str(&format!(
+                "{} — {word} {} — {}\n",
+                entry_head(&a.cve_id, a.cvss, a.kev, &a.application, a.version.as_deref()),
+                a.until,
+                cve_url(config, &a.cve_id)
+            ));
+        }
+        if notices.len() > MAX_LISTED {
+            out.push_str(&format!("… and {} more\n", notices.len() - MAX_LISTED));
+        }
+    };
+    section(format!("{} expired, back to review:", d.expired.len()), &d.expired, "accepted until");
+    section(
+        format!("{} ending within {REMINDER_DAYS} days:", d.expiring.len()),
+        &d.expiring,
+        "accepted until",
+    );
+    out
+}
+
+fn tracked_summary(config: &Config, d: &TrackedDispatch) -> String {
+    let mut out = format!(
+        "[{}/{}] {} new CVE(s) affecting tracked applications, to review\n",
+        d.org,
+        d.project,
+        d.entries.len()
+    );
+    for e in d.entries.iter().take(MAX_LISTED) {
+        out.push_str(&tracked_line(config, e));
+        out.push('\n');
+    }
+    if d.entries.len() > MAX_LISTED {
+        out.push_str(&format!("… and {} more\n", d.entries.len() - MAX_LISTED));
+    }
+    out
 }
 
 /// Sends a project event that is not a CVE change (a new probable service…)
@@ -455,6 +630,106 @@ mod tests {
         let private = check_webhook_url(&config, "http://10.0.0.1/").err().unwrap().to_string();
         let unresolvable = check_webhook_url(&config, "http://does-not-exist.invalid/").err().unwrap().to_string();
         assert_eq!(private, unresolvable);
+    }
+
+    #[test]
+    fn new_cves_of_tracked_applications_are_listed_one_per_line() {
+        let config = Config::default();
+        let entry = |cve: &str, application: &str, cvss: Option<f64>, kev: bool| TrackedEntry {
+            cve_id: cve.to_string(),
+            application: application.to_string(),
+            version: Some("1.2".to_string()),
+            cvss,
+            kev,
+            description: None,
+        };
+        let notification = Notification {
+            id: 1,
+            name: "team".into(),
+            kind: "slack".into(),
+            target: String::new(),
+            events: vec![TRACKED_EVENT.into()],
+            min_cvss: None,
+            enabled: true,
+            scope: "project".into(),
+            config: json!({}),
+        };
+        let mut d = TrackedDispatch {
+            notification,
+            org: "acme".into(),
+            project: "infra".into(),
+            entries: vec![entry("CVE-2024-0001", "nginx", Some(9.8), true), entry("CVE-2024-0002", "odd\n<!channel>", None, false)],
+        };
+        let base = config.web.base_url.trim_end_matches('/').to_string();
+        let text = tracked_summary(&config, &d);
+        assert_eq!(
+            text,
+            format!(
+                "[acme/infra] 2 new CVE(s) affecting tracked applications, to review\n\
+                 - CVE-2024-0001 (CVSS 9.8, known exploited) — nginx 1.2 — {base}/cve/CVE-2024-0001\n\
+                 - CVE-2024-0002 — odd<!channel> 1.2 — {base}/cve/CVE-2024-0002\n"
+            )
+        );
+        assert!(slack_plain(&text).contains("odd&lt;!channel&gt;"));
+        let payload = tracked_payload(&config, &d);
+        assert_eq!((payload["event"].as_str(), payload["entries"][0]["application"].as_str()), (Some("tracked"), Some("nginx")));
+        assert_eq!(payload["entries"][1]["cvss"], serde_json::Value::Null);
+
+        // Beyond what a message lists, the rest is counted
+        d.entries = (0..MAX_LISTED + 2).map(|i| entry(&format!("CVE-2024-{i:04}"), "nginx", None, false)).collect();
+        let text = tracked_summary(&config, &d);
+        assert_eq!(text.lines().count(), MAX_LISTED + 2);
+        assert!(text.ends_with("… and 2 more\n"));
+    }
+
+    #[test]
+    fn expiring_acceptances_are_told_in_two_parts() {
+        let config = Config::default();
+        let notice = |cve: &str, until: &str| AcceptanceNotice {
+            cve_id: cve.to_string(),
+            application: "nginx".to_string(),
+            version: None,
+            cvss: Some(7.5),
+            kev: false,
+            until: until.to_string(),
+            justification: Some("isolated network".to_string()),
+        };
+        let notification = Notification {
+            id: 1,
+            name: "team".into(),
+            kind: "webhook".into(),
+            target: String::new(),
+            events: vec![ACCEPTANCE_EVENT.into()],
+            min_cvss: None,
+            enabled: true,
+            scope: "project".into(),
+            config: json!({}),
+        };
+        let mut d = AcceptanceDispatch {
+            notification,
+            org: "acme".into(),
+            project: "infra".into(),
+            expired: vec![notice("CVE-2024-0001", "2026-05-31")],
+            expiring: vec![notice("CVE-2024-0002", "2026-06-10")],
+        };
+        let base = config.web.base_url.trim_end_matches('/').to_string();
+        assert_eq!(
+            acceptance_summary(&config, &d),
+            format!(
+                "[acme/infra] Accepted risks to evaluate again\n\
+                 1 expired, back to review:\n\
+                 - CVE-2024-0001 (CVSS 7.5) — nginx — accepted until 2026-05-31 — {base}/cve/CVE-2024-0001\n\
+                 1 ending within 14 days:\n\
+                 - CVE-2024-0002 (CVSS 7.5) — nginx — accepted until 2026-06-10 — {base}/cve/CVE-2024-0002\n"
+            )
+        );
+        let payload = acceptance_payload(&config, &d);
+        assert_eq!(payload["event"], "acceptance");
+        assert_eq!(payload["expired"][0]["accepted_until"], "2026-05-31");
+        assert_eq!(payload["expiring"][0]["justification"], "isolated network");
+        // A part with nothing in it is not announced
+        d.expired.clear();
+        assert!(!acceptance_summary(&config, &d).contains("expired"));
     }
 
     #[test]

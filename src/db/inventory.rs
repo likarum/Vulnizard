@@ -396,20 +396,20 @@ impl Database {
     /// Accepted risks and "not applicable" decisions of an application, for
     /// the CVEs another version of it still has
     fn carry_decisions(&self, from_app: i64, to_app: i64, actor: &Actor) -> Result<()> {
-        let decisions: Vec<(i64, String, Option<String>, Option<String>)> = {
+        let decisions: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = {
             let mut stmt = self.conn().prepare(
-                "SELECT new.id, old.status, old.notes, a.version
+                "SELECT new.id, old.status, old.notes, a.version, old.accepted_until
                  FROM watchlist_entries old
                  JOIN watchlist_entries new ON new.cve_id = old.cve_id AND new.app_id = ?2
                  JOIN applications a ON a.id = old.app_id
                  WHERE old.app_id = ?1 AND old.status IN ('accepted', 'not_applicable') AND new.status = 'untreated'",
             )?;
             let rows = stmt
-                .query_map(params![from_app, to_app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .query_map(params![from_app, to_app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
-        for (entry_id, status, notes, version) in decisions {
+        for (entry_id, status, notes, version, until) in decisions {
             let Some(status) = crate::models::CveStatus::from_str(&status) else {
                 continue;
             };
@@ -418,7 +418,9 @@ impl Database {
                 version.as_deref().unwrap_or("?"),
                 notes.as_deref().unwrap_or("no justification")
             );
-            self.change_entry_status(entry_id, status, actor, Some(&comment))?;
+            // An acceptance keeps the day it holds until
+            let until = until.and_then(|day| chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok());
+            self.decide_entry(entry_id, status, actor, Some(&comment), until)?;
         }
         Ok(())
     }

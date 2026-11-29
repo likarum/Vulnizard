@@ -3,6 +3,33 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.2
+
+### Added
+
+- **A new CVE affecting a tracked application is notified** (#2). Until now it entered the
+  list to review without any message: only the changes of the subscriptions were sent. It is
+  a new event type of the destinations, "New CVE on a tracked application", sent by the
+  destinations covering the project, at or above their minimum CVSS, with the application
+  and its version; a webhook receives `"event": "tracked"` and the `entries`. Only what a
+  synchronization finds is sent, not what matches an application when it is added or when
+  its version changes. Destinations that send "New CVE" send the new event after the
+  upgrade; the others are left as they were (schema v32).
+- **A risk can be accepted until a day** (#3). The acceptance form has an optional date, MCP
+  `set_cve_status` an `until` argument and `vulnizard watch status` an `--until` option. The
+  day after, the entry goes back to review by itself, under the name `expiry` in the audit
+  history, which also says until when each risk was accepted. A new event type of the
+  destinations, "Accepted risk expiring or expired", sends a reminder 14 days before the end
+  and a message once the entry is back to review (`"event": "acceptance"` for a webhook).
+  A risk already accepted can be accepted again to move or remove its end; lists and
+  `list_watchlist` show the day (`accepted_until`). A risk accepted without a day holds as
+  before, and so do the acceptances already recorded (schema v33).
+
+### Fixed
+
+- An OSV advisory was dropped whole when one of its entries named no package and only gave
+  commit ranges, as the OSV format allows (#107). Its other packages are read again.
+
 ## 0.3.1
 
 ### Fixed

@@ -33,6 +33,10 @@ database was last synchronized (administrators can start a sync from there):
   - *Vulnerabilities*: CVEs affecting the deployed versions. Those still to review are listed
     first (the default filter); the other filters list those overdue and those already decided.
     **Close** once fixed, **accept the risk** with a justification, or mark **not applicable**.
+    A risk can be accepted **until a day**: the day after, the entry goes back to review by
+    itself (the history names `expiry`), so that the risk is evaluated again; without a day it
+    holds until someone decides otherwise. A risk already accepted can be accepted again, which
+    changes the day.
     The *Due* column says how long is left to decide — "in 12 days", "today", or a red
     "overdue by 5 days" — and sorts; the dates are in its tooltip. An entry is due a number of
     days after its **detection**, according to the severity its CVE has today (7 days for
@@ -83,7 +87,14 @@ database was last synchronized (administrators can start a sync from there):
   - *Settings* (per project): the project's own notification **destinations** (email with its own
     SMTP server, ntfy, Slack, webhook) in one table: a row per destination, a checkbox
     per event type, a minimum CVSS, saved together. A new destination starts with every event
-    checked; one with no event checked sends nothing. Destinations of the organization or of the
+    checked; one with no event checked sends nothing. Besides the changes of the CVEs the
+    project is subscribed to, one event type is the **new CVEs of the tracked applications**:
+    what a synchronization finds affecting an application of the project leaves once, with the
+    application and its version (a webhook receives `"event": "tracked"` and the `entries`).
+    Another is the **accepted risks that reach their end**: a reminder 14 days before the day
+    a risk was accepted until, and a message when it has expired and is back to review
+    (`"event": "acceptance"`, with `expiring` and `expired`).
+    Destinations of the organization or of the
     instance also receive the project's notifications: they are managed by their administrators
     and are not shown here. Members with a right on the project only, and the invitations
     pending for it: a name typed there is invited, and gets the role when the person accepts

@@ -248,29 +248,59 @@ impl Database {
         actor: &Actor,
         comment: Option<&str>,
     ) -> Result<bool> {
+        self.decide_entry(entry_id, status, actor, comment, None)
+    }
+
+    /// Same, and an accepted risk may hold until a day only (`until`, the
+    /// last day it holds; ignored for any other status): after it the entry
+    /// goes back to review (see `db::acceptance`). Accepting again a risk
+    /// already accepted changes when it ends, and is a decision like another.
+    pub fn decide_entry(
+        &self,
+        entry_id: i64,
+        status: CveStatus,
+        actor: &Actor,
+        comment: Option<&str>,
+        until: Option<chrono::NaiveDate>,
+    ) -> Result<bool> {
+        let until = until.filter(|_| status == CveStatus::Accepted);
+        let until_day = until.map(|day| day.to_string());
         let tx = self.write_tx()?;
-        let current: Option<String> = tx
-            .query_row("SELECT status FROM watchlist_entries WHERE id = ?1", params![entry_id], |r| r.get(0))
+        let current: Option<(String, Option<String>)> = tx
+            .query_row("SELECT status, accepted_until FROM watchlist_entries WHERE id = ?1", params![entry_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        let Some(current) = current else {
+        let Some((current, current_until)) = current else {
             return Ok(false);
         };
-        if current == status.as_str() {
+        if current == status.as_str() && current_until == until_day {
             return Ok(true);
         }
+        // Accepted for less than the notice of a reminder: its end alone will tell
+        let today = chrono::Utc::now().date_naive();
+        let reminded = until.is_some_and(|day| (day - today).num_days() < super::REMINDER_DAYS);
         tx.execute(
             "UPDATE watchlist_entries
              SET status = ?1, updated_at = datetime('now'), notes = COALESCE(?2, notes),
-                 treated_at = CASE WHEN ?1 = 'untreated' THEN NULL ELSE datetime('now') END
+                 treated_at = CASE WHEN ?1 = 'untreated' THEN NULL ELSE datetime('now') END,
+                 accepted_until = ?4, expiry_reminded = ?5
              WHERE id = ?3",
-            params![status.as_str(), comment, entry_id],
+            params![status.as_str(), comment, entry_id, until_day, reminded as i32],
         )?;
-        self.log_event(entry_id, "status", Some(status.as_str()), Some(&current), actor, comment)?;
+        // The history says until when: the entry itself forgets it once decided otherwise
+        let logged = match (&until_day, comment) {
+            (Some(day), Some(why)) => Some(format!("{why} (until {day})")),
+            (Some(day), None) => Some(format!("until {day}")),
+            (None, why) => why.map(str::to_string),
+        };
+        self.log_event(entry_id, "status", Some(status.as_str()), Some(&current), actor, logged.as_deref())?;
         tx.commit()?;
         Ok(true)
     }
 
     /// Same, for an entry that must belong to the given project
+    #[cfg(test)]
     pub fn set_watchlist_status(
         &self,
         project_id: i64,
@@ -278,6 +308,19 @@ impl Database {
         status: CveStatus,
         actor: &Actor,
         comment: Option<&str>,
+    ) -> Result<bool> {
+        self.set_watchlist_status_until(project_id, entry_id, status, actor, comment, None)
+    }
+
+    /// Same, with the day an accepted risk holds until (see `decide_entry`)
+    pub fn set_watchlist_status_until(
+        &self,
+        project_id: i64,
+        entry_id: i64,
+        status: CveStatus,
+        actor: &Actor,
+        comment: Option<&str>,
+        until: Option<chrono::NaiveDate>,
     ) -> Result<bool> {
         let in_project: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM watchlist_entries w JOIN applications a ON a.id = w.app_id
@@ -288,7 +331,7 @@ impl Database {
         if !in_project {
             return Ok(false);
         }
-        self.change_entry_status(entry_id, status, actor, comment)
+        self.decide_entry(entry_id, status, actor, comment, until)
     }
 
     /// Watchlist entries of a project for one CVE: (entry id, application name)
@@ -765,6 +808,7 @@ mod tests {
         db.migrate_history().unwrap();
         // The table was rebuilt in its v8 shape: the later migrations follow, as on a real upgrade
         db.migrate_version_unknown().unwrap();
+        db.migrate_acceptance_expiry().unwrap();
         let events = db.lifecycle_events(alice, Some(project)).unwrap();
         assert_eq!(events.iter().filter(|e| e.kind == "detected").count(), 2);
         let decision = events.iter().find(|e| e.kind == "status").unwrap();

@@ -302,6 +302,9 @@ pub struct WatchlistEntry {
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub treated_at: Option<String>,
+    /// Last day an accepted risk holds (YYYY-MM-DD); none: it holds until decided otherwise
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_until: Option<String>,
 }
 
 impl WatchlistEntry {
