@@ -3,7 +3,7 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
-## Unreleased
+## 0.3.5
 
 Fixes from the second security audit (0.3.2), continued.
 
