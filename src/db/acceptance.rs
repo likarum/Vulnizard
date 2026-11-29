@@ -14,7 +14,6 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use crate::db::{Actor, Database, Notification};
-use crate::models::CveStatus;
 
 /// Event type of an accepted risk about to expire, or expired
 pub const ACCEPTANCE_EVENT: &str = "acceptance";
@@ -152,30 +151,54 @@ impl Database {
     pub fn review_acceptances(&self, today: NaiveDate) -> Result<Vec<AcceptanceDispatch>> {
         let mut per_project: BTreeMap<i64, (Vec<AcceptanceNotice>, Vec<AcceptanceNotice>)> = BTreeMap::new();
 
+        // Each entry on its own: one that fails is taken again at the next
+        // review, and does not keep the others from being told
         let actor = Actor::system("expiry");
-        for (entry_id, project_id, notice) in self.acceptances_where("w.accepted_until < ?1", &today.to_string())? {
-            let comment = format!("risk acceptance expired on {}", notice.until);
-            self.change_entry_status(entry_id, CveStatus::Untreated, &actor, Some(&comment))?;
-            per_project.entry(project_id).or_default().0.push(notice);
+        let day = today.to_string();
+        for (entry_id, project_id, notice) in self.acceptances_where("w.accepted_until < ?1", &day)? {
+            match self.expire_acceptance(entry_id, &day, &actor) {
+                Ok(true) => per_project.entry(project_id).or_default().0.push(notice),
+                // Decided otherwise, or accepted for longer, since the list was read
+                Ok(false) => {}
+                Err(e) => tracing::warn!("accepted risk {} of entry {entry_id} not expired: {e:#}", notice.cve_id),
+            }
         }
 
         let horizon = (today + Duration::days(REMINDER_DAYS)).to_string();
         for (entry_id, project_id, notice) in
             self.acceptances_where("w.expiry_reminded = 0 AND w.accepted_until <= ?1", &horizon)?
         {
-            self.conn().execute("UPDATE watchlist_entries SET expiry_reminded = 1 WHERE id = ?1", params![entry_id])?;
-            per_project.entry(project_id).or_default().1.push(notice);
+            // Only an acceptance still as it was read is recalled
+            let marked = self.conn().execute(
+                "UPDATE watchlist_entries SET expiry_reminded = 1
+                 WHERE id = ?1 AND status = 'accepted' AND expiry_reminded = 0 AND accepted_until = ?2",
+                params![entry_id, notice.until],
+            );
+            match marked {
+                Ok(1) => per_project.entry(project_id).or_default().1.push(notice),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("accepted risk {} of entry {entry_id} not recalled: {e:#}", notice.cve_id),
+            }
         }
 
         let mut dispatches = Vec::new();
         for (project_id, (expired, expiring)) in per_project {
-            let (org, project): (String, String) = self.conn().query_row(
+            let named = self.conn().query_row(
                 "SELECT COALESCE(o.name, ''), p.name FROM projects p
                  LEFT JOIN organizations o ON o.id = p.organization_id WHERE p.id = ?1",
                 params![project_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            for notification in self.list_notifications(project_id)? {
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            );
+            let covering = named.map_err(anyhow::Error::from).and_then(|names| Ok((names, self.list_notifications(project_id)?)));
+            let ((org, project), notifications) = match covering {
+                Ok(found) => found,
+                Err(e) => {
+                    // The other projects are told all the same
+                    tracing::warn!("accepted risks of project {project_id} not announced: {e:#}");
+                    continue;
+                }
+            };
+            for notification in notifications {
                 if !notification.enabled {
                     continue;
                 }
@@ -201,7 +224,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AffectedProduct, Application, Cve};
+    use crate::models::{AffectedProduct, Application, Cve, CveStatus};
     use serde_json::json;
 
     fn day(s: &str) -> NaiveDate {
@@ -322,6 +345,25 @@ mod tests {
         // The one without an end never moves
         assert!(db.review_acceptances(in_days(4000)).unwrap().is_empty());
         assert_eq!(state("CVE-2024-0002"), (CveStatus::Accepted, None));
+
+        // Accepted for exactly the notice of a reminder: no reminder at once, its end alone tells
+        db.update_destination_settings(team, &[ACCEPTANCE_EVENT.into()], None, true, None).unwrap();
+        db.decide_entry(entry("CVE-2024-0004"), CveStatus::Accepted, &actor, Some("two weeks"), Some(in_days(REMINDER_DAYS))).unwrap();
+        assert!(db.review_acceptances(today).unwrap().is_empty());
+        assert!(db.review_acceptances(in_days(REMINDER_DAYS)).unwrap().is_empty());
+
+        // A decision taken while the review runs is not overwritten: the entry is read again
+        // when it is written. Here it was accepted for longer, then closed, after the list was read.
+        let past_its_end = in_days(REMINDER_DAYS + 1).to_string();
+        let expiry = Actor::system("expiry");
+        db.decide_entry(entry("CVE-2024-0004"), CveStatus::Accepted, &actor, Some("for longer"), Some(in_days(90))).unwrap();
+        assert!(!db.expire_acceptance(entry("CVE-2024-0004"), &past_its_end, &expiry).unwrap());
+        assert_eq!(state("CVE-2024-0004"), (CveStatus::Accepted, Some(in_days(90).to_string())));
+        db.decide_entry(entry("CVE-2024-0004"), CveStatus::Treated, &actor, Some("fixed"), None).unwrap();
+        assert!(!db.expire_acceptance(entry("CVE-2024-0004"), &in_days(4000).to_string(), &expiry).unwrap());
+        assert_eq!(state("CVE-2024-0004"), (CveStatus::Treated, None));
+        let last = db.lifecycle_events(alice, Some(infra)).unwrap().pop().unwrap();
+        assert_eq!((last.actor.as_str(), last.comment.as_deref()), ("alice", Some("fixed")));
     }
 
     #[test]
