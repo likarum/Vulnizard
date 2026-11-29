@@ -119,7 +119,10 @@ organization, which administrators can open from the UI.
 Security defaults: the server listens on loopback only, self-registration is
 off (`web.allow_registration`), webhooks cannot target private addresses
 (`web.allow_private_webhooks`), logins are throttled per username, and changing
-a password revokes sessions and API tokens.
+a password revokes sessions and API tokens. A password reset by an administrator
+(or `vulnizard user passwd`) also removes the second factors of the account: a
+passkey signs in by itself, so one registered by whoever knew the old password
+would otherwise survive the reset.
 
 Behind a reverse proxy with HTTPS, set `web.secure_cookies = true` and
 `web.base_url`; the proxy must forward the original `Host` header.
@@ -204,7 +207,9 @@ vulnizard log verify vulnizard-security-log-2026-11-21.json --key 9960a4d6b9b1ce
 ```
 
 The key fingerprint is the one the page shows. The check fails if a field was changed, an entry
-removed or inserted, the order changed, or if another key signed.
+removed or inserted, the order changed, or if another key signed. Without `--key` the command
+only tells that the file is consistent with the key it carries, which anybody can make: it says
+`SIGNER NOT VERIFIED` and ends with status 2 (0 when verified, 1 when invalid).
 
 **What this proves, and what it does not.** It proves that an export is what the instance signed
 and that nothing was altered in between. It does not protect against whoever controls the server:

@@ -168,7 +168,13 @@ pub struct LoginGuard {
     slots: Mutex<(usize, usize)>,
     released: Condvar,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Places (running or waiting) each client holds right now
+    holders: Mutex<HashMap<String, usize>>,
 }
+
+/// Places one client may hold at once among the running and waiting
+/// computations: whatever usernames it tries, it leaves the others theirs
+pub const MAX_PLACES_PER_CLIENT: usize = 8;
 
 /// Concurrent Argon2 computations (about 19 MiB each)
 const MAX_CONCURRENT_HASHES: usize = 4;
@@ -224,12 +230,27 @@ impl ThrottleKey {
 }
 
 /// Slot for one Argon2 computation, released on drop
-pub struct HashSlot<'a>(&'a LoginGuard);
+pub struct HashSlot<'a>(&'a LoginGuard, Option<ClientPlace<'a>>);
 
 impl Drop for HashSlot<'_> {
     fn drop(&mut self) {
         self.0.slots.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
         self.0.released.notify_one();
+    }
+}
+
+/// One of the places of a client, given back on drop
+struct ClientPlace<'a>(&'a LoginGuard, String);
+
+impl Drop for ClientPlace<'_> {
+    fn drop(&mut self) {
+        let mut holders = self.0.holders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = holders.get_mut(&self.1) {
+            *held -= 1;
+            if *held == 0 {
+                holders.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -239,6 +260,7 @@ impl Default for LoginGuard {
             slots: Mutex::new((0, 0)),
             released: Condvar::new(),
             failures: Mutex::new(HashMap::new()),
+            holders: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -258,7 +280,27 @@ impl LoginGuard {
             slots.1 -= 1;
         }
         slots.0 += 1;
-        Some(HashSlot(self))
+        Some(HashSlot(self, None))
+    }
+
+    /// Same, for a computation asked by `client` (an address, a known
+    /// browser, a session): `None` as well when that client already holds
+    /// its share of the places, so that one client trying many usernames
+    /// cannot keep everyone else waiting.
+    pub fn slot_for(&self, client: &str) -> Option<HashSlot<'_>> {
+        let place = {
+            let mut holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+            let held = holders.entry(client.to_string()).or_insert(0);
+            if *held >= MAX_PLACES_PER_CLIENT {
+                return None;
+            }
+            *held += 1;
+            ClientPlace(self, client.to_string())
+        };
+        // Dropping `place` on refusal gives the place back
+        let mut slot = self.slot()?;
+        slot.1 = Some(place);
+        Some(slot)
     }
 
     /// True when this key has failed `MAX_FAILURES` times recently
@@ -446,6 +488,32 @@ mod tests {
             assert_ne!(key, ThrottleKey::confirmation(5));
             assert_ne!(key, ThrottleKey::account("alice"));
         }
+    }
+
+    #[test]
+    fn one_client_holds_a_share_of_the_hashing_places_only() {
+        let guard = LoginGuard::default();
+        // One address, a new username each time: it gets its share and no more
+        let mut held: Vec<HashSlot> = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HASHES {
+            held.push(guard.slot_for("client|10.0.0.1").unwrap());
+        }
+        // The running places are taken; its further requests would wait, up to its share
+        assert_eq!(guard.holders.lock().unwrap().get("client|10.0.0.1"), Some(&MAX_CONCURRENT_HASHES));
+        guard.holders.lock().unwrap().insert("client|10.0.0.1".into(), MAX_PLACES_PER_CLIENT);
+        assert!(guard.slot_for("client|10.0.0.1").is_none());
+        // A refusal takes nothing: the count is as it was
+        assert_eq!(guard.holders.lock().unwrap().get("client|10.0.0.1"), Some(&MAX_PLACES_PER_CLIENT));
+        guard.holders.lock().unwrap().insert("client|10.0.0.1".into(), MAX_CONCURRENT_HASHES);
+        // Places given back make room again, for this client and the others
+        drop(held);
+        assert!(guard.holders.lock().unwrap().is_empty());
+        let other = guard.slot_for("client|10.0.0.2").unwrap();
+        let again = guard.slot_for("client|10.0.0.1").unwrap();
+        assert_eq!(guard.holders.lock().unwrap().len(), 2);
+        drop((other, again));
+        assert!(guard.holders.lock().unwrap().is_empty());
+        assert_eq!(guard.slots.lock().unwrap().0, 0);
     }
 
     #[test]

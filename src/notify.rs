@@ -224,7 +224,7 @@ pub fn project_event(
         if !n.enabled || !n.events.iter().any(|e| e == kind) {
             continue;
         }
-        let sent = match n.kind.as_str() {
+        let sent = deliver(n.id, || match n.kind.as_str() {
             "webhook" => url_of(&n).and_then(|url| {
                 post_json(config, url, &json!({ "event": kind, "organization": org, "project": project, "title": title, "message": body }))
             }),
@@ -233,7 +233,7 @@ pub fn project_event(
             "ntfy" => url_of(&n).and_then(|url| post_ntfy(config, url, &title, body, 0.0, None)),
             "email" => send_email(config, &n, &format!("[Vulnizard] {title}"), body),
             other => Err(anyhow!("unknown notification type: {other}")),
-        };
+        });
         if let Err(e) = sent {
             tracing::warn!("notification to '{}' failed: {e:#}", n.name);
         }
@@ -372,6 +372,10 @@ fn is_internal_v4(v4: Ipv4Addr) -> bool {
         || o[0] == 0 // "this network" 0.0.0.0/8
         || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // documentation 192.0.2.0/24
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // documentation 198.51.100.0/24
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // documentation 203.0.113.0/24
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast 192.88.99.0/24
         || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
         || o[0] >= 224 // multicast, reserved 240.0.0.0/4, broadcast
 }
@@ -407,9 +411,19 @@ fn is_internal(ip: IpAddr) -> bool {
                 // covers ::1 and :: as well (0.0.0.1 and 0.0.0.0 are internal)
                 return is_internal_v4(v4);
             }
+            // An IPv4 address behind a translator: the local NAT64 prefix
+            // 64:ff9b:1::/48 (any of its /96) and IPv4-translated ::ffff:0:0:0/96
+            if (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) || (s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0) {
+                return true;
+            }
             (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated, still routed inside)
                 || (s[0] & 0xff00) == 0xff00 // multicast ff00::/8
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo 2001::/32
+                || (s[0] == 0x2001 && s[1] == 0xdb8) // documentation 2001:db8::/32
+                || (s[0] & 0xfff0) == 0x3ff0 // documentation 3fff::/20
+                || (s[0] == 0x100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
         }
     }
 }
@@ -419,6 +433,9 @@ pub fn client_for(target: &Target) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy named in the environment would resolve the name itself: the address
+        // checked would no longer be the one reached
+        .no_proxy()
         .user_agent(concat!("vulnizard/", env!("CARGO_PKG_VERSION")));
     if let Some((host, addrs)) = &target.pinned {
         builder = builder.resolve_to_addrs(host, addrs);
@@ -586,8 +603,66 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         (Some(u), Some(p)) => builder.credentials(Credentials::new(u.clone(), p.clone())),
         _ => builder,
     };
-    builder.build().send(&message)?;
-    Ok(())
+    // The timeout above bounds each exchange, not the whole send, and not the TLS
+    // handshake of port 465: a server that accepts the connection and stays silent
+    // would hold the caller for ever. The send has a deadline of its own; past it
+    // the caller goes on, and the abandoned attempt ends with its connection.
+    let transport = builder.build();
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("smtp-send".into()).spawn(move || {
+        let _ = done.send(transport.send(&message).map(|_| ()).map_err(|e| anyhow!("{e}")));
+    })?;
+    match outcome.recv_timeout(SMTP_DEADLINE) {
+        Ok(sent) => sent,
+        Err(_) => bail!("the mail server did not finish within {} seconds", SMTP_DEADLINE.as_secs()),
+    }
+}
+
+/// Whole time given to one e-mail, connection and TLS included
+const SMTP_DEADLINE: Duration = Duration::from_secs(45);
+
+/// Failures in a row after which a destination is left alone for a while
+const FAILURES_BEFORE_PAUSE: u32 = 3;
+/// How long it is left alone
+const PAUSE: Duration = Duration::from_secs(15 * 60);
+
+fn failing() -> &'static std::sync::Mutex<std::collections::HashMap<i64, (u32, std::time::Instant)>> {
+    static FAILING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, (u32, std::time::Instant)>>> =
+        std::sync::OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
+/// Sends through a destination on behalf of the scheduler, which sends to
+/// every destination of every organization one after the other: one that
+/// failed several times in a row is left alone for a while instead of
+/// costing its timeout again at each message. The pause is kept in memory:
+/// a restart forgets it. A test send asked by a person does not go through here.
+pub fn deliver(destination_id: i64, send: impl FnOnce() -> Result<()>) -> Result<()> {
+    deliver_at(destination_id, std::time::Instant::now(), send)
+}
+
+fn deliver_at(destination_id: i64, now: std::time::Instant, send: impl FnOnce() -> Result<()>) -> Result<()> {
+    {
+        let failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, last)) = failing.get(&destination_id) {
+            if *count >= FAILURES_BEFORE_PAUSE && now.saturating_duration_since(*last) < PAUSE {
+                bail!("left alone for {} minutes after {count} failures in a row", PAUSE.as_secs() / 60);
+            }
+        }
+    }
+    let sent = send();
+    let mut failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+    match &sent {
+        Ok(()) => {
+            failing.remove(&destination_id);
+        }
+        Err(_) => {
+            let entry = failing.entry(destination_id).or_insert((0, now));
+            // After a pause, one more failure is enough to pause again
+            *entry = (entry.0.saturating_add(1), now);
+        }
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -618,6 +693,17 @@ mod tests {
             "http://[fd00::1]/",
             "http://[fe80::1]/",
             "http://[ff02::1]/",
+            "http://192.0.2.1/",
+            "http://198.51.100.7/",
+            "http://203.0.113.9/",
+            "http://192.88.99.1/",
+            "http://[64:ff9b:1::a00:1]/",    // local NAT64 of 10.0.0.1
+            "http://[::ffff:0:10.0.0.1]/",   // IPv4-translated
+            "http://[fec0::1]/",
+            "http://[2001:0:1::1]/",         // Teredo
+            "http://[2001:db8::1]/",
+            "http://[3fff::1]/",
+            "http://[100::1]/",
             "http://user:pass@8.8.8.8/",
             "http://localhost/",
         ] {
@@ -733,6 +819,32 @@ mod tests {
         // A part with nothing in it is not announced
         d.expired.clear();
         assert!(!acceptance_summary(&config, &d).contains("expired"));
+    }
+
+    #[test]
+    fn a_destination_that_keeps_failing_is_left_alone_for_a_while() {
+        let start = std::time::Instant::now();
+        let later = |seconds: u64| start + Duration::from_secs(seconds);
+        // Identifiers no other test uses
+        let (dead, fine) = (-4_001, -4_002);
+        let mut attempts = 0;
+        let mut fail = |at| deliver_at(dead, at, || { attempts += 1; Err(anyhow!("refused")) });
+        // Three failures in a row, each really tried
+        for second in 0..3 {
+            assert_eq!(fail(later(second)).unwrap_err().to_string(), "refused");
+        }
+        // Then it is not tried at all for a quarter of an hour
+        let paused = fail(later(60)).unwrap_err().to_string();
+        assert!(paused.starts_with("left alone for 15 minutes"), "{paused}");
+        assert!(fail(later(14 * 60)).is_err());
+        // After the pause it is tried again; one more failure pauses it again
+        assert_eq!(fail(later(16 * 60)).unwrap_err().to_string(), "refused");
+        assert!(fail(later(17 * 60)).unwrap_err().to_string().starts_with("left alone"));
+        assert_eq!(attempts, 4);
+        // A success forgets the failures; another destination never noticed
+        assert!(deliver_at(dead, later(40 * 60), || Ok(())).is_ok());
+        assert_eq!(deliver_at(dead, later(41 * 60), || Err(anyhow!("refused"))).unwrap_err().to_string(), "refused");
+        assert!(deliver_at(fine, later(1), || Ok(())).is_ok());
     }
 
     #[test]

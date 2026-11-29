@@ -371,6 +371,14 @@ enum WatchAction {
     },
 }
 
+/// Text read from the database, as a terminal may be shown it: a CVE
+/// description comes from third parties and a name from whoever typed it, and
+/// a control character in them would be obeyed by the terminal (title, colours,
+/// cleared screen) instead of displayed.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\t').collect()
+}
+
 #[derive(Subcommand)]
 enum CompletionsAction {
     /// Generate shell completions
@@ -429,10 +437,15 @@ fn main() -> Result<()> {
                         println!("    every entry chains to the previous one; head {}", if v.head.is_empty() { "(empty log)" } else { &v.head });
                         match key {
                             Some(_) => println!("    signed by the expected key {}", v.key_fingerprint),
-                            None => println!(
-                                "    signed by key {} — compare it with the one shown by the instance, or pass --key",
-                                v.key_fingerprint
-                            ),
+                            None => {
+                                // The file is consistent with the key it carries, which anybody can
+                                // make: that is not a verification, and the exit code says so
+                                println!(
+                                    "SIGNER NOT VERIFIED: signed by key {} — compare it with the one shown by the instance, or pass --key",
+                                    v.key_fingerprint
+                                );
+                                std::process::exit(2);
+                            }
                         }
                     }
                     Err(reason) => {
@@ -806,7 +819,10 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
             let (account, _) = db
                 .get_credentials(&username)?
                 .ok_or_else(|| anyhow::anyhow!("No web account named '{}'", username))?;
-            db.set_password(account.id, &auth::hash_password(&read_password(password_stdin, &account.username)?)?)?;
+            if db.reset_password(account.id, &auth::hash_password(&read_password(password_stdin, &account.username)?)?)? {
+                db.log_security_event(&db::Actor::system("cli"), Some(account.id), "mfa_reset", Some("with the password reset"))?;
+                println!("Two-step sign-in reset for '{}': the passkeys and codes of the account are removed", account.username);
+            }
             println!("Password updated for '{}'", account.username);
         }
         UserAction::ResetMfa { username } => {
@@ -847,7 +863,7 @@ fn cmd_info(db: &Database, cve_id: &str) -> Result<()> {
 
             if let Some(ref desc) = cve.description {
                 println!("Description:");
-                println!("  {}", desc);
+                println!("  {}", plain(desc));
                 println!();
             }
 
@@ -890,7 +906,7 @@ fn cmd_info(db: &Database, cve_id: &str) -> Result<()> {
                     println!("  Metasploit module: {}", msf);
                 }
                 for url in cve.exploit_urls.iter().take(5) {
-                    println!("  - {}", url);
+                    println!("  - {}", plain(url));
                 }
                 if cve.exploit_urls.len() > 5 {
                     println!("  ... and {} more", cve.exploit_urls.len() - 5);
@@ -963,7 +979,7 @@ fn cmd_info(db: &Database, cve_id: &str) -> Result<()> {
             if !cve.references.is_empty() {
                 println!("References:");
                 for r in cve.references.iter().take(5) {
-                    println!("  - {}", r.url);
+                    println!("  - {}", plain(&r.url));
                 }
                 if cve.references.len() > 5 {
                     println!("  ... and {} more", cve.references.len() - 5);
@@ -1062,7 +1078,7 @@ fn cmd_project(db: &Database, action: ProjectAction) -> Result<()> {
                         desc.to_string()
                     };
                     let created = project.created_at.as_deref().unwrap_or("-");
-                    println!("{:<30} {:<40} {}", project.name, desc_truncated, created);
+                    println!("{:<30} {:<40} {}", plain(&project.name), plain(&desc_truncated), created);
                 }
             }
         }
@@ -1121,7 +1137,7 @@ fn cmd_app(db: &Database, action: AppAction) -> Result<()> {
                     let version = app.version.as_deref().unwrap_or("-");
                     let vendor = app.vendor.as_deref().unwrap_or("-");
                     let ecosystem = app.ecosystem.as_deref().unwrap_or("-");
-                    println!("{:<25} {:<12} {:<15} {:<15}", app.name, version, vendor, ecosystem);
+                    println!("{:<25} {:<12} {:<15} {:<15}", plain(&app.name), plain(version), plain(vendor), plain(ecosystem));
                 }
             }
         }
@@ -1260,6 +1276,7 @@ fn cmd_watch(db: &Database, action: WatchAction) -> Result<()> {
                             entry.app_name.clone()
                         };
 
+                        let app_str = plain(&app_str);
                         println!(
                             "{:<16} {:>6} {:<14} {:<10} {:<10} {:<20} {}",
                             entry.entry.cve_id,

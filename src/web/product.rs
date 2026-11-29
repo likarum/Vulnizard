@@ -14,8 +14,8 @@ use super::pages::{load_summary_project, nonempty, redirect, HtmlResult};
 use super::views::{self, enc, layout, product_url, Listing, Nav, SortKey, PAGE};
 use super::{blocking, AppError, St, User, SESSION_TTL_SECS};
 use crate::db::{
-    state_at, timeline, Account, Database, LifecycleEvent, Org, OrgProject, ProjectChange, ProjectSummary, ScopedApplication,
-    ScopedSubscription, StateItem, TriageItem,
+    Account, Database, LifecycleEvent, Org, OrgProject, PastState, ProjectChange, ProjectSummary, ScopedApplication,
+    ScopedSubscription, StateItem, Timeline, TriageItem,
 };
 use crate::deadlines::{band, overdue_per_day, EntryTrack, Figures, BANDS};
 use crate::rbac::{Permission, Role};
@@ -126,10 +126,30 @@ impl Scope {
         Ok(db.recent_project_changes(user.id, self.project_id(), self.org.as_deref(), limit)?)
     }
 
-    fn events(&self, db: &Database, user: &Account) -> Result<Vec<LifecycleEvent>, AppError> {
-        let mut rows = db.lifecycle_events(user.id, self.project_id())?;
-        rows.retain(|e| self.org.as_ref().is_none_or(|org| e.org == *org));
+    /// Who decided what: the events of the scope that are not detections
+    fn decisions(&self, db: &Database, user: &Account) -> Result<Vec<LifecycleEvent>, AppError> {
+        let mut rows = Vec::new();
+        db.each_lifecycle_event(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, true, |event| rows.push(event))?;
         Ok(rows)
+    }
+
+    /// The activity of each day from `from` to `to`, and the entries as they
+    /// were at the end of the day `at`, read in one pass over the history:
+    /// what is kept is a line per day and an event per entry, not the history
+    fn history(
+        &self,
+        db: &Database,
+        user: &Account,
+        from: NaiveDate,
+        to: NaiveDate,
+        at: NaiveDate,
+    ) -> Result<(Vec<crate::db::DayStats>, Vec<StateItem>), AppError> {
+        let (mut days, mut past) = (Timeline::new(from, to), PastState::new(at));
+        db.each_lifecycle_event(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, false, |event| {
+            days.add(&event);
+            past.add(event);
+        })?;
+        Ok((days.finish(), past.finish()))
     }
 
     /// The history of each entry, with the delays of its organization
@@ -1301,16 +1321,15 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
     };
     let at = nonempty(&q.at)
         .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-        .map(|d| d.min(today))
+        // Between a day no history can precede and today: the arithmetic below stays in range
+        .map(|d| d.clamp(NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or(today), today))
         .unwrap_or(today);
     // The window always contains the selected day
     let to = if at < today - Duration::days(days - 1) { at + Duration::days(days / 2).min(today - at) } else { today };
     let from = to - Duration::days(days - 1);
 
-    let events = scope.events(db, user)?;
-    let stats = timeline(&events, from, to);
+    let (stats, mut state) = scope.history(db, user, from, to, at)?;
     let accepted: Vec<(String, i64)> = stats.iter().map(|d| (d.day.clone(), d.accepted_total)).collect();
-    let mut state = state_at(&events, at);
     let in_status = {
         let counts: Vec<String> = state.iter().map(|s| s.status.clone()).collect();
         move |status: &str| counts.iter().filter(|s| *s == status).count() as i64
@@ -1508,7 +1527,8 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
     let filter = nonempty(&q.decision)
         .filter(|d| DECISIONS.iter().any(|(key, _)| key == d))
         .unwrap_or_else(|| "accepted".into());
-    let events = scope.events(db, user)?;
+    // Detections are never listed here: they are not read at all
+    let events = scope.decisions(db, user)?;
     let matches = |e: &LifecycleEvent| match (e.kind.as_str(), filter.as_str()) {
         ("detected", _) => false,
         (_, "all") => true,

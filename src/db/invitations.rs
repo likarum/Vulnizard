@@ -149,7 +149,7 @@ impl Database {
     }
 
     /// Whether the account holds a role given directly at this level
-    fn is_direct_member(&self, user_id: i64, scope: Scope) -> Result<bool> {
+    pub fn is_direct_member(&self, user_id: i64, scope: Scope) -> Result<bool> {
         let sql = match scope {
             Scope::Organization(_) => "SELECT EXISTS(SELECT 1 FROM memberships WHERE organization_id = ?1 AND user_id = ?2)",
             Scope::Project(_) => "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE project_id = ?1 AND user_id = ?2)",

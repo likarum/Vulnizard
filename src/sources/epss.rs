@@ -9,6 +9,9 @@ use crate::sources::{CveSource, SyncOptions, SyncResult};
 
 const EPSS_URL: &str = "https://epss.cyentia.com/epss_scores-current.csv.gz";
 
+/// Largest EPSS file accepted once decompressed
+const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub struct EpssSource {
     client: reqwest::blocking::Client,
     url: String,
@@ -44,11 +47,16 @@ impl EpssSource {
             .with_context(|| "Failed to read EPSS response")?;
 
         // Décompression gzip
-        let mut decoder = GzDecoder::new(&bytes[..]);
+        // The scores of every CVE are a few tens of megabytes: a file that expands
+        // far beyond is not the one expected
+        let mut decoder = GzDecoder::new(&bytes[..]).take(MAX_DECOMPRESSED_BYTES + 1);
         let mut csv_data = String::new();
         decoder
             .read_to_string(&mut csv_data)
             .with_context(|| "Failed to decompress EPSS data")?;
+        if csv_data.len() as u64 > MAX_DECOMPRESSED_BYTES {
+            anyhow::bail!("the EPSS file expands beyond {} MiB", MAX_DECOMPRESSED_BYTES / (1024 * 1024));
+        }
 
         // Parse CSV
         let mut scores = Vec::new();

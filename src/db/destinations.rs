@@ -64,6 +64,10 @@ END;
 INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '13');
 "#;
 
+/// Destinations a project may own: each one is a send, one after the other,
+/// at every event of the project
+pub const MAX_PROJECT_DESTINATIONS: usize = 20;
+
 pub const DESTINATION_KINDS: [(&str, &str); 4] = [
     ("email", "Email"),
     ("ntfy", "ntfy topic"),
@@ -568,7 +572,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 33);
+        assert_eq!(db.schema_version().unwrap(), 34);
         let settings = |id: i64| {
             let d = db.get_destination(id).unwrap().unwrap();
             (d.events, d.min_cvss, d.enabled)
@@ -689,7 +693,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 33);
+        assert_eq!(db.schema_version().unwrap(), 34);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         // The browser destinations are gone, of the instance and of the project alike
         assert!(db.get_destination(instance_browsers).unwrap().is_none() && db.get_destination(project_browsers).unwrap().is_none());
@@ -724,7 +728,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 33);
+        assert_eq!(db.schema_version().unwrap(), 34);
         assert_eq!(db.list_all_destinations().unwrap().len(), 2);
     }
 }

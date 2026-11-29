@@ -498,7 +498,8 @@ impl Database {
             return Ok(false);
         }
         let owners: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM memberships WHERE organization_id = ?1 AND role = 'owner'",
+            "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.organization_id = ?1 AND m.role = 'owner' AND u.disabled = 0",
             params![org_id],
             |r| r.get(0),
         )?;
@@ -704,12 +705,27 @@ impl Database {
 
     // ---------- reset ----------
 
+    /// Sets the password of an account on behalf of someone else (an
+    /// administrator, the command line): whoever knew the old one is out.
+    /// Sessions and API tokens go, as with any password change, and so do the
+    /// second factors: a passkey signs in by itself, so one registered by
+    /// whoever held the old password would survive the reset. The account
+    /// signs in with the new password and enrols again if a factor is
+    /// required. Returns whether a factor was removed.
+    pub fn reset_password(&self, user_id: i64, password_hash: &str) -> Result<bool> {
+        let had_factor = self.has_second_factor(user_id)?;
+        self.set_password(user_id, password_hash)?;
+        self.reset_mfa(user_id)?;
+        Ok(had_factor)
+    }
+
     /// Removes every second factor of an account and closes its sessions
     /// (lost device). The account signs in with its password alone, and
     /// enrols again if a second factor is required.
     pub fn reset_mfa(&self, user_id: i64) -> Result<()> {
         let tx = self.write_tx()?;
-        for table in ["mfa_totp", "mfa_passkeys", "mfa_recovery_codes", "mfa_pending", "sessions"] {
+        // The tokens too: one made by whoever held the account would outlive the reset
+        for table in ["mfa_totp", "mfa_passkeys", "mfa_recovery_codes", "mfa_pending", "sessions", "api_tokens"] {
             tx.execute(&format!("DELETE FROM {table} WHERE user_id = ?1"), params![user_id])?;
         }
         tx.commit()?;
@@ -932,5 +948,19 @@ mod tests {
         db.reset_mfa(alice).unwrap();
         assert!(!db.has_second_factor(alice).unwrap());
         assert!(db.get_session_account("session").unwrap().is_none());
+
+        // A password set by someone else puts out whoever knew the old one: a passkey
+        // registered meanwhile would sign in by itself, so the factors go with the sessions
+        // and the tokens
+        assert!(db.add_passkey(alice, "left by an intruder", "cred2", "{}").unwrap());
+        db.create_session(alice, "another", 3600).unwrap();
+        db.create_api_token(alice, "script", "tokenhash").unwrap();
+        assert!(db.reset_password(alice, "new-hash").unwrap());
+        assert!(!db.has_second_factor(alice).unwrap());
+        assert!(db.get_session_account("another").unwrap().is_none());
+        assert!(db.get_token_account("tokenhash").unwrap().is_none());
+        assert_eq!(db.get_credentials("alice").unwrap().unwrap().1, "new-hash");
+        // Without a factor there is nothing to say about one
+        assert!(!db.reset_password(alice, "newer-hash").unwrap());
     }
 }

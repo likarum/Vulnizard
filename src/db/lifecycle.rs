@@ -439,15 +439,28 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
-        let comment = format!(
-            "no longer affected after upgrade to {}",
-            app.version.as_deref().unwrap_or("?")
-        );
+        let comment = format!("{}{}", super::watchlist::CLOSED_BY_UPGRADE, app.version.as_deref().unwrap_or("?"));
         let mut closed = 0;
         for (entry_id, cve_id) in open {
             if !matching.contains(&cve_id) {
                 self.change_entry_status(entry_id, CveStatus::Treated, actor, Some(&comment))?;
                 closed += 1;
+            }
+        }
+        // The other way round: an entry closed by an earlier version change, whose CVE
+        // affects the version the application is now at (a rollback), is to review again
+        let closed_before: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT id, cve_id, notes FROM watchlist_entries WHERE app_id = ?1 AND status = 'treated'")?;
+            let rows = stmt
+                .query_map(params![app_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (entry_id, cve_id, notes) in closed_before {
+            if matching.contains(&cve_id) && self.closed_by_upgrade(entry_id, notes.as_deref())? {
+                self.change_entry_status(entry_id, CveStatus::Untreated, actor, Some(super::watchlist::AFFECTED_AGAIN))?;
             }
         }
         Ok((new_entries, closed))
@@ -461,11 +474,13 @@ impl Database {
 impl Database {
     /// Every lifecycle event of the user's projects (or of one project),
     /// oldest first.
+    #[cfg(test)]
     pub fn lifecycle_events(&self, user_id: i64, project_id: Option<i64>) -> Result<Vec<LifecycleEvent>> {
         self.lifecycle_events_for(Some(user_id), project_id)
     }
 
     /// Same, for a user (`Some`) or without access filter (`None`: the local operator)
+    #[cfg(test)]
     pub fn lifecycle_events_for(&self, user_id: Option<i64>, project_id: Option<i64>) -> Result<Vec<LifecycleEvent>> {
         self.lifecycle_events_reaching(user_id, project_id, super::Reach::View)
     }
@@ -473,100 +488,206 @@ impl Database {
     /// The events the rights of a user reach. `Reach::Summary` also takes
     /// those of the projects the user is only executive of: for counting
     /// them (the figures), never for showing them.
+    #[cfg(test)]
     pub(super) fn lifecycle_events_reaching(
         &self,
         user_id: Option<i64>,
         project_id: Option<i64>,
         reach: super::Reach,
     ) -> Result<Vec<LifecycleEvent>> {
+        let mut events = Vec::new();
+        self.each_lifecycle_event(user_id, project_id, None, reach, false, |event| events.push(event))?;
+        Ok(events)
+    }
+
+    /// Hands the events a reader reaches to `each`, oldest first, one at a
+    /// time: nothing is kept here, so what a view holds is what it builds
+    /// from them (one line per entry, one per day), not the history. `org`
+    /// narrows to the organization of that name; `decisions_only` leaves the
+    /// detections out (the audit of who decided what).
+    pub(crate) fn each_lifecycle_event(
+        &self,
+        user_id: Option<i64>,
+        project_id: Option<i64>,
+        org: Option<&str>,
+        reach: super::Reach,
+        decisions_only: bool,
+        mut each: impl FnMut(LifecycleEvent),
+    ) -> Result<()> {
+        // What a view builds from a history still grows with the number of entries it
+        // ever held. A large one is read by a few requests at once only, like a keyword
+        // search: the others are told to come back, instead of adding up in memory.
+        let large: bool = self.conn().query_row(
+            &format!(
+                "SELECT COUNT(*) > {LARGE_HISTORY} FROM (
+                     SELECT 1 FROM watchlist_events e JOIN organizations o ON o.id = e.organization_id
+                     {scope} AND (?3 IS NULL OR o.name = ?3) LIMIT {LARGE_HISTORY} + 1)",
+                scope = event_scope(reach),
+            ),
+            params![user_id, project_id, org],
+            |r| r.get(0),
+        )?;
+        let _place = match large {
+            true => Some(super::platform::KeywordSlot::take_from(&LARGE_HISTORIES)?),
+            false => None,
+        };
         let mut stmt = self.conn().prepare(&format!(
-            "SELECT e.id, e.entry_id, o.name, e.project_name, e.cve_id, e.app_name, e.app_version, e.at, e.kind,
-                    e.status, e.previous, e.actor, e.comment, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0),
-                    e.user_id IS NULL, NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = e.project_id)
-             FROM watchlist_events e
-             JOIN organizations o ON o.id = e.organization_id
-             LEFT JOIN cves c ON c.cve_id = e.cve_id
-             WHERE (?2 IS NULL OR e.project_id = ?2)
-               -- a role on the organization shows its whole history, deleted
-               -- projects included; a project role shows that project only
-               AND (?1 IS NULL
-                    OR EXISTS(SELECT 1 FROM {org_view} a WHERE a.organization_id = o.id AND a.user_id = ?1)
-                    OR EXISTS(SELECT 1 FROM {project_view} pa WHERE pa.project_id = e.project_id AND pa.user_id = ?1))
-             ORDER BY e.id",
-            org_view = reach.org_view(),
-            project_view = reach.project_view(),
+            "{EVENT_SELECT} {scope} AND (?3 IS NULL OR o.name = ?3) AND (?4 = 0 OR e.kind != 'detected') ORDER BY e.id",
+            scope = event_scope(reach),
         ))?;
-        let rows = stmt
-            .query_map(params![user_id, project_id], |r| {
-                Ok(LifecycleEvent {
-                    id: r.get(0)?,
-                    entry_id: r.get(1)?,
-                    org: r.get(2)?,
-                    project: r.get(3)?,
-                    cve_id: r.get(4)?,
-                    app_name: r.get(5)?,
-                    app_version: r.get(6)?,
-                    at: r.get(7)?,
-                    kind: r.get(8)?,
-                    status: r.get(9)?,
-                    previous: r.get(10)?,
-                    actor: r.get(11)?,
-                    comment: r.get(12)?,
-                    cvss: r.get(13)?,
-                    kev: r.get::<_, i64>(14)? != 0,
-                    automatic: r.get(15)?,
-                    project_deleted: r.get(16)?,
-                })
-            })?
+        let mut rows = stmt.query(params![user_id, project_id, org, decisions_only])?;
+        while let Some(row) = rows.next()? {
+            each(lifecycle_event(row)?);
+        }
+        Ok(())
+    }
+
+    /// One page of the events a reader reaches, most recent first, and how
+    /// many there are: of one kind (`detected`, `status`, `removed`) or all,
+    /// the decisions being those to one status or all. Cut by the database.
+    pub fn lifecycle_events_page(
+        &self,
+        user_id: Option<i64>,
+        project_id: Option<i64>,
+        kind: Option<&str>,
+        decision: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(usize, Vec<LifecycleEvent>)> {
+        let wanted = format!(
+            "{scope} AND (?3 IS NULL OR e.kind = ?3) AND (e.kind != 'status' OR ?4 IS NULL OR e.status = ?4)",
+            scope = event_scope(super::Reach::View),
+        );
+        let total: i64 = self.conn().query_row(
+            &format!("SELECT COUNT(*) FROM watchlist_events e JOIN organizations o ON o.id = e.organization_id {wanted}"),
+            params![user_id, project_id, kind, decision],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn().prepare(&format!("{EVENT_SELECT} {wanted} ORDER BY e.id DESC LIMIT {limit} OFFSET {offset}"))?;
+        let events = stmt
+            .query_map(params![user_id, project_id, kind, decision], lifecycle_event)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok((total as usize, events))
     }
 }
 
-/// Day-by-day activity and stock between two dates (inclusive), computed by
-/// replaying the events. Days without event are present, carrying the stock.
-pub fn timeline(events: &[LifecycleEvent], from: NaiveDate, to: NaiveDate) -> Vec<DayStats> {
-    /// Entries to review per severity band, and accepted risks
-    #[derive(Clone, Copy, Default)]
-    struct Stock {
-        open: [i64; 5],
-        accepted: i64,
-    }
-    impl Stock {
-        fn count(&mut self, status: &str, band: usize, by: i64) {
-            match status {
-                "untreated" => self.open[band] += by,
-                "accepted" => self.accepted += by,
-                _ => {}
-            }
+/// Events beyond which reading a history counts as a costly operation
+const LARGE_HISTORY: i64 = 50_000;
+/// Large histories being read right now
+static LARGE_HISTORIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const EVENT_SELECT: &str = "SELECT e.id, e.entry_id, o.name, e.project_name, e.cve_id, e.app_name, e.app_version, e.at, e.kind,
+            e.status, e.previous, e.actor, e.comment, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0),
+            e.user_id IS NULL, NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = e.project_id)
+     FROM watchlist_events e
+     JOIN organizations o ON o.id = e.organization_id
+     LEFT JOIN cves c ON c.cve_id = e.cve_id";
+
+/// Which events a reader (`?1`, none: the local operator) reaches, of one
+/// project (`?2`) or all: a role on the organization shows its whole history,
+/// deleted projects included; a project role shows that project only
+fn event_scope(reach: super::Reach) -> String {
+    format!(
+        "WHERE (?2 IS NULL OR e.project_id = ?2)
+           AND (?1 IS NULL
+                OR EXISTS(SELECT 1 FROM {org_view} a WHERE a.organization_id = o.id AND a.user_id = ?1)
+                OR EXISTS(SELECT 1 FROM {project_view} pa WHERE pa.project_id = e.project_id AND pa.user_id = ?1))",
+        org_view = reach.org_view(),
+        project_view = reach.project_view(),
+    )
+}
+
+fn lifecycle_event(r: &rusqlite::Row) -> rusqlite::Result<LifecycleEvent> {
+    Ok(LifecycleEvent {
+        id: r.get(0)?,
+        entry_id: r.get(1)?,
+        org: r.get(2)?,
+        project: r.get(3)?,
+        cve_id: r.get(4)?,
+        app_name: r.get(5)?,
+        app_version: r.get(6)?,
+        at: r.get(7)?,
+        kind: r.get(8)?,
+        status: r.get(9)?,
+        previous: r.get(10)?,
+        actor: r.get(11)?,
+        comment: r.get(12)?,
+        cvss: r.get(13)?,
+        kev: r.get::<_, i64>(14)? != 0,
+        automatic: r.get(15)?,
+        project_deleted: r.get(16)?,
+    })
+}
+
+/// Entries to review per severity band, and accepted risks
+#[derive(Clone, Copy, Default)]
+struct Stock {
+    open: [i64; 5],
+    accepted: i64,
+}
+
+impl Stock {
+    fn count(&mut self, status: &str, band: usize, by: i64) {
+        match status {
+            "untreated" => self.open[band] += by,
+            "accepted" => self.accepted += by,
+            _ => {}
         }
-        fn write(&self, stats: &mut DayStats) {
-            stats.open = self.open.iter().sum();
-            stats.open_by_severity = self.open;
-            stats.accepted_total = self.accepted;
+    }
+
+    fn write(&self, stats: &mut DayStats) {
+        stats.open = self.open.iter().sum();
+        stats.open_by_severity = self.open;
+        stats.accepted_total = self.accepted;
+    }
+}
+
+/// Day-by-day activity and stock between two dates (inclusive), built from
+/// the events given one at a time, oldest first. What it keeps is one line
+/// per day of the window and the status of each entry, not the events.
+pub struct Timeline {
+    from: NaiveDate,
+    to: NaiveDate,
+    from_s: String,
+    to_s: String,
+    /// Status and severity band of each entry
+    status: BTreeMap<i64, (String, usize)>,
+    per_day: BTreeMap<String, DayStats>,
+    stock: Stock,
+    /// Stock at the end of the day before `from`
+    carried: Stock,
+}
+
+impl Timeline {
+    pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
+        Timeline {
+            from,
+            to,
+            from_s: from.to_string(),
+            to_s: to.to_string(),
+            status: BTreeMap::new(),
+            per_day: BTreeMap::new(),
+            stock: Stock::default(),
+            carried: Stock::default(),
         }
     }
-    // Status and severity band of each entry
-    let mut status: BTreeMap<i64, (String, usize)> = BTreeMap::new();
-    let mut per_day: BTreeMap<String, DayStats> = BTreeMap::new();
-    let (from_s, to_s) = (from.to_string(), to.to_string());
-    let mut stock = Stock::default();
-    // Stock at the end of the day before `from`
-    let mut carried = Stock::default();
-    for e in events {
+
+    pub fn add(&mut self, e: &LifecycleEvent) {
         let day = e.day();
-        if day > to_s.as_str() {
-            break;
+        if day > self.to_s.as_str() {
+            return;
         }
-        let in_range = day >= from_s.as_str();
-        let stats = per_day.entry(day.to_string()).or_default();
+        let in_range = day >= self.from_s.as_str();
         // The severity is the one the CVE has today, on every event of the entry
         let band = crate::deadlines::band(e.cvss);
+        // Only the days of the window are kept; the stock is carried up to them
+        let mut before_window = DayStats::default();
+        let stats = if in_range { self.per_day.entry(day.to_string()).or_default() } else { &mut before_window };
         let before = match (e.kind.as_str(), e.status.as_deref()) {
             ("detected", _) => {
                 stats.new += 1;
-                stock.count("untreated", band, 1);
-                status.insert(e.entry_id, ("untreated".into(), band))
+                self.stock.count("untreated", band, 1);
+                self.status.insert(e.entry_id, ("untreated".into(), band))
             }
             ("status", Some(new)) => {
                 match new {
@@ -575,80 +696,113 @@ pub fn timeline(events: &[LifecycleEvent], from: NaiveDate, to: NaiveDate) -> Ve
                     "not_applicable" => stats.not_applicable += 1,
                     _ => stats.reopened += 1,
                 }
-                stock.count(new, band, 1);
-                status.insert(e.entry_id, (new.to_string(), band))
+                self.stock.count(new, band, 1);
+                self.status.insert(e.entry_id, (new.to_string(), band))
             }
-            ("removed", _) => status.remove(&e.entry_id),
+            ("removed", _) => self.status.remove(&e.entry_id),
             _ => None,
         };
         if let Some((previous, band)) = before {
-            stock.count(&previous, band, -1);
+            self.stock.count(&previous, band, -1);
         }
-        stock.write(stats);
+        self.stock.write(stats);
         if !in_range {
-            carried = stock;
+            self.carried = self.stock;
         }
     }
 
-    let mut out = Vec::new();
-    let mut day = from;
-    while day <= to {
-        let key = day.to_string();
-        let mut stats = per_day.remove(&key).unwrap_or_else(|| {
-            let mut quiet = DayStats::default();
-            carried.write(&mut quiet);
-            quiet
-        });
-        stats.day = key;
-        carried = Stock { open: stats.open_by_severity, accepted: stats.accepted_total };
-        out.push(stats);
-        match day.succ_opt() {
-            Some(next) => day = next,
-            None => break,
+    /// One line per day of the window; days without event carry the stock
+    pub fn finish(mut self) -> Vec<DayStats> {
+        let mut out = Vec::new();
+        let mut carried = self.carried;
+        let mut day = self.from;
+        while day <= self.to {
+            let key = day.to_string();
+            let mut stats = self.per_day.remove(&key).unwrap_or_else(|| {
+                let mut quiet = DayStats::default();
+                carried.write(&mut quiet);
+                quiet
+            });
+            stats.day = key;
+            carried = Stock { open: stats.open_by_severity, accepted: stats.accepted_total };
+            out.push(stats);
+            match day.succ_opt() {
+                Some(next) => day = next,
+                None => break,
+            }
         }
+        out
     }
-    out
 }
 
-/// The entries as they were at the end of the given day
-pub fn state_at(events: &[LifecycleEvent], day: NaiveDate) -> Vec<StateItem> {
-    let limit = day.to_string();
-    let mut state: BTreeMap<i64, StateItem> = BTreeMap::new();
+/// Day-by-day activity and stock between two dates (inclusive), from events
+/// held in memory (the tests): see [`Timeline`].
+#[cfg(test)]
+pub fn timeline(events: &[LifecycleEvent], from: NaiveDate, to: NaiveDate) -> Vec<DayStats> {
+    let mut timeline = Timeline::new(from, to);
     for e in events {
-        if e.day() > limit.as_str() {
-            break;
+        timeline.add(e);
+    }
+    timeline.finish()
+}
+
+/// The entries as they were at the end of a day, built from the events given
+/// one at a time, oldest first: it keeps the last event of each entry that
+/// existed that day, not the history.
+pub struct PastState {
+    limit: String,
+    state: BTreeMap<i64, StateItem>,
+}
+
+impl PastState {
+    pub fn new(day: NaiveDate) -> Self {
+        PastState { limit: day.to_string(), state: BTreeMap::new() }
+    }
+
+    pub fn add(&mut self, e: LifecycleEvent) {
+        if e.day() > self.limit.as_str() {
+            return;
         }
-        match (e.kind.as_str(), e.status.as_deref()) {
+        match (e.kind.as_str(), e.status.clone()) {
             ("removed", _) => {
-                state.remove(&e.entry_id);
+                self.state.remove(&e.entry_id);
             }
             (_, Some(status)) => {
-                state.insert(
-                    e.entry_id,
-                    StateItem {
-                        status: status.to_string(),
-                        event: e.clone(),
-                    },
-                );
+                self.state.insert(e.entry_id, StateItem { status, event: e });
             }
             _ => {}
         }
     }
-    let mut items: Vec<StateItem> = state.into_values().collect();
-    let rank = |s: &str| match s {
-        "untreated" => 0,
-        "accepted" => 1,
-        "treated" => 2,
-        _ => 3,
-    };
-    items.sort_by(|a, b| {
-        rank(&a.status)
-            .cmp(&rank(&b.status))
-            .then(b.event.kev.cmp(&a.event.kev))
-            .then(b.event.cvss.partial_cmp(&a.event.cvss).unwrap_or(std::cmp::Ordering::Equal))
-            .then(b.event.cve_id.cmp(&a.event.cve_id))
-    });
-    items
+
+    /// To review first, then by urgency
+    pub fn finish(self) -> Vec<StateItem> {
+        let mut items: Vec<StateItem> = self.state.into_values().collect();
+        let rank = |s: &str| match s {
+            "untreated" => 0,
+            "accepted" => 1,
+            "treated" => 2,
+            _ => 3,
+        };
+        items.sort_by(|a, b| {
+            rank(&a.status)
+                .cmp(&rank(&b.status))
+                .then(b.event.kev.cmp(&a.event.kev))
+                .then(b.event.cvss.partial_cmp(&a.event.cvss).unwrap_or(std::cmp::Ordering::Equal))
+                .then(b.event.cve_id.cmp(&a.event.cve_id))
+        });
+        items
+    }
+}
+
+/// The entries as they were at the end of the given day, from events held in
+/// memory (the tests): see [`PastState`].
+#[cfg(test)]
+pub fn state_at(events: &[LifecycleEvent], day: NaiveDate) -> Vec<StateItem> {
+    let mut past = PastState::new(day);
+    for e in events {
+        past.add(e.clone());
+    }
+    past.finish()
 }
 
 #[cfg(test)]
@@ -690,6 +844,34 @@ mod tests {
                 params![day, event_id],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_large_history_is_read_by_a_few_requests_at_once() {
+        let (db, alice, project, _) = setup();
+        let count = |db: &Database| {
+            let mut seen = 0;
+            db.each_lifecycle_event(Some(alice), Some(project), None, crate::db::Reach::View, false, |_| seen += 1).map(|_| seen)
+        };
+        // A history of ordinary size is read whatever else is being read
+        let held: Vec<_> = (0..4).map(|_| crate::db::platform::KeywordSlot::take_from(&LARGE_HISTORIES).unwrap()).collect();
+        let small = count(&db).unwrap();
+        // A large one takes one of the few places: none is left here
+        db.conn()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?2)
+                 INSERT INTO watchlist_events (organization_id, project_id, project_name, entry_id, cve_id, app_name, at, kind, status, actor)
+                 SELECT p.organization_id, p.id, p.name, 1000000 + i, 'CVE-2024-0001', 'widget', datetime('now'), 'detected', 'untreated', 'system'
+                 FROM n, projects p WHERE p.id = ?1",
+                params![project, LARGE_HISTORY],
+            )
+            .unwrap();
+        let refused = count(&db).unwrap_err();
+        assert!(refused.is::<crate::db::Busy>(), "{refused}");
+        // Places given back, it is read, and its place is given back in turn
+        drop(held);
+        assert_eq!(count(&db).unwrap(), small + LARGE_HISTORY as usize + 1);
+        assert_eq!(LARGE_HISTORIES.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

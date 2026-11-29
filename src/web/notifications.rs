@@ -401,6 +401,12 @@ pub async fn project_destination_create(
         let kind = field(&fields, "kind");
         let name = destination_name(&fields)?;
         let settings = destination_config(&config, kind, &fields, false)?;
+        if db.list_project_destinations(project.id)?.len() >= crate::db::MAX_PROJECT_DESTINATIONS {
+            return Err(AppError::Bad(format!(
+                "A project has at most {} destinations of its own.",
+                crate::db::MAX_PROJECT_DESTINATIONS
+            )));
+        }
         db.create_destination("project", Some(project.id), name, kind, &settings, false)
             .map_err(AppError::bad)?;
         Ok(redirect(product_url(Some((&org.name, &project.name)), "settings")))

@@ -396,25 +396,31 @@ impl Database {
     /// Accepted risks and "not applicable" decisions of an application, for
     /// the CVEs another version of it still has
     fn carry_decisions(&self, from_app: i64, to_app: i64, actor: &Actor) -> Result<()> {
-        let decisions: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = {
+        let decisions: Vec<(i64, String, Option<String>, Option<String>, Option<String>, i64)> = {
             let mut stmt = self.conn().prepare(
-                "SELECT new.id, old.status, old.notes, a.version, old.accepted_until
+                "SELECT new.id, old.status, old.notes, a.version, old.accepted_until, old.id
                  FROM watchlist_entries old
                  JOIN watchlist_entries new ON new.cve_id = old.cve_id AND new.app_id = ?2
                  JOIN applications a ON a.id = old.app_id
                  WHERE old.app_id = ?1 AND old.status IN ('accepted', 'not_applicable') AND new.status = 'untreated'",
             )?;
             let rows = stmt
-                .query_map(params![from_app, to_app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .query_map(params![from_app, to_app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
-        for (entry_id, status, notes, version, until) in decisions {
+        for (entry_id, status, notes, version, until, old_id) in decisions {
             let Some(status) = crate::models::CveStatus::from_str(&status) else {
                 continue;
             };
+            // What the rescan set aside because the other version is not affected says
+            // nothing of this one, which is: only decisions are carried over
+            if status == crate::models::CveStatus::NotApplicable && self.set_aside_by_rescan(old_id, notes.as_deref())? {
+                continue;
+            }
             let comment = format!(
-                "decision carried over from version {}: {}",
+                "{}{}: {}",
+                super::watchlist::CARRIED_OVER,
                 version.as_deref().unwrap_or("?"),
                 notes.as_deref().unwrap_or("no justification")
             );
@@ -690,6 +696,79 @@ mod tests {
             .unwrap();
         let source = db.get_inventory_source(project, id).unwrap().unwrap();
         (db, alice, project, source)
+    }
+
+    #[test]
+    fn what_the_rescan_set_aside_is_not_carried_to_a_version_that_is_affected() {
+        let (db, alice, project, _) = setup();
+        let widget_cve = |id: &str, from: Option<&str>| {
+            let mut cve = Cve::new(id.into());
+            cve.description = Some("Flaw".into());
+            cve.affected_products.push(AffectedProduct {
+                vendor: Some("acme".into()),
+                product: Some("widget".into()),
+                version: Some("*".into()),
+                version_start: from.map(String::from),
+                version_end: Some("2.0".into()),
+                cpe: Some("cpe".into()),
+                ..Default::default()
+            });
+            db.upsert_cve(&cve).unwrap();
+        };
+        widget_cve("CVE-2024-9002", None);
+        let everything = serde_json::json!({ "auto_monitor": true });
+        let source = |name: &str| {
+            let id = db.create_inventory_source(project, name, "web", "push", &everything, Some(name)).unwrap();
+            db.get_inventory_source(project, id).unwrap().unwrap()
+        };
+        let (web1, web2) = (source("web-01"), source("web-02"));
+        for s in [&web1, &web2] {
+            db.ingest_inventory(s, &[component("widget", "1.0", false)]).unwrap();
+        }
+        let entries = |version: &str| -> Vec<(String, String)> {
+            let mut stmt = db
+                .conn()
+                .prepare(
+                    "SELECT w.cve_id, w.status FROM watchlist_entries w JOIN applications a ON a.id = w.app_id
+                     WHERE a.name = 'widget' AND a.version = ?1 ORDER BY w.cve_id",
+                )
+                .unwrap();
+            let rows = stmt.query_map(params![version], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+            rows
+        };
+        let both = |a: &str, b: &str| vec![("CVE-2024-9001".to_string(), a.to_string()), ("CVE-2024-9002".to_string(), b.to_string())];
+        assert_eq!(entries("1.0"), both("untreated", "untreated"));
+        // A person says the second does not apply to this deployment
+        let entry = db.project_entries_for_cve(project, "CVE-2024-9002").unwrap()[0].0;
+        db.change_entry_status(entry, crate::models::CveStatus::NotApplicable, &Actor::user(alice, "alice"), Some("module not built")).unwrap();
+
+        // The sources are corrected: the first only affects 1.5 and later. The rescan sets it aside for 1.0.
+        widget_cve("CVE-2024-9001", Some("1.5"));
+        db.rescan_all_applications().unwrap();
+        assert_eq!(entries("1.0"), both("not_applicable", "not_applicable"));
+
+        // One machine of the group moves to 1.7, which the first CVE affects: what the rescan
+        // set aside for 1.0 says nothing of 1.7; what a person decided is carried over
+        db.ingest_inventory(&web1, &[component("widget", "1.7", false)]).unwrap();
+        assert_eq!(entries("1.7"), both("untreated", "not_applicable"));
+        assert_eq!(entries("1.0"), both("not_applicable", "not_applicable"));
+
+        // An entry that an earlier version had carried that way comes back at the next rescan
+        let carried = db.project_entries_for_cve(project, "CVE-2024-9001").unwrap();
+        let on_17: i64 = db
+            .conn()
+            .query_row(
+                "SELECT w.id FROM watchlist_entries w JOIN applications a ON a.id = w.app_id WHERE a.version = '1.7' AND w.cve_id = 'CVE-2024-9001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(carried.len(), 2);
+        let as_before = format!("{}1.0: {}", crate::db::watchlist::CARRIED_OVER, crate::db::watchlist::NO_LONGER_MATCHES);
+        db.change_entry_status(on_17, crate::models::CveStatus::NotApplicable, &Actor::system("inventory:web-01"), Some(&as_before)).unwrap();
+        assert_eq!(entries("1.7"), both("not_applicable", "not_applicable"));
+        db.rescan_all_applications().unwrap();
+        assert_eq!(entries("1.7"), both("untreated", "not_applicable"));
     }
 
     #[test]

@@ -671,7 +671,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                                 button.small.secondary type="submit" name="action" value="grant_admin" { "Make administrator" }
                             }
                             @if mfa.enrolled() {
-                                button.small.danger type="submit" name="action" value="reset_mfa" title="Removes the second factors of this account and closes its sessions (lost device)" { "Reset two-step sign-in" }
+                                button.small.danger type="submit" name="action" value="reset_mfa" title="Removes the second factors of this account, closes its sessions and revokes its API tokens (lost device)" { "Reset two-step sign-in" }
                             }
                         }
                     }
@@ -725,7 +725,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                     form.stack.card method="post" action="/admin/users/password" {
                         input type="hidden" name="user_id" value=(id);
                         label { "New password" input type="password" name="password" required autocomplete="new-password"; }
-                        p.muted { "Signs the user out everywhere and revokes their API tokens." }
+                        p.muted { "Signs the user out everywhere, revokes their API tokens and removes their second factors (passkeys, authenticator, recovery codes): whoever knew the old password is out. The user enrols again if two-step sign-in is required." }
                         button type="submit" { "Reset password" }
                     }
                 }
@@ -774,7 +774,11 @@ pub async fn user_password(State(st): St, User(user): User, Form(form): Form<Res
         let db = st.db()?;
         let target = db.get_account(form.user_id)?.ok_or(AppError::NotFound)?;
         check_password(&form.password, &target.username)?;
-        db.set_password(form.user_id, &hash_new_password(&st, &form.password)?)?;
+        // Whoever knew the old password is out: sessions, tokens and second factors go
+        if db.reset_password(form.user_id, &hash_new_password(&st, &form.password)?)? {
+            let by = crate::db::Actor::user(user.id, &user.username);
+            db.log_security_event(&by, Some(form.user_id), "mfa_reset", Some("with the password reset"))?;
+        }
         Ok(redirect(format!("/admin/users/{}", form.user_id)))
     })
 }

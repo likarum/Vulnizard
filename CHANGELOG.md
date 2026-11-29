@@ -3,6 +3,84 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.5
+
+Fixes from the second security audit (0.3.2), continued.
+
+### Changed
+
+- **A password reset by an administrator removes the second factors of the account**
+  (#118), from the administration page and with `vulnizard user passwd`. A passkey signs
+  in by itself: one registered by whoever knew the old password survived the reset. The
+  account signs in with the new password and enrols again if two-step sign-in is required.
+  Changing one's own password in Settings is unchanged.
+- A project owns at most 20 notification destinations (#113). Those it already has stay.
+
+### Fixed
+
+- **A version changed and changed back left its CVEs closed** (#111). An upgrade past the
+  fix closes the CVEs that no longer affect the application; back at the vulnerable
+  version (a rollback, or an inventory that reported a wrong version once), nothing
+  reopened them, and they counted as resolved. An entry closed by a version change is now
+  to review again as soon as its CVE affects the version the application is at, whether
+  the version comes back or the sources are corrected. A CVE a person closed stays closed.
+- **A "not applicable" set by the rescan was copied to an affected version** (#112). When
+  the sources narrow a range, the rescan sets aside the entries that no longer match; an
+  inventory moving one machine of a group to a version that is affected copied that onto
+  the new entry, for good. Only decisions are carried over now, and an entry carried that
+  way by an earlier version comes back to review at the next rescan.
+- **One destination could hold the notifications of everyone** (#113). Sends leave one
+  after the other for all organizations. An e-mail now has 45 seconds in all (a mail
+  server accepting the connection on port 465 and staying silent held the scheduler
+  without limit), and a destination that fails three times in a row is left alone for 15
+  minutes.
+- **One client could keep password sign-in busy for everyone** (#117) by trying a new
+  username each time: nothing counted its attempts across usernames. A client now holds
+  at most 8 of the 36 places where passwords are checked.
+
+- **History, Overdue, Audit and three MCP tools no longer hold the history in memory**
+  (#110). The events are read one at a time: a view keeps a line per day and an event or
+  a track per entry, so its memory no longer grows with the age of the instance. The
+  Audit view no longer reads detections at all, and MCP `get_audit_log` is paged by the
+  database. What these views keep still grows with the number of entries ever tracked: a
+  history of more than 50,000 events is read by four requests at once, the others being
+  asked to come back.
+- **Matching applications to CVEs read the whole table of affected products** (#116),
+  three times per application at every rescan, for every organization. The compared name
+  is now stored and indexed (schema v34): 0.003 s instead of 0.8 s on a database of
+  430,000 CVEs. The upgrade fills the new columns, a few seconds on such a database.
+- **Attaching a CVE change to the subscribed projects visited every subscription of the
+  instance** (#115), inside the writing transaction that ends a synchronization. It is
+  read through an index now, and a project holds at most 500 subscriptions.
+
+### Smaller points of the audit (#124)
+
+- `vulnizard log verify` without `--key` no longer answers OK: it says `SIGNER NOT VERIFIED`
+  and ends with status 2, since an export re-signed with any key passed.
+- Behind a reverse proxy that adds its own `X-Forwarded-For` line (HAProxy), the address
+  of a client was read from the line the client sent. An entry of `web.trusted_proxies`
+  that is not an IP address is reported at startup instead of being silently ignored.
+- The default role of an SSO provider no longer replaces a role already recorded; an SSO
+  identity is no longer linked to a disabled provisioned account.
+- An organization keeps an owner who can sign in: disabled accounts no longer count.
+  Removing a member from an organization removes their roles on its projects too.
+- Resetting two-step sign-in revokes the API tokens of the account as well; a sign-in
+  begun with the old password no longer finishes after a password change.
+- The organization page said that requiring a second factor left the rest of an account
+  unaffected, the opposite of what it does since 0.3.0.
+- Notification targets: a proxy named in the environment is no longer used (it resolved
+  the name itself, past the address check), and more reserved ranges are refused (local
+  NAT64, IPv4-translated, site-local, Teredo, documentation).
+- Git inventory: the GitHub kind only accepts `https://github.com/…` (the token of another
+  forge was sent to GitHub), and an unreadable file is no longer quoted in the error.
+- MCP: the tools that remove something or decide on a CVE are announced as destructive, so
+  that a client asks before calling them.
+- A project description is bounded on the server as in the form; an out-of-range date in
+  the History view no longer fails.
+- The command line removes control characters from the text it prints; the collector no
+  longer follows redirects; a key file readable by other accounts is reported; what a
+  source archive expands to is bounded.
+
 ## 0.3.4
 
 Fixes from the second security audit (0.3.2), continued.

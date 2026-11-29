@@ -690,7 +690,13 @@ pub fn check_credentials(
         return Err(AppError::TooMany);
     }
     let credentials = db.get_credentials(username)?;
-    let _slot = st.login_guard.slot().ok_or(AppError::TooMany)?;
+    // Who asks, whatever the username: one client holds a share of the places only
+    let client = match from {
+        Attempt::Client(address) => format!("client|{address}"),
+        Attempt::KnownDevice(mark) => format!("device|{mark}"),
+        Attempt::Session(user_id) => format!("session|{user_id}"),
+    };
+    let _slot = st.login_guard.slot_for(&client).ok_or(AppError::TooMany)?;
     let account = match credentials {
         Some((account, hash)) => auth::verify_password(password, &hash).then_some(account),
         None => {
@@ -1301,7 +1307,7 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                         }
                         button.small.secondary type="submit" { "Save" }
                     }
-                    p.muted { "Members who sign in with a password cannot open this organization until they set up a second factor; the rest of their account is not affected. Single sign-on accounts rely on their identity provider." }
+                    p.muted { "Members who sign in with a password must set up a second factor: until they do, they can do nothing else once signed in, in this organization or elsewhere. Single sign-on accounts rely on their identity provider." }
                 } @else if requires_mfa {
                     p.muted { "This organization requires two-step sign-in." }
                 }

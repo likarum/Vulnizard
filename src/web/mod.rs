@@ -299,9 +299,14 @@ fn client_address(parts: &Parts, trusted_proxies: &[String]) -> String {
         None => true,
         Some(ip) => ip.is_loopback() || trusted_proxies.iter().any(|p| p.parse::<IpAddr>().is_ok_and(|p| p == ip)),
     };
+    // The last address of the last header line: the one the proxy wrote. A proxy
+    // that adds a line of its own instead of completing the client's (HAProxy does)
+    // leaves the client's line first, and that one says what the client likes.
     let forwarded = parts
         .headers
-        .get("x-forwarded-for")
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.rsplit(',').next())
         .and_then(|last| last.trim().parse::<IpAddr>().ok());
@@ -865,6 +870,15 @@ pub fn serve(db_path: PathBuf, config: Config) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(&bind).await?;
         tracing::info!("listening on http://{}", listener.local_addr()?);
         setup::announce(&state);
+        // An entry that is not an address is never matched: say so instead of ignoring it
+        for proxy in &state.config.web.trusted_proxies {
+            if proxy.parse::<std::net::IpAddr>().is_err() {
+                tracing::warn!(
+                    "web.trusted_proxies: '{proxy}' is not an IP address and is ignored (one address per entry, no range, no name): \
+                     requests coming through that proxy are all counted as the proxy itself"
+                );
+            }
+        }
         if !base_url_is_https && !listener.local_addr()?.ip().is_loopback() {
             tracing::warn!(
                 "listening beyond this machine without HTTPS: put a reverse proxy with HTTPS in front \
@@ -5825,6 +5839,72 @@ mod tests {
         assert_eq!(app.post("/orgs/acme/members", Some(&world.owner), "username=board&role=viewer").await.status, StatusCode::SEE_OTHER);
         // (a member already there is not invited again: the change waits for nothing)
         let _ = world.chair;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_form_or_an_address_carries_is_bounded() {
+        let app = app(open_registration());
+        let admin = app.register("root").await;
+        app.post("/orgs", Some(&admin), "name=acme").await;
+        // A description is as long as its field allows, whoever sends the form
+        let long = format!("org=acme&name=big&description={}", "x".repeat(201));
+        assert_eq!(app.post("/projects", Some(&admin), &long).await.status, StatusCode::BAD_REQUEST);
+        let fits = format!("org=acme&name=infra&description={}", "x".repeat(200));
+        assert_eq!(app.post("/projects", Some(&admin), &fits).await.status, StatusCode::SEE_OTHER);
+        // A day far before any history is the first day there can be one, not a failure
+        for at in ["-262143-01-01", "0001-01-01", "1999-12-31", "9999-12-31", "nonsense"] {
+            let page = app.get(&format!("/product/acme/infra?view=history&at={at}"), Some(&admin)).await;
+            assert_eq!(page.status, StatusCode::OK, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_client_is_the_one_the_proxy_wrote() {
+        use std::net::SocketAddr;
+        let request = |peer: &str, forwarded: &[&str]| {
+            let mut builder = HttpRequest::builder().uri("/login");
+            for line in forwarded {
+                builder = builder.header("x-forwarded-for", *line);
+            }
+            let (mut parts, _) = builder.body(()).unwrap().into_parts();
+            parts.extensions.insert(axum::extract::ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            parts
+        };
+        let none: [String; 0] = [];
+        let proxy = ["192.0.2.10".to_string()];
+        // Behind a proxy on this machine: the last address it wrote
+        assert_eq!(client_address(&request("127.0.0.1:4000", &["198.51.100.7"]), &none), "198.51.100.7");
+        assert_eq!(client_address(&request("127.0.0.1:4000", &["10.9.9.9, 198.51.100.7"]), &none), "198.51.100.7");
+        // A proxy that adds a line of its own: what the client sent first is not believed
+        assert_eq!(client_address(&request("127.0.0.1:4000", &["10.9.9.9", "198.51.100.7"]), &none), "198.51.100.7");
+        assert_eq!(client_address(&request("192.0.2.10:4000", &["10.9.9.9, 10.8.8.8", "198.51.100.7"]), &proxy), "198.51.100.7");
+        // Not through a known proxy: the header is what anybody can send
+        assert_eq!(client_address(&request("203.0.113.5:4000", &["10.9.9.9"]), &proxy), "203.0.113.5");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_owns_a_bounded_number_of_destinations() {
+        let app = app(open_registration());
+        let admin = app.register("root").await;
+        app.post("/orgs", Some(&admin), "name=acme").await;
+        app.post("/projects", Some(&admin), "org=acme&name=infra").await;
+        app.post("/projects", Some(&admin), "org=acme&name=web").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let infra = db.find_project("acme", "infra").unwrap().unwrap();
+        let create = |project: &'static str, n: usize| {
+            let body = format!("kind=webhook&name=hook-{n}&url=https%3A%2F%2F8.8.8.8%2Fh{n}");
+            let app = &app;
+            let admin = &admin;
+            async move { app.post(&format!("/orgs/acme/projects/{project}/destinations"), Some(admin), &body).await.status }
+        };
+        // Each destination is one more send at every event of the project: twenty, no more
+        for n in 0..crate::db::MAX_PROJECT_DESTINATIONS {
+            assert_eq!(create("infra", n).await, StatusCode::SEE_OTHER, "{n}");
+        }
+        assert_eq!(create("infra", 99).await, StatusCode::BAD_REQUEST);
+        assert_eq!(db.list_project_destinations(infra).unwrap().len(), crate::db::MAX_PROJECT_DESTINATIONS);
+        // The count is that of the project: another one has its own
+        assert_eq!(create("web", 0).await, StatusCode::SEE_OTHER);
     }
 
     #[tokio::test(flavor = "multi_thread")]

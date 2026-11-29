@@ -124,6 +124,9 @@ fn create_project(db: &Database, user_id: i64, org: &Org, form: &NameForm) -> Ac
         return Err(AppError::Bad("Name: letters, digits, '-', '_' or '.' only.".into()));
     }
     let description = Some(form.description.trim()).filter(|d| !d.is_empty());
+    if description.is_some_and(|d| d.chars().count() > 200) {
+        return Err(AppError::Bad("Description: 200 characters at most.".into()));
+    }
     db.create_org_project(org.id, user_id, name, description)
         .map_err(AppError::bad)?;
     Ok(redirect(product_url(Some((&org.name, name)), "applications")))

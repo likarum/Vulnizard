@@ -465,11 +465,31 @@ impl EntryTrack {
 /// `Database::lifecycle_events_for` returns them: for a user or not, one
 /// project or all; narrow to an organization by keeping its events). Each
 /// entry gets the delays of its own organization.
+#[cfg(test)]
 pub fn tracks(events: &[LifecycleEvent], policies: &Policies) -> Vec<EntryTrack> {
-    let mut tracks: BTreeMap<i64, EntryTrack> = BTreeMap::new();
+    let mut tracks = Tracks::new(policies);
     for e in events {
-        let Some(day) = day_of(&e.at) else { continue };
-        let track = tracks.entry(e.entry_id).or_insert_with(|| {
+        tracks.add(e);
+    }
+    tracks.finish()
+}
+
+/// The tracks being built from events given one at a time, oldest first:
+/// what it keeps is one track per entry, not the events.
+pub struct Tracks<'a> {
+    policies: &'a Policies,
+    tracks: BTreeMap<i64, EntryTrack>,
+}
+
+impl<'a> Tracks<'a> {
+    pub fn new(policies: &'a Policies) -> Self {
+        Tracks { policies, tracks: BTreeMap::new() }
+    }
+
+    pub fn add(&mut self, e: &LifecycleEvent) {
+        let Some(day) = day_of(&e.at) else { return };
+        let policies = self.policies;
+        let track = self.tracks.entry(e.entry_id).or_insert_with(|| {
             let delay_days = policies.of_org(&e.org).days(e.cvss, e.kev);
             EntryTrack {
                 entry_id: e.entry_id,
@@ -512,7 +532,10 @@ pub fn tracks(events: &[LifecycleEvent], policies: &Policies) -> Vec<EntryTrack>
             _ => {}
         }
     }
-    tracks.into_values().collect()
+
+    pub fn finish(self) -> Vec<EntryTrack> {
+        self.tracks.into_values().collect()
+    }
 }
 
 /// Number of overdue entries at the end of each day, from `from` to `to` included

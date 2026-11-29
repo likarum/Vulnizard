@@ -138,11 +138,11 @@ impl Database {
     }
 
     fn tracks_reaching(&self, reader: Option<i64>, project_id: Option<i64>, org: Option<&str>, reach: super::Reach) -> Result<Vec<EntryTrack>> {
-        let mut events = self.lifecycle_events_reaching(reader, project_id, reach)?;
-        if let Some(org) = org {
-            events.retain(|e| e.org == org);
-        }
-        Ok(crate::deadlines::tracks(&events, &self.deadline_policies()?))
+        // One track per entry is kept, not the events
+        let policies = self.deadline_policies()?;
+        let mut tracks = crate::deadlines::Tracks::new(&policies);
+        self.each_lifecycle_event(reader, project_id, org, reach, false, |event| tracks.add(&event))?;
+        Ok(tracks.finish())
     }
 
     /// The executive figures of a scope (one project, every project the
