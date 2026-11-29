@@ -242,7 +242,7 @@ pub struct Busy;
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Too many searches are running, try again in a moment.")
+        f.write_str("Too many costly requests of this kind are running, try again in a moment.")
     }
 }
 

@@ -726,21 +726,31 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 Caller::Local => None,
                 Caller::User(account) => Some(account.id),
             };
-            let events = db.lifecycle_events_for(user_id, project_id)?;
+            // The history is read one event at a time: what is kept is a line per day,
+            // or an event and a track per entry, never the history itself
             let today = chrono::Utc::now().date_naive();
+            let reach = crate::db::Reach::View;
             match name {
                 "get_evolution" => {
                     let days = args.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, 365);
-                    json!(crate::db::timeline(&events, today - chrono::Duration::days(days - 1), today))
+                    let mut timeline = crate::db::Timeline::new(today - chrono::Duration::days(days - 1), today);
+                    db.each_lifecycle_event(user_id, project_id, None, reach, false, |event| timeline.add(&event))?;
+                    json!(timeline.finish())
                 }
                 "get_state_at" => {
                     let date = chrono::NaiveDate::parse_from_str(req_str(args, "date")?, "%Y-%m-%d")
                         .map_err(|_| anyhow!("date must be YYYY-MM-DD"))?;
                     // Deadline of each entry, with the delays of its organization
+                    let policies = db.deadline_policies()?;
+                    let (mut tracks, mut past) = (crate::deadlines::Tracks::new(&policies), crate::db::PastState::new(date));
+                    db.each_lifecycle_event(user_id, project_id, None, reach, false, |event| {
+                        tracks.add(&event);
+                        past.add(event);
+                    })?;
                     let tracks: std::collections::HashMap<i64, crate::deadlines::EntryTrack> =
-                        crate::deadlines::tracks(&events, &db.deadline_policies()?).into_iter().map(|t| (t.entry_id, t)).collect();
+                        tracks.finish().into_iter().map(|t| (t.entry_id, t)).collect();
                     let (limit, offset) = page_of(args, 100)?;
-                    let state = crate::db::state_at(&events, date);
+                    let state = past.finish();
                     let total = state.len();
                     let items: Vec<Value> = state
                         .into_iter()
@@ -772,16 +782,17 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                         return Err(anyhow!("invalid event '{kind}'"));
                     }
                     let (limit, offset) = page_of(args, 100)?;
-                    let kept: Vec<_> = events
+                    // The page is cut by the database, most recent first
+                    let (total, events) = db.lifecycle_events_page(
+                        user_id,
+                        project_id,
+                        Some(kind).filter(|k| *k != "all"),
+                        Some(wanted).filter(|w| *w != "all"),
+                        limit,
+                        offset,
+                    )?;
+                    let page: Vec<Value> = events
                         .iter()
-                        .rev()
-                        .filter(|e| kind == "all" || e.kind == kind)
-                        .filter(|e| e.kind != "status" || wanted == "all" || e.status.as_deref() == Some(wanted))
-                        .collect();
-                    let page: Vec<Value> = kept
-                        .iter()
-                        .skip(offset)
-                        .take(limit)
                         .map(|e| {
                             json!({
                                 "at": e.at, "event": e.kind, "by": e.actor, "automatic": e.automatic, "from": e.previous, "to": e.status,
@@ -790,7 +801,7 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                             })
                         })
                         .collect();
-                    json!({ "total": kept.len(), "offset": offset, "limit": limit, "events": page })
+                    json!({ "total": total, "offset": offset, "limit": limit, "events": page })
                 }
             }
         }

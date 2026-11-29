@@ -38,6 +38,21 @@ Fixes from the second security audit (0.3.2), continued.
   username each time: nothing counted its attempts across usernames. A client now holds
   at most 8 of the 36 places where passwords are checked.
 
+- **History, Overdue, Audit and three MCP tools no longer hold the history in memory**
+  (#110). The events are read one at a time: a view keeps a line per day and an event or
+  a track per entry, so its memory no longer grows with the age of the instance. The
+  Audit view no longer reads detections at all, and MCP `get_audit_log` is paged by the
+  database. What these views keep still grows with the number of entries ever tracked: a
+  history of more than 50,000 events is read by four requests at once, the others being
+  asked to come back.
+- **Matching applications to CVEs read the whole table of affected products** (#116),
+  three times per application at every rescan, for every organization. The compared name
+  is now stored and indexed (schema v34): 0.003 s instead of 0.8 s on a database of
+  430,000 CVEs. The upgrade fills the new columns, a few seconds on such a database.
+- **Attaching a CVE change to the subscribed projects visited every subscription of the
+  instance** (#115), inside the writing transaction that ends a synchronization. It is
+  read through an index now, and a project holds at most 500 subscriptions.
+
 ## 0.3.4
 
 Fixes from the second security audit (0.3.2), continued.
