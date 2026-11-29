@@ -80,16 +80,26 @@ fn audit_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 const AUDIT_COLUMNS: &str =
     "id, organization_id, project_name, entry_id, cve_id, app_name, app_version, at, kind, status, previous, actor, comment, chain";
 
-fn check(log: &str, entries: &[Value]) -> ChainCheck {
+/// Follows the chain of a log read one entry at a time, oldest first:
+/// nothing of the log is kept, whatever its length. After a break the
+/// entries are only counted.
+fn check(log: &str, entries: impl Iterator<Item = rusqlite::Result<Value>>) -> Result<ChainCheck> {
     let mut previous = String::new();
-    for (position, entry) in entries.iter().enumerate() {
-        let stored = entry.get("chain").and_then(Value::as_str).unwrap_or("");
-        if trail::link(log, &previous, entry) != stored {
-            return ChainCheck { entries: entries.len(), broken_at: Some((position + 1, entry["id"].as_i64().unwrap_or(0))) };
+    let (mut count, mut broken_at) = (0, None);
+    for entry in entries {
+        let entry = entry?;
+        count += 1;
+        if broken_at.is_some() {
+            continue;
         }
-        previous = stored.to_string();
+        let stored = entry.get("chain").and_then(Value::as_str).unwrap_or("");
+        if trail::link(log, &previous, &entry) != stored {
+            broken_at = Some((count, entry["id"].as_i64().unwrap_or(0)));
+        } else {
+            previous = stored.to_string();
+        }
     }
-    ChainCheck { entries: entries.len(), broken_at: None }
+    Ok(ChainCheck { entries: count, broken_at })
 }
 
 impl Database {
@@ -197,12 +207,20 @@ impl Database {
 
     /// Whether the stored security log still chains from its first entry
     pub fn check_security_log(&self) -> Result<ChainCheck> {
-        Ok(check(trail::SECURITY, &self.security_entries()?))
+        self.seal_security_events()?;
+        let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
+        let rows = stmt.query_map([], security_entry)?;
+        check(trail::SECURITY, rows)
     }
 
     /// Whether the stored audit of an organization still chains from its first entry
     pub fn check_audit_log(&self, org_id: i64) -> Result<ChainCheck> {
-        Ok(check(trail::AUDIT, &self.audit_entries(org_id)?))
+        self.seal_audit_events()?;
+        let mut stmt = self
+            .conn()
+            .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id"))?;
+        let rows = stmt.query_map(params![org_id], audit_entry)?;
+        check(trail::AUDIT, rows)
     }
 
     /// Key that signs the exports of this instance, created on first use
