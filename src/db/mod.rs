@@ -20,6 +20,7 @@ mod provisioning;
 mod roles;
 mod setup;
 mod sso;
+mod tracked;
 mod trail;
 pub use access::*;
 pub use destinations::*;
@@ -31,6 +32,7 @@ pub use lifecycle::*;
 pub use mfa::*;
 pub use osv::*;
 pub use sso::*;
+pub use tracked::*;
 pub use trail::*;
 pub use setup::SetupClosed;
 pub use platform::*;
@@ -678,6 +680,12 @@ impl Database {
             self.migrate_executive()?;
         }
 
+        // Migration -> v32: the new CVEs of tracked applications are an event destinations send
+        if schema_version < 32 {
+            tracing::info!("Upgrading database schema to v32 (notification of tracked applications)");
+            self.migrate_tracked_event()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -830,6 +838,7 @@ impl Database {
         self.migrate_deadlines()?;
         self.migrate_invitations()?;
         self.migrate_executive()?;
+        self.migrate_tracked_event()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1758,14 +1767,14 @@ mod tests {
     fn test_database_initialization() {
         let (db, _temp_dir) = create_test_db();
 
-        // Check schema version is 31
+        // Check schema version is 32
         let version: String = db.conn.query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
             [],
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "31");
+        assert_eq!(version, "32");
     }
 
     #[test]

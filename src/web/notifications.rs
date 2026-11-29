@@ -194,6 +194,7 @@ fn event_short(kind: &str) -> &'static str {
         "weaknesses" => "Weaknesses",
         "kev" => "CISA KEV",
         "service" => "New service",
+        "tracked" => "Tracked app",
         _ => "Other",
     }
 }

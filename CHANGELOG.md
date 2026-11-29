@@ -5,6 +5,17 @@ before 1.0, a minor version may change behaviour.
 
 ## Unreleased
 
+### Added
+
+- **A new CVE affecting a tracked application is notified** (#2). Until now it entered the
+  list to review without any message: only the changes of the subscriptions were sent. It is
+  a new event type of the destinations, "New CVE on a tracked application", sent by the
+  destinations covering the project, at or above their minimum CVSS, with the application
+  and its version; a webhook receives `"event": "tracked"` and the `entries`. Only what a
+  synchronization finds is sent, not what matches an application when it is added or when
+  its version changes. Destinations that send "New CVE" send the new event after the
+  upgrade; the others are left as they were (schema v32).
+
 ### Fixed
 
 - An OSV advisory was dropped whole when one of its entries named no package and only gave

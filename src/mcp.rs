@@ -1279,7 +1279,7 @@ mod tests {
         assert!(!err, "{text}");
         let (_, text) = tool_text(&db, "list_applications", json!({ "project": "io" }));
         assert!(text.contains("1.37.4"));
-        assert_eq!(db.rescan_all_applications().unwrap(), 0);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 0);
     }
 
     #[test]

@@ -568,7 +568,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 31);
+        assert_eq!(db.schema_version().unwrap(), 32);
         let settings = |id: i64| {
             let d = db.get_destination(id).unwrap().unwrap();
             (d.events, d.min_cvss, d.enabled)
@@ -577,8 +577,9 @@ mod tests {
         assert_eq!(settings(ops), (all_events(), None, true));
         assert_eq!(settings(team), (all_events(), None, true));
         assert!(db.get_destination(ops).unwrap().unwrap().system_events);
-        // A destination of a project keeps exactly what its rule said
-        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string()], Some(7.0), false));
+        // A destination of a project keeps exactly what its rule said (v32 then adds the new
+        // CVEs of tracked applications to one that sends new CVEs)
+        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string(), "tracked".to_string()], Some(7.0), false));
         assert_eq!(settings(everything), (all_events(), None, true));
         // One that no rule used sent nothing, and still sends nothing
         assert_eq!(settings(unused), (vec![], None, true));
@@ -591,7 +592,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev"]);
+        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev", "tracked"]);
     }
 
     /// A version 27 database, as one that used browser notifications was
@@ -688,7 +689,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 31);
+        assert_eq!(db.schema_version().unwrap(), 32);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         // The browser destinations are gone, of the instance and of the project alike
         assert!(db.get_destination(instance_browsers).unwrap().is_none() && db.get_destination(project_browsers).unwrap().is_none());
@@ -723,7 +724,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 31);
+        assert_eq!(db.schema_version().unwrap(), 32);
         assert_eq!(db.list_all_destinations().unwrap().len(), 2);
     }
 }

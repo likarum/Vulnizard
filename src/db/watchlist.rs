@@ -236,8 +236,8 @@ impl Database {
     }
 
     /// Rescans every application against the current CVE data.
-    /// Returns the number of new watchlist entries.
-    pub fn rescan_all_applications(&self) -> Result<i64> {
+    /// Returns the ids of the new watchlist entries.
+    pub fn rescan_all_applications(&self) -> Result<Vec<i64>> {
         let ids = {
             let mut stmt = self.conn().prepare("SELECT id FROM applications ORDER BY id")?;
             let ids = stmt
@@ -245,12 +245,26 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             ids
         };
-        let mut new_entries = 0;
+        let mut new_entries = Vec::new();
         for id in ids {
             if let Some(app) = self.get_application(id)? {
+                // Ids only grow: what the scan adds to the application is above the last one it had
+                let last: i64 = self.conn().query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM watchlist_entries WHERE app_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
                 match self.scan_app_for_cves(&app).and_then(|(new, _)| Ok((new, self.settle_stale_entries(&app)?))) {
                     Ok((new, (withdrawn, _))) => {
-                        new_entries += new;
+                        if new > 0 {
+                            let mut stmt = self
+                                .conn()
+                                .prepare("SELECT id FROM watchlist_entries WHERE app_id = ?1 AND id > ?2 ORDER BY id")?;
+                            let added = stmt
+                                .query_map(params![id, last], |r| r.get::<_, i64>(0))?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            new_entries.extend(added);
+                        }
                         if withdrawn > 0 {
                             tracing::info!("application '{}': {withdrawn} entries no longer match and were set aside", app.name);
                         }
@@ -1348,7 +1362,7 @@ mod tests {
         assert_eq!(db.add_application_scanned(&mut narrow).unwrap(), 1);
         db.create_application(&Application::new(project, "widget".into())).unwrap();
         seed(&db, "CVE-2024-9998", "gadget");
-        assert_eq!(db.rescan_all_applications().unwrap(), 1);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 1);
         assert_eq!(count("watchlist_entries"), 2);
     }
 
@@ -1500,7 +1514,7 @@ mod tests {
         for id in ["CVE-2025-0001", "CVE-2025-0002", "CVE-2025-0003"] {
             package(&db, id, "npm", "widget", Some(">=0 <1.4.0"));
         }
-        assert_eq!(db.rescan_all_applications().unwrap(), 0);
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 0);
         assert_eq!(entry("CVE-2025-0001").1, "not_applicable");
         assert_eq!(entry("CVE-2025-0002").1, "accepted");
         assert_eq!(entry("CVE-2025-0003").1, "not_applicable");

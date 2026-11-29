@@ -15,6 +15,8 @@ pub const EVENT_TYPES: &[(&str, &str)] = &[
     ("kev", "Added to CISA KEV"),
     // Not a CVE change: a component that looks like a network service was discovered
     ("service", "New probable service discovered"),
+    // Not a CVE change either: a CVE that starts to affect a tracked application
+    ("tracked", "New CVE on a tracked application"),
 ];
 
 /// Tracked state of a CVE at a given time.

@@ -123,7 +123,10 @@ fn run_cycle(db_path: &Path, base: &Config, order: Option<SyncOrder>, queue: &Sy
         }
         // Keep the watchlist of tracked applications up to date
         match db.rescan_all_applications() {
-            Ok(n) => tracing::info!("scheduler: watchlist rescan, {n} new entries"),
+            Ok(found) => {
+                tracing::info!("scheduler: watchlist rescan, {} new entries", found.len());
+                notify_tracked(&db, &config, &found);
+            }
             Err(e) => tracing::error!("scheduler: watchlist rescan failed: {e:#}"),
         }
         // Inventories read from Git repositories
@@ -190,6 +193,32 @@ fn sync_summary(db: &Database, sources: &[String], since: &str) -> (String, Stri
         "Synchronization finished"
     };
     (title.to_string(), lines.join("\n"))
+}
+
+/// Sends the entries a rescan created to the destinations covering their projects
+fn notify_tracked(db: &Database, config: &Config, entry_ids: &[i64]) {
+    if entry_ids.is_empty() {
+        return;
+    }
+    let dispatches = match db.tracked_dispatches(entry_ids) {
+        Ok(dispatches) => dispatches,
+        Err(e) => {
+            tracing::error!("scheduler: new entries of tracked applications not sent: {e:#}");
+            return;
+        }
+    };
+    for d in &dispatches {
+        match notify::send_tracked(config, d) {
+            Ok(()) => tracing::info!(
+                "notification '{}' sent ({}/{}, {} new CVEs on tracked applications)",
+                d.notification.name,
+                d.org,
+                d.project,
+                d.entries.len()
+            ),
+            Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
+        }
+    }
 }
 
 fn notify_sync_finished(db: &Database, config: &Config, sources: &[String], since: &str) {

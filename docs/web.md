@@ -83,7 +83,11 @@ database was last synchronized (administrators can start a sync from there):
   - *Settings* (per project): the project's own notification **destinations** (email with its own
     SMTP server, ntfy, Slack, webhook) in one table: a row per destination, a checkbox
     per event type, a minimum CVSS, saved together. A new destination starts with every event
-    checked; one with no event checked sends nothing. Destinations of the organization or of the
+    checked; one with no event checked sends nothing. Besides the changes of the CVEs the
+    project is subscribed to, one event type is the **new CVEs of the tracked applications**:
+    what a synchronization finds affecting an application of the project leaves once, with the
+    application and its version (a webhook receives `"event": "tracked"` and the `entries`).
+    Destinations of the organization or of the
     instance also receive the project's notifications: they are managed by their administrators
     and are not shown here. Members with a right on the project only, and the invitations
     pending for it: a name typed there is invited, and gets the role when the person accepts
