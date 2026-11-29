@@ -121,10 +121,11 @@ pub async fn watchlist(
             None => None,
         };
         let overdue = matches!(q.overdue.as_deref(), Some("1" | "true"));
-        let entries = db.list_watchlist_entries(None, Some(project.id), None, status)?;
-        let entries = crate::deadlines::entries_json(entries, &db.deadline_policies()?, overdue, None);
-        let total = entries.len();
-        let page: Vec<&Value> = entries.iter().skip(offset(q.page, 200) as usize).take(200).collect();
+        // The page is cut by the database: nothing here grows with the size of the project
+        let policies = db.deadline_policies()?;
+        let (total, entries) =
+            db.watchlist_page(&[project.id], status, None, overdue, &policies, 200, offset(q.page, 200) as usize)?;
+        let page = crate::deadlines::entries_json(entries, &policies, false, None);
         Ok(Json(json!({ "total": total, "entries": page })))
     })
 }

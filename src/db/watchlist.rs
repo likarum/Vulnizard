@@ -453,6 +453,106 @@ impl Database {
         }
     }
 
+    /// One page of the watchlist entries of some projects, most recent
+    /// first, and how many there are in all. The page is cut by the database:
+    /// what is read does not grow with the size of the projects, apart from
+    /// one short line per entry when the application is named or only the
+    /// overdue entries are wanted (most overdue first, as `policies` tell).
+    #[allow(clippy::too_many_arguments)]
+    pub fn watchlist_page(
+        &self,
+        project_ids: &[i64],
+        status: Option<CveStatus>,
+        application: Option<&str>,
+        only_overdue: bool,
+        policies: &crate::deadlines::Policies,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(usize, Vec<WatchlistEntryWithContext>)> {
+        if project_ids.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        // Identifiers read from the database, never text of a request
+        let projects = project_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let mut scope = format!("a.project_id IN ({projects})");
+        let status = status.map(|s| s.as_str());
+        if status.is_some() {
+            scope.push_str(" AND w.status = ?1");
+        }
+        const NEWEST_FIRST: &str = "ORDER BY w.created_at DESC, w.id DESC";
+        let status_arg: Vec<&dyn rusqlite::ToSql> = status.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+        let (total, ids): (usize, Vec<i64>) = if application.is_none() && !only_overdue {
+            let total: i64 = self.conn().query_row(
+                &format!("SELECT COUNT(*) FROM watchlist_entries w JOIN applications a ON a.id = w.app_id WHERE {scope}"),
+                status_arg.as_slice(),
+                |r| r.get(0),
+            )?;
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT w.id FROM watchlist_entries w JOIN applications a ON a.id = w.app_id
+                 WHERE {scope} {NEWEST_FIRST} LIMIT {limit} OFFSET {offset}"
+            ))?;
+            let ids = stmt.query_map(status_arg.as_slice(), |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            (total as usize, ids)
+        } else {
+            // What deciding needs of each entry, and nothing else: no description, no note
+            let wanted = application.map(|name| name.trim().to_lowercase());
+            let today = chrono::Utc::now().date_naive();
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT w.id, a.name, w.status, w.created_at, COALESCE(w.treated_at, w.updated_at),
+                        COALESCE(o.name, ''), c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0)
+                 FROM watchlist_entries w
+                 JOIN applications a ON a.id = w.app_id
+                 JOIN projects p ON p.id = a.project_id
+                 LEFT JOIN organizations o ON o.id = p.organization_id
+                 LEFT JOIN cves c ON c.cve_id = w.cve_id
+                 WHERE {scope} {NEWEST_FIRST}"
+            ))?;
+            let mut rows = stmt.query(status_arg.as_slice())?;
+            // (days overdue, id), in the order read
+            let mut kept: Vec<(i64, i64)> = Vec::new();
+            while let Some(r) = rows.next()? {
+                // Whatever the case: a name is typed by hand on both sides
+                if wanted.as_ref().is_some_and(|wanted| r.get_ref(1).ok().and_then(|v| v.as_str().ok()).is_none_or(|name| name.to_lowercase() != *wanted)) {
+                    continue;
+                }
+                let mut overdue_days = 0;
+                if only_overdue {
+                    let decided: Option<String> = if r.get_ref(2)?.as_str()? == "untreated" { None } else { Some(r.get::<_, Option<String>>(4)?.unwrap_or_default()) };
+                    let deadline = policies.deadline(
+                        r.get_ref(5)?.as_str()?,
+                        r.get_ref(3)?.as_str()?,
+                        decided.as_deref(),
+                        r.get(6)?,
+                        r.get::<_, i64>(7)? != 0,
+                        today,
+                    );
+                    overdue_days = deadline.map_or(0, |d| d.overdue_days());
+                    if overdue_days == 0 {
+                        continue;
+                    }
+                }
+                kept.push((overdue_days, r.get(0)?));
+            }
+            if only_overdue {
+                // Most overdue first; among equals the order read is kept
+                kept.sort_by_key(|(days, _)| std::cmp::Reverse(*days));
+            }
+            (kept.len(), kept.into_iter().skip(offset).take(limit).map(|(_, id)| id).collect())
+        };
+        if ids.is_empty() {
+            return Ok((total, Vec::new()));
+        }
+
+        let wanted_ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let mut stmt = self.conn().prepare(&format!("{ENTRY_CONTEXT_SELECT} WHERE w.id IN ({wanted_ids})"))?;
+        let mut found: std::collections::HashMap<i64, WatchlistEntryWithContext> = stmt
+            .query_map([], entry_with_context)?
+            .filter_map(|entry| entry.map(|e| e.entry.id.map(|id| (id, e))).transpose())
+            .collect::<std::result::Result<_, _>>()?;
+        Ok((total, ids.iter().filter_map(|id| found.remove(id)).collect()))
+    }
+
     /// List watchlist entries with context
     pub fn list_watchlist_entries(
         &self,
@@ -512,35 +612,9 @@ impl Database {
         let mut stmt = self.conn().prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
 
-        let entries = stmt.query_map(params_refs.as_slice(), |row| {
-            let status_str: String = row.get(3)?;
-            let priority_str: String = row.get(4)?;
-            let kev: Option<i32> = row.get(16)?;
-
-            Ok(WatchlistEntryWithContext {
-                entry: WatchlistEntry {
-                    id: Some(row.get(0)?),
-                    app_id: row.get(1)?,
-                    cve_id: row.get(2)?,
-                    status: CveStatus::from_str(&status_str).unwrap_or(CveStatus::Untreated),
-                    priority: Priority::from_str(&priority_str).unwrap_or(Priority::Medium),
-                    assigned_to: row.get(5)?,
-                    notes: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    treated_at: row.get(9)?,
-                    accepted_until: row.get(18)?,
-                },
-                app_name: row.get(10)?,
-                app_version: row.get(11)?,
-                project_name: row.get(12)?,
-                organization: row.get(13)?,
-                cve_cvss: row.get(14)?,
-                cve_description: row.get(15)?,
-                version_unknown: row.get(17)?,
-                cve_kev: kev.unwrap_or(0) != 0,
-            })
-        })?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let entries = stmt
+            .query_map(params_refs.as_slice(), entry_with_context)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(entries)
     }
@@ -651,6 +725,50 @@ pub const MAX_APP_MATCHES: usize = 20_000;
 pub const MAX_APP_MATCHES: usize = 40;
 /// Applications one project may track
 pub const MAX_PROJECT_APPLICATIONS: i64 = 10_000;
+
+/// A watchlist entry with what surrounds it (application, project,
+/// organization, CVE), as `entry_with_context` reads it
+const ENTRY_CONTEXT_SELECT: &str = "SELECT
+        w.id, w.app_id, w.cve_id, w.status, w.priority, w.assigned_to, w.notes,
+        w.created_at, w.updated_at, w.treated_at,
+        a.name, a.version, p.name, COALESCE(o.name, ''),
+        c.cvss_v3_score, c.description, c.kev_known_exploited, w.version_unknown,
+        w.accepted_until
+    FROM watchlist_entries w
+    JOIN applications a ON w.app_id = a.id
+    JOIN projects p ON a.project_id = p.id
+    LEFT JOIN organizations o ON o.id = p.organization_id
+    LEFT JOIN cves c ON w.cve_id = c.cve_id";
+
+fn entry_with_context(row: &rusqlite::Row) -> rusqlite::Result<WatchlistEntryWithContext> {
+    let status_str: String = row.get(3)?;
+    let priority_str: String = row.get(4)?;
+    let kev: Option<i32> = row.get(16)?;
+
+    Ok(WatchlistEntryWithContext {
+        entry: WatchlistEntry {
+            id: Some(row.get(0)?),
+            app_id: row.get(1)?,
+            cve_id: row.get(2)?,
+            status: CveStatus::from_str(&status_str).unwrap_or(CveStatus::Untreated),
+            priority: Priority::from_str(&priority_str).unwrap_or(Priority::Medium),
+            assigned_to: row.get(5)?,
+            notes: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+            treated_at: row.get(9)?,
+            accepted_until: row.get(18)?,
+        },
+        app_name: row.get(10)?,
+        app_version: row.get(11)?,
+        project_name: row.get(12)?,
+        organization: row.get(13)?,
+        cve_cvss: row.get(14)?,
+        cve_description: row.get(15)?,
+        version_unknown: row.get(17)?,
+        cve_kev: kev.unwrap_or(0) != 0,
+    })
+}
 
 /// The name of an application matches too many CVEs to be tracked as such
 #[derive(Debug)]
@@ -1385,6 +1503,75 @@ mod tests {
         seed(&db, "CVE-2024-9998", "gadget");
         assert_eq!(db.rescan_all_applications().unwrap().len(), 1);
         assert_eq!(count("watchlist_entries"), 2);
+    }
+
+    #[test]
+    fn a_page_of_the_watchlist_is_cut_by_the_database() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        let org = db.create_org("acme", alice).unwrap();
+        let infra = db.create_org_project(org, alice, "infra", None).unwrap();
+        let web = db.create_org_project(org, alice, "web", None).unwrap();
+        for n in 1..=7 {
+            seed(&db, &format!("CVE-2024-{n:04}"), "widget");
+        }
+        seed(&db, "CVE-2024-0100", "gadget");
+        let add = |project: i64, name: &str| {
+            let mut app = Application::new(project, name.into());
+            app.version = Some("1.0".into());
+            db.add_application_scanned(&mut app).unwrap();
+        };
+        add(infra, "Widget");
+        add(infra, "gadget");
+        add(web, "widget");
+        // Detected on different days, the oldest one long ago
+        db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-' || id || ' days')", []).unwrap();
+        db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-400 days') WHERE cve_id = 'CVE-2024-0003'", []).unwrap();
+        let policies = crate::deadlines::Policies::uniform(crate::deadlines::Delays::default());
+        let ids = |entries: &[WatchlistEntryWithContext]| entries.iter().map(|e| e.entry.id.unwrap()).collect::<Vec<_>>();
+        let page = |projects: &[i64], status, application, overdue, limit, offset| {
+            db.watchlist_page(projects, status, application, overdue, &policies, limit, offset).unwrap()
+        };
+
+        // The whole list is what the unpaged reading gives, most recent first; pages follow each other
+        let everything = db.list_watchlist_entries(None, Some(infra), None, None).unwrap();
+        assert_eq!(everything.len(), 8);
+        let (total, first) = page(&[infra], None, None, false, 3, 0);
+        let (_, second) = page(&[infra], None, None, false, 3, 3);
+        let (_, last) = page(&[infra], None, None, false, 3, 6);
+        assert_eq!((total, first.len(), second.len(), last.len()), (8, 3, 3, 2));
+        let mut walked = ids(&first);
+        walked.extend(ids(&second));
+        walked.extend(ids(&last));
+        let mut expected = everything.clone();
+        expected.sort_by(|a, b| (&b.entry.created_at, b.entry.id).cmp(&(&a.entry.created_at, a.entry.id)));
+        assert_eq!(walked, ids(&expected));
+        assert!(first[0].cve_description.is_some() && !first[0].organization.is_empty());
+        // Beyond the end, no project, several projects
+        let (total, beyond) = page(&[infra], None, None, false, 3, 50);
+        assert_eq!((total, beyond.len()), (8, 0));
+        assert_eq!(page(&[], None, None, false, 3, 0).0, 0);
+        assert_eq!(page(&[infra, web], None, None, false, 100, 0).0, 15);
+
+        // By status, and by application whatever the case it was typed in
+        let entry = db.project_entries_for_cve(infra, "CVE-2024-0002").unwrap()[0].0;
+        db.change_entry_status(entry, CveStatus::Accepted, &crate::db::Actor::user(alice, "alice"), Some("ok")).unwrap();
+        let (accepted, listed) = page(&[infra], Some(CveStatus::Accepted), None, false, 10, 0);
+        assert_eq!((accepted, ids(&listed)), (1, vec![entry]));
+        assert_eq!(page(&[infra], Some(CveStatus::Untreated), None, false, 10, 0).0, 7);
+        let (widgets, listed) = page(&[infra], None, Some(" wIdGeT "), false, 2, 0);
+        assert_eq!((widgets, listed.len()), (7, 2));
+        assert!(listed.iter().all(|e| e.app_name == "Widget"));
+        assert_eq!(page(&[infra], None, Some("nothing"), false, 10, 0).0, 0);
+
+        // Only the overdue ones, most overdue first; an accepted one is never overdue
+        let (overdue, listed) = page(&[infra], None, None, true, 10, 0);
+        assert!(overdue >= 1 && overdue < 8, "{overdue}");
+        assert_eq!(listed[0].entry.cve_id, "CVE-2024-0003");
+        assert!(listed.iter().all(|e| e.entry.status == CveStatus::Untreated));
+        let late: Vec<i64> = crate::deadlines::entries_json(everything, &policies, true, None).iter().map(|e| e["entry"]["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids(&listed), late);
+        assert_eq!(page(&[infra], None, None, true, 1, 1).1.len(), usize::from(overdue > 1));
     }
 
     #[test]
