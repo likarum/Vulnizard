@@ -19,7 +19,7 @@ pub fn send(config: &Config, d: &Dispatch) -> Result<()> {
     let n = &d.notification;
     match n.kind.as_str() {
         "webhook" => post_json(config, url_of(n)?, &webhook_payload(config, d)),
-        "slack" => post_json(config, url_of(n)?, &json!({ "text": text_summary(config, d) })),
+        "slack" => post_json(config, url_of(n)?, &json!({ "text": slack_plain(&text_summary(config, d)) })),
         "ntfy" => post_ntfy(config, url_of(n)?, &title_of(d), &text_summary(config, d), worst_cvss(d), d
             .changes
             .first()
@@ -53,6 +53,8 @@ pub fn send_tracked(config: &Config, d: &TrackedDispatch) -> Result<()> {
     }
 }
 
+/// Text as Slack shows it literally: nothing in it is markup, a mention
+/// (`<!channel>`) or a link with a label (`<url|label>`)
 fn slack_plain(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -226,7 +228,8 @@ pub fn project_event(
             "webhook" => url_of(&n).and_then(|url| {
                 post_json(config, url, &json!({ "event": kind, "organization": org, "project": project, "title": title, "message": body }))
             }),
-            "slack" => url_of(&n).and_then(|url| post_json(config, url, &json!({ "text": format!("{title}\n{body}") }))),
+            // The body carries names reported by machines (inventory components)
+            "slack" => url_of(&n).and_then(|url| post_json(config, url, &json!({ "text": slack_plain(&format!("{title}\n{body}")) }))),
             "ntfy" => url_of(&n).and_then(|url| post_ntfy(config, url, &title, body, 0.0, None)),
             "email" => send_email(config, &n, &format!("[Vulnizard] {title}"), body),
             other => Err(anyhow!("unknown notification type: {other}")),
@@ -243,7 +246,7 @@ pub fn send_system(config: &Config, destination: &crate::db::Destination, title:
     let n = destination.notification();
     match n.kind.as_str() {
         "webhook" => post_json(config, url_of(&n)?, &json!({ "event": "system", "title": title, "message": body })),
-        "slack" => post_json(config, url_of(&n)?, &json!({ "text": format!("{title}\n{body}") })),
+        "slack" => post_json(config, url_of(&n)?, &json!({ "text": slack_plain(&format!("{title}\n{body}")) })),
         "ntfy" => post_ntfy(config, url_of(&n)?, title, body, 0.0, None),
         "email" => send_email(config, &n, &format!("[Vulnizard] {title}"), body),
         other => bail!("unknown notification type: {other}"),
