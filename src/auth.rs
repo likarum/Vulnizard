@@ -309,8 +309,8 @@ impl LoginGuard {
 
 /// Names shown as the author of automatic or non-interactive changes in the
 /// audit trail: no account may carry them.
-const RESERVED_USERNAMES: [&str; 10] =
-    ["system", "cli", "mcp", "mcp-stdio", "rescan", "unknown", "default", "config", "inventory", "scim"];
+const RESERVED_USERNAMES: [&str; 11] =
+    ["system", "cli", "mcp", "mcp-stdio", "rescan", "expiry", "unknown", "default", "config", "inventory", "scim"];
 
 pub fn is_reserved_username(username: &str) -> bool {
     RESERVED_USERNAMES.iter().any(|r| r.eq_ignore_ascii_case(username.trim()))
@@ -480,6 +480,40 @@ mod tests {
             assert!(is_reserved_username(name), "{name}");
         }
         assert!(!is_reserved_username("systems") && !is_reserved_username("alice"));
+    }
+
+    /// Every name an automatic change is recorded under, as written in the
+    /// sources (`Actor::system("…")`), is refused as a username: a new one
+    /// cannot be forgotten.
+    #[test]
+    fn every_automatic_actor_name_is_reserved() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let marker = concat!("Actor::system", "(\"");
+        let mut names = std::collections::BTreeSet::new();
+        for text in &files {
+            for part in text.split(marker).skip(1) {
+                // Only what could be typed as a username (a comment may show the call with "…")
+                if let Some(name) = part.split('"').next().filter(|n| valid_slug(n, 1, 64)) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        assert!(names.contains("expiry") && names.contains("rescan"), "{names:?}");
+        for name in names {
+            // "test" only names the author of changes in the tests
+            assert!(name == "test" || is_reserved_username(&name), "'{name}' is used by Actor::system and can be a username");
+        }
     }
 
     #[test]
