@@ -830,7 +830,7 @@ pub const MAX_PROJECT_ENTRIES: i64 = 60;
 /// searches): each one reads the whole table of affected products
 static USER_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn scan_slot() -> Result<super::platform::KeywordSlot> {
+pub(super) fn scan_slot() -> Result<super::platform::KeywordSlot> {
     super::platform::KeywordSlot::take_from(&USER_SCANS)
 }
 

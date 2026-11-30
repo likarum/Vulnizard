@@ -679,18 +679,25 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         .subject(subject)
         .body(body.to_string())?;
 
+    // Port 25 is the one a relay may answer without TLS. A password never goes there in
+    // the clear: with credentials TLS is required, without them it is used when offered.
+    let with_credentials = smtp.username.is_some() && smtp.password.is_some();
+    let port_25 = |host: &str| -> Result<Tls> {
+        let parameters = TlsParameters::new(host.to_string())?;
+        Ok(if with_credentials { Tls::Required(parameters) } else { Tls::Opportunistic(parameters) })
+    };
     let builder = match pinned {
         // Connect to the checked address; TLS still verifies the name of the server
         Some(address) => {
             let tls = match smtp.port {
-                25 => Tls::None,
+                25 => port_25(&smtp.host)?,
                 465 => Tls::Wrapper(TlsParameters::new(smtp.host.clone())?),
                 _ => Tls::Required(TlsParameters::new(smtp.host.clone())?),
             };
             SmtpTransport::builder_dangerous(address.to_string()).tls(tls)
         }
         None => match smtp.port {
-            25 => SmtpTransport::builder_dangerous(&smtp.host),
+            25 => SmtpTransport::builder_dangerous(&smtp.host).tls(port_25(&smtp.host)?),
             465 => SmtpTransport::relay(&smtp.host)?,
             _ => SmtpTransport::starttls_relay(&smtp.host)?,
         },

@@ -584,6 +584,7 @@ impl Database {
     }
 
     pub fn create_api_token(&self, user_id: i64, name: &str, token_hash: &str) -> Result<()> {
+        self.check_token_limit(user_id)?;
         self.conn().execute(
             "INSERT INTO api_tokens (user_id, name, token_hash) VALUES (?1, ?2, ?3)",
             params![user_id, name, token_hash],
@@ -655,6 +656,7 @@ impl Database {
             return Err(anyhow!("This account cannot create organizations"));
         }
         let tx = self.write_tx()?;
+        self.check_organization_limit(owner_id)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM organizations WHERE name = ?1 COLLATE NOCASE)",
             params![name],
@@ -797,6 +799,7 @@ impl Database {
         name: &str,
         description: Option<&str>,
     ) -> Result<i64> {
+        self.check_project_limit(org_id)?;
         let exists: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1 AND (organization_id = ?2 OR user_id = ?3))",
             params![name, org_id, user_id],

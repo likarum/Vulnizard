@@ -622,6 +622,9 @@ impl Database {
     /// application of its source's group, scanned at once. Returns how many
     /// were added.
     pub fn monitor_components(&self, project_id: i64, component_ids: &[i64]) -> Result<usize> {
+        // Each component is scanned: the whole request counts as one of the few scans
+        // people may run at once
+        let _slot = super::watchlist::scan_slot()?;
         let mut done = 0;
         for id in component_ids {
             let Some((source, name, version, vendor, ecosystem, state, _)) = self.component_of(project_id, *id)? else {
