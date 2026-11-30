@@ -107,6 +107,7 @@ pub fn fingerprint(public_key: &str) -> String {
 }
 
 /// Builds the signed export of entries already chained
+#[cfg(test)]
 pub fn sign_export(key: &SigningKey, log: &str, scope: &str, entries: Vec<Value>) -> Export {
     use base64::Engine;
     let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -200,31 +201,91 @@ pub fn verify(export: &Export, expected_key: Option<&str>) -> Result<Verified, S
     })
 }
 
-/// The same entries as CSV, for reading in a spreadsheet. The CSV carries the
-/// hashes but is not the verifiable format: use the JSON export for that.
-pub fn to_csv(export: &Export) -> String {
-    let mut columns: Vec<&str> = hashed_fields(&export.log).to_vec();
-    columns.extend(optional_fields(&export.log));
-    columns.push("chain");
-    let cell = |value: &Value| -> String {
-        let text = match value {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        // Spreadsheets run cells starting with these as formulas
-        let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text };
-        format!("\"{}\"", text.replace('"', "\"\""))
-    };
-    let mut out = columns.join(",");
-    out.push('\n');
-    for entry in &export.entries {
-        let row: Vec<String> = columns.iter().map(|c| cell(entry.get(*c).unwrap_or(&Value::Null))).collect();
-        out.push_str(&row.join(","));
-        out.push('\n');
-    }
-    out
+/// Format of an export written as text
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// The signed, verifiable export
+    Json,
+    /// The entries as a table (hashes included, not verifiable by itself)
+    Csv,
 }
+
+/// An export written entry by entry as it is read: what is held is the text
+/// of the export, never the entries as values next to it. The JSON has the
+/// fields of `Export` (one entry per line); its signature comes last, once
+/// the count and the head are known.
+pub struct ExportText {
+    pub text: String,
+    pub exported_at: String,
+}
+
+pub fn write_export<E>(
+    key: &SigningKey,
+    log: &str,
+    scope: &str,
+    format: ExportFormat,
+    entries: impl Iterator<Item = Result<Value, E>>,
+) -> Result<ExportText, E> {
+    use base64::Engine;
+    let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let text_of = |value: &str| Value::from(value).to_string();
+    let mut columns: Vec<&str> = hashed_fields(log).to_vec();
+    columns.extend(optional_fields(log));
+    columns.push("chain");
+    let mut out = match format {
+        ExportFormat::Json => format!(
+            "{{\"format\":{},\"log\":{},\"scope\":{},\"exported_at\":{},\"entries\":[",
+            text_of(FORMAT),
+            text_of(log),
+            text_of(scope),
+            text_of(&exported_at)
+        ),
+        ExportFormat::Csv => format!("{}\n", columns.join(",")),
+    };
+    let (mut count, mut head) = (0usize, String::new());
+    for entry in entries {
+        let entry = entry?;
+        head = entry.get("chain").and_then(Value::as_str).unwrap_or("").to_string();
+        match format {
+            ExportFormat::Json => {
+                out.push_str(if count == 0 { "\n" } else { ",\n" });
+                out.push_str(&entry.to_string());
+            }
+            ExportFormat::Csv => {
+                let row: Vec<String> = columns.iter().map(|c| csv_cell(entry.get(*c).unwrap_or(&Value::Null))).collect();
+                out.push_str(&row.join(","));
+                out.push('\n');
+            }
+        }
+        count += 1;
+    }
+    if format == ExportFormat::Json {
+        let signature: Signature = key.sign(signed_message(log, scope, count, &head, &exported_at).as_bytes());
+        let signature = ExportSignature {
+            algorithm: "ES256".to_string(),
+            public_key: public_key_of(key),
+            value: B64.encode(signature.to_bytes()),
+        };
+        out.push_str(&format!(
+            "\n],\"count\":{count},\"head\":{},\"signature\":{}}}\n",
+            text_of(&head),
+            serde_json::to_string(&signature).unwrap_or_default()
+        ));
+    }
+    Ok(ExportText { text: out, exported_at })
+}
+
+fn csv_cell(value: &Value) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    // Spreadsheets run cells starting with these as formulas
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text };
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -304,7 +365,7 @@ mod tests {
             SECURITY,
             vec![json!({ "id": 1, "at": "2026-01-01 00:00:00", "actor_id": null, "actor": "=cmd|' /C calc'!A0", "user_id": 2, "username": "a \"b\"", "event": "x", "detail": "line, with comma" })],
         );
-        let csv = to_csv(&sign_export(&key, SECURITY, "instance", entries));
+        let csv = write_export(&key, SECURITY, "instance", ExportFormat::Csv, entries.into_iter().map(Ok::<_, std::convert::Infallible>)).unwrap().text;
         let mut lines = csv.lines();
         assert_eq!(lines.next().unwrap(), "id,at,actor_id,actor,user_id,username,event,detail,chain");
         let row = lines.next().unwrap();

@@ -51,6 +51,9 @@ pub struct AppState {
     /// Sources requested for a sync and not started yet
     pub sync_queue: crate::scheduler::SyncQueue,
     pub login_guard: auth::LoginGuard,
+    /// Where the last check of the audit chain of each organization stopped, and when
+    /// it last started from the first entry
+    pub audit_tips: Mutex<std::collections::HashMap<i64, (std::time::Instant, crate::db::ChainTip)>>,
     /// Cached metadata of the SSO providers
     pub oidc_discovery: Mutex<std::collections::HashMap<String, oidc::Discovery>>,
     /// After a failed metadata fetch, no new attempt before this instant
@@ -106,6 +109,32 @@ impl AppState {
         }
         queued.extend(accepted.iter().cloned());
         Ok(accepted)
+    }
+
+    /// Whether the audit of an organization still chains. A check goes on
+    /// from where the last one stopped — the cost of a page is the events
+    /// written since, not the whole history — and starts again from the first
+    /// entry every `AUDIT_RECHECK`, or as soon as something does not chain.
+    pub fn audit_integrity(&self, db: &crate::db::Database, org_id: i64) -> anyhow::Result<crate::db::ChainCheck> {
+        const AUDIT_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+        let known = {
+            let tips = self.audit_tips.lock().unwrap_or_else(|e| e.into_inner());
+            tips.get(&org_id).filter(|(since, _)| since.elapsed() < AUDIT_RECHECK).cloned()
+        };
+        let (since, (mut check, mut tip)) = match &known {
+            Some((since, from)) => (*since, db.check_audit_log_from(org_id, Some(from))?),
+            None => (std::time::Instant::now(), db.check_audit_log_from(org_id, None)?),
+        };
+        // Something written since does not chain: say where from the first entry
+        if known.is_some() && !check.intact() {
+            (check, tip) = db.check_audit_log_from(org_id, None)?;
+        }
+        let mut tips = self.audit_tips.lock().unwrap_or_else(|e| e.into_inner());
+        match tip {
+            Some(tip) => tips.insert(org_id, (since, tip)),
+            None => tips.remove(&org_id),
+        };
+        Ok(check)
     }
 
     pub fn secure_cookies(&self) -> bool {
@@ -863,6 +892,7 @@ pub fn serve(db_path: PathBuf, config: Config) -> Result<()> {
         sync_trigger: Mutex::new(tx),
         sync_queue,
         login_guard: auth::LoginGuard::default(),
+        audit_tips: Mutex::new(std::collections::HashMap::new()),
             oidc_discovery: Mutex::new(Default::default()),
             oidc_retry_after: Mutex::new(Default::default()),
     });
@@ -943,6 +973,7 @@ mod tests {
             sync_trigger: Mutex::new(tx),
             sync_queue: Default::default(),
             login_guard: auth::LoginGuard::default(),
+            audit_tips: Mutex::new(std::collections::HashMap::new()),
             oidc_discovery: Mutex::new(Default::default()),
             oidc_retry_after: Mutex::new(Default::default()),
         });

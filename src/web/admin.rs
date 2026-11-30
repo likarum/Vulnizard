@@ -521,27 +521,32 @@ pub(super) fn log_integrity(check: &crate::db::ChainCheck, fingerprint: &str, ex
 }
 
 /// A log export as a download
-pub(super) fn export_response(export: &crate::trail::Export, format: &str, name: &str) -> Result<axum::response::Response, AppError> {
+pub(super) fn export_format(format: &str) -> Result<crate::trail::ExportFormat, AppError> {
+    match format {
+        "csv" => Ok(crate::trail::ExportFormat::Csv),
+        "json" | "" => Ok(crate::trail::ExportFormat::Json),
+        _ => Err(AppError::Bad("Unknown format: json or csv.".into())),
+    }
+}
+
+/// A log export as a download. The text was written while the log was read:
+/// it is handed over as it is.
+pub(super) fn export_response(export: crate::trail::ExportText, format: crate::trail::ExportFormat, name: &str) -> axum::response::Response {
     use axum::http::header;
     use axum::response::IntoResponse;
-    let (body, content_type, extension) = match format {
-        "csv" => (crate::trail::to_csv(export), "text/csv; charset=utf-8", "csv"),
-        "json" | "" => (
-            serde_json::to_string_pretty(export).map_err(anyhow::Error::from)?,
-            "application/json",
-            "json",
-        ),
-        _ => return Err(AppError::Bad("Unknown format: json or csv.".into())),
+    let (content_type, extension) = match format {
+        crate::trail::ExportFormat::Csv => ("text/csv; charset=utf-8", "csv"),
+        crate::trail::ExportFormat::Json => ("application/json", "json"),
     };
-    let day = export.exported_at.get(..10).unwrap_or("export");
-    Ok((
+    let day = export.exported_at.get(..10).unwrap_or("export").to_string();
+    (
         [
             (header::CONTENT_TYPE, content_type.to_string()),
             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"vulnizard-{name}-{day}.{extension}\"")),
         ],
-        body,
+        export.text,
     )
-        .into_response())
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -552,7 +557,10 @@ pub struct ExportQuery {
 
 pub async fn security_log_export(State(st): St, User(user): User, Query(q): Query<ExportQuery>) -> ActionResult {
     require_admin(&user)?;
-    blocking(|| export_response(&st.db()?.export_security_log()?, &q.format, "security-log"))
+    blocking(|| {
+        let format = export_format(&q.format)?;
+        Ok(export_response(st.db()?.export_security_text(format)?, format, "security-log"))
+    })
 }
 
 /// Trail of account security events (second factors, requirement)

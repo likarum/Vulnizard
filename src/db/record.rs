@@ -143,6 +143,42 @@ mod tests {
     }
 
     #[test]
+    fn a_check_of_the_chain_goes_on_from_where_the_last_one_stopped() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        let acme = db.create_org("acme", alice).unwrap();
+        let infra = db.create_org_project(acme, alice, "infra", None).unwrap();
+        let actor = Actor::user(alice, "alice");
+        seed(&db, "CVE-2024-0001", "widget");
+        seed(&db, "CVE-2024-0002", "widget");
+        track(&db, infra, "widget", "1.0");
+        let (check, tip) = db.check_audit_log_from(acme, None).unwrap();
+        let tip = tip.unwrap();
+        assert_eq!((check.entries, check.intact(), tip.entries), (2, true, 2));
+        // Two more events: the check reads those two only, and counts all four
+        for cve in ["CVE-2024-0001", "CVE-2024-0002"] {
+            let entry = db.project_entries_for_cve(infra, cve).unwrap()[0].0;
+            db.change_entry_status(entry, CveStatus::Treated, &actor, None).unwrap();
+        }
+        let (check, next) = db.check_audit_log_from(acme, Some(&tip)).unwrap();
+        assert_eq!((check.entries, check.intact(), next.as_ref().map(|t| t.entries)), (4, true, Some(4)));
+        assert_eq!(check, db.check_audit_log(acme).unwrap());
+        // One of the new ones rewritten: found from the tip, at its place in the whole log
+        db.conn().execute("UPDATE watchlist_events SET comment = 'rewritten' WHERE id = (SELECT MAX(id) FROM watchlist_events)", []).unwrap();
+        let (broken, none) = db.check_audit_log_from(acme, Some(&tip)).unwrap();
+        assert_eq!((broken.broken_at.map(|(position, _)| position), none), (Some(4), None));
+        // An export written as text is the signed export, and verifies
+        db.conn().execute("UPDATE watchlist_events SET comment = NULL WHERE comment = 'rewritten'", []).unwrap();
+        let text = db.export_audit_text(acme, "acme", crate::trail::ExportFormat::Json).unwrap().text;
+        let export: crate::trail::Export = serde_json::from_str(&text).unwrap();
+        assert_eq!((export.count, export.entries.len()), (4, 4));
+        assert!(crate::trail::verify(&export, Some(&db.log_key_fingerprint().unwrap())).is_ok());
+        let csv = db.export_audit_text(acme, "acme", crate::trail::ExportFormat::Csv).unwrap().text;
+        assert_eq!(csv.lines().count(), 5);
+        assert!(csv.starts_with("id,organization_id,project,entry_id,cve_id,app_name,app_version,at,kind,status,previous,actor,comment,until,since,chain\n"));
+    }
+
+    #[test]
     fn version_36_adds_the_fields_once() {
         let db = Database::open_in_memory().unwrap();
         db.conn()

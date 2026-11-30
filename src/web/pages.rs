@@ -1246,7 +1246,7 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
         let base = format!("/orgs/{}", enc(&org.name));
         let manage_members = org.can(Permission::ManageMembers);
         let requires_mfa = db.org_requires_mfa(org.id)?;
-        let audit_integrity = db.check_audit_log(org.id)?;
+        let audit_integrity = st.audit_integrity(&db, org.id)?;
         let fingerprint = db.log_key_fingerprint()?;
         Ok(views::layout(
             views::Nav::PRODUCTS,
@@ -1433,7 +1433,8 @@ pub async fn org_audit_export(
     blocking(|| {
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
-        super::admin::export_response(&db.export_audit_log(org.id, &org.name)?, &q.format, &format!("audit-{}", org.name))
+        let format = super::admin::export_format(&q.format)?;
+        Ok(super::admin::export_response(db.export_audit_text(org.id, &org.name, format)?, format, &format!("audit-{}", org.name)))
     })
 }
 

@@ -9,7 +9,9 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::db::Database;
-use crate::trail::{self, Export};
+#[cfg(test)]
+use crate::trail::Export;
+use crate::trail;
 
 const TRAIL_SCHEMA: &str = r#"
 ALTER TABLE security_events ADD COLUMN chain TEXT;
@@ -40,6 +42,14 @@ impl ChainCheck {
     pub fn intact(&self) -> bool {
         self.broken_at.is_none()
     }
+}
+
+/// Where a check of a chain stopped: enough to go on from there
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainTip {
+    pub last_id: i64,
+    pub head: String,
+    pub entries: usize,
 }
 
 fn security_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
@@ -208,21 +218,7 @@ impl Database {
         Ok(())
     }
 
-    fn security_entries(&self) -> Result<Vec<Value>> {
-        self.seal_security_events()?;
-        let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
-        let rows = stmt.query_map([], security_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
 
-    fn audit_entries(&self, org_id: i64) -> Result<Vec<Value>> {
-        self.seal_audit_events()?;
-        let mut stmt = self
-            .conn()
-            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
-        let rows = stmt.query_map(params![org_id], audit_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
 
     /// Whether the stored security log still chains from its first entry
     pub fn check_security_log(&self) -> Result<ChainCheck> {
@@ -242,6 +238,61 @@ impl Database {
         check(trail::AUDIT, rows)
     }
 
+    /// The security log as the text of an export, written as it is read
+    pub fn export_security_text(&self, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        self.seal_security_events()?;
+        let key = self.log_signing_key()?;
+        let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
+        let rows = stmt.query_map([], security_entry)?;
+        Ok(trail::write_export(&key, trail::SECURITY, "instance", format, rows)?)
+    }
+
+    /// The audit of an organization as the text of an export, written as it is read
+    pub fn export_audit_text(&self, org_id: i64, org_name: &str, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        self.seal_audit_events()?;
+        let key = self.log_signing_key()?;
+        let mut stmt = self
+            .conn()
+            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
+        let rows = stmt.query_map(params![org_id], audit_entry)?;
+        Ok(trail::write_export(&key, trail::AUDIT, &format!("organization:{org_name}"), format, rows)?)
+    }
+
+    /// Whether the audit of an organization chains, checked from where a
+    /// previous check stopped (`tip`: the last entry it saw, and its hash)
+    /// or from the first entry. Returns the check — entries counted from the
+    /// start — and, when the chain holds, the new tip.
+    pub fn check_audit_log_from(&self, org_id: i64, tip: Option<&ChainTip>) -> Result<(ChainCheck, Option<ChainTip>)> {
+        self.seal_audit_events()?;
+        let (after, previous, seen) = match tip {
+            Some(tip) => (tip.last_id, tip.head.clone(), tip.entries),
+            None => (0, String::new(), 0),
+        };
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {} FROM watchlist_events WHERE organization_id = ?1 AND id > ?2 ORDER BY id",
+            self.audit_columns()?
+        ))?;
+        let mut rows = stmt.query(params![org_id, after])?;
+        let (mut previous, mut count, mut last_id) = (previous, seen, after);
+        let mut broken_at = None;
+        while let Some(row) = rows.next()? {
+            let entry = audit_entry(row)?;
+            count += 1;
+            if broken_at.is_some() {
+                continue;
+            }
+            let stored = entry.get("chain").and_then(Value::as_str).unwrap_or("");
+            if trail::link(trail::AUDIT, &previous, &entry) != stored {
+                broken_at = Some((count, entry["id"].as_i64().unwrap_or(0)));
+            } else {
+                previous = stored.to_string();
+                last_id = entry["id"].as_i64().unwrap_or(last_id);
+            }
+        }
+        let tip = broken_at.is_none().then(|| ChainTip { last_id, head: previous, entries: count });
+        Ok((ChainCheck { entries: count, broken_at }, tip))
+    }
+
     /// Key that signs the exports of this instance, created on first use
     fn log_signing_key(&self) -> Result<SigningKey> {
         if let Some(stored) = self.get_secret(KEY_SIGNING)? {
@@ -259,14 +310,15 @@ impl Database {
     }
 
     /// Signed export of the whole security log
+    #[cfg(test)]
     pub fn export_security_log(&self) -> Result<Export> {
-        Ok(trail::sign_export(&self.log_signing_key()?, trail::SECURITY, "instance", self.security_entries()?))
+        Ok(serde_json::from_str(&self.export_security_text(trail::ExportFormat::Json)?.text)?)
     }
 
     /// Signed export of the whole audit of an organization
+    #[cfg(test)]
     pub fn export_audit_log(&self, org_id: i64, org_name: &str) -> Result<Export> {
-        let scope = format!("organization:{org_name}");
-        Ok(trail::sign_export(&self.log_signing_key()?, trail::AUDIT, &scope, self.audit_entries(org_id)?))
+        Ok(serde_json::from_str(&self.export_audit_text(org_id, org_name, trail::ExportFormat::Json)?.text)?)
     }
 }
 
