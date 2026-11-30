@@ -798,6 +798,13 @@ impl Database {
             self.migrate_record_fields()?;
         }
 
+        // Migration -> v37: recovery codes are stored under a keyed hash
+        if schema_version < 37 {
+            tracing::info!("Upgrading database schema to v37 (keyed recovery codes)");
+            let _step = UpgradeStep::begin(self, 37);
+            self.migrate_recovery_codes()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -955,6 +962,7 @@ impl Database {
         self.migrate_match_keys()?;
         self.migrate_overdue_digest()?;
         self.migrate_record_fields()?;
+        self.migrate_recovery_codes()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1890,7 +1898,7 @@ mod tests {
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "36");
+        assert_eq!(version, "37");
     }
 
     #[test]

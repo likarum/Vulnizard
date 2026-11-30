@@ -206,6 +206,8 @@ const MAX_PENDING_PASSKEY_LOGINS: i64 = 10_000;
 const KEY_REQUIRE_MFA: &str = "setting.require_mfa";
 /// Wrong codes accepted before the pending check is dropped
 pub const MAX_MFA_ATTEMPTS: i64 = 5;
+/// Minutes the key of an authenticator shown at enrolment waits for its first code
+pub const PENDING_TOTP_MINUTES: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct PasskeyInfo {
@@ -549,6 +551,52 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Removes the key of an enrolment started more than `PENDING_TOTP_MINUTES`
+    /// ago and never confirmed. True when one was removed.
+    pub fn expire_pending_totp(&self, user_id: i64) -> Result<bool> {
+        let removed = self.conn().execute(
+            &format!(
+                "DELETE FROM mfa_totp WHERE user_id = ?1 AND confirmed = 0
+                 AND created_at < datetime('now', '-{PENDING_TOTP_MINUTES} minutes')"
+            ),
+            params![user_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// What is stored of a recovery code: a hash keyed with the key of the
+    /// instance, so that the table alone does not allow the codes to be
+    /// searched for (they are short). `k1:` tells it from the plain hash kept
+    /// before schema v37.
+    pub fn recovery_code_hash(&self, code: &str) -> String {
+        self.keyed_recovery_hash(&crate::auth::hash_token(code))
+    }
+
+    fn keyed_recovery_hash(&self, plain_hash: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.key).expect("a key of any length is accepted");
+        mac.update(b"vulnizard recovery code\n");
+        mac.update(plain_hash.as_bytes());
+        format!("k1:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// v37: the recovery codes already stored are keyed in place (their plain
+    /// hash is what the keyed one is taken over, so no code changes)
+    pub(super) fn migrate_recovery_codes(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        let plain: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, code_hash FROM mfa_recovery_codes WHERE code_hash NOT LIKE 'k1:%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+            rows
+        };
+        for (id, hash) in plain {
+            tx.execute("UPDATE mfa_recovery_codes SET code_hash = ?2 WHERE id = ?1", params![id, self.keyed_recovery_hash(&hash)])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '37')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// (secret, confirmed, last accepted step)
     pub fn totp(&self, user_id: i64) -> Result<Option<(String, bool, u64)>> {
         let stored: Option<(String, bool, u64)> = self
@@ -689,6 +737,25 @@ impl Database {
     pub fn set_mfa_pending_state(&self, token_hash: &str, state: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE mfa_pending SET state = ?2 WHERE token_hash = ?1", params![token_hash, state])?;
         Ok(())
+    }
+
+    /// Takes one of the attempts a pending check allows, before the answer is
+    /// looked at. False when none is left.
+    pub fn count_mfa_attempt(&self, token_hash: &str) -> Result<bool> {
+        let taken = self.conn().execute(
+            "UPDATE mfa_pending SET attempts = attempts + 1 WHERE token_hash = ?1 AND attempts < ?2",
+            params![token_hash, MAX_MFA_ATTEMPTS],
+        )?;
+        Ok(taken > 0)
+    }
+
+    /// Drops a pending check whose attempts are all taken. True when it was dropped.
+    pub fn drop_spent_mfa_pending(&self, token_hash: &str) -> Result<bool> {
+        let dropped = self.conn().execute(
+            "DELETE FROM mfa_pending WHERE token_hash = ?1 AND attempts >= ?2",
+            params![token_hash, MAX_MFA_ATTEMPTS],
+        )?;
+        Ok(dropped > 0)
     }
 
     /// Counts a wrong answer; the check is dropped after too many. Returns
@@ -836,6 +903,45 @@ mod tests {
         assert!(db.must_enrol_mfa(alice).unwrap());
         assert!(db.accept_totp_step(alice, 10).unwrap());
         assert!(db.mfa_required(alice).unwrap() && !db.must_enrol_mfa(alice).unwrap());
+    }
+
+    #[test]
+    fn recovery_codes_are_keyed_and_a_pending_enrolment_expires() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        // As stored before v37: the plain hash of each code
+        let plain = crate::auth::hash_token("ABCD-EFGH");
+        db.replace_recovery_codes(alice, &[plain.clone()]).unwrap();
+        db.conn().execute("UPDATE metadata SET value = '36' WHERE key = 'schema_version'", []).unwrap();
+        db.migrate_recovery_codes().unwrap();
+        db.migrate_recovery_codes().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 37);
+        // The code still works, once; the table no longer holds its plain hash
+        let stored: String = db.conn().query_row("SELECT code_hash FROM mfa_recovery_codes", [], |r| r.get(0)).unwrap();
+        assert!(stored.starts_with("k1:") && !stored.contains(&plain));
+        assert!(!db.use_recovery_code(alice, &plain).unwrap());
+        assert!(db.use_recovery_code(alice, &db.recovery_code_hash("ABCD-EFGH")).unwrap());
+        assert!(!db.use_recovery_code(alice, &db.recovery_code_hash("ABCD-EFGH")).unwrap());
+
+        // A key shown at enrolment waits ten minutes for its first code, not for ever
+        assert!(db.begin_totp(alice, "SECRET").unwrap());
+        assert!(!db.expire_pending_totp(alice).unwrap());
+        db.conn().execute("UPDATE mfa_totp SET created_at = datetime('now', '-11 minutes')", []).unwrap();
+        assert!(db.expire_pending_totp(alice).unwrap());
+        assert!(db.totp(alice).unwrap().is_none());
+        // A confirmed one is never removed by this
+        assert!(db.begin_totp(alice, "SECRET").unwrap());
+        assert!(db.accept_totp_step(alice, 5).unwrap());
+        db.conn().execute("UPDATE mfa_totp SET created_at = datetime('now', '-11 minutes')", []).unwrap();
+        assert!(!db.expire_pending_totp(alice).unwrap());
+
+        // The attempts of a pending check are taken before the answer is looked at
+        db.create_mfa_pending("pending", alice, "login", None, 300).unwrap();
+        for _ in 0..MAX_MFA_ATTEMPTS {
+            assert!(db.count_mfa_attempt("pending").unwrap());
+        }
+        assert!(!db.count_mfa_attempt("pending").unwrap());
+        assert!(db.drop_spent_mfa_pending("pending").unwrap());
     }
 
     #[test]

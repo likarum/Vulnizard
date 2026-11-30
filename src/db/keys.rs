@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn version_34_keys_are_stored_filled_and_served_by_indexes() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 36);
+        assert_eq!(db.schema_version().unwrap(), 37);
         let mut cve = Cve::new("CVE-2024-3401".into());
         cve.affected_products.push(AffectedProduct {
             vendor: Some("Sudo_Project".into()),

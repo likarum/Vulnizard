@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn an_application_removed_and_added_again_keeps_its_deadlines() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 36);
+        assert_eq!(db.schema_version().unwrap(), 37);
         let alice = db.create_account("alice", None, "h", false).unwrap();
         let acme = db.create_org("acme", alice).unwrap();
         let infra = db.create_org_project(acme, alice, "infra", None).unwrap();

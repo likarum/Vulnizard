@@ -223,7 +223,7 @@ fn code_is_valid(db: &Database, user_id: i64, code: &str) -> Result<bool, AppErr
         }
         return Ok(false);
     }
-    let used = db.use_recovery_code(user_id, &auth::hash_token(&mfa::normalize_recovery_code(code)))?;
+    let used = db.use_recovery_code(user_id, &db.recovery_code_hash(&mfa::normalize_recovery_code(code)))?;
     if used {
         trail_of(db, user_id, "recovery_code_used")?;
     }
@@ -249,11 +249,22 @@ pub async fn second_step(State(st): St, headers: axum::http::HeaderMap, Form(for
         if st.login_guard.is_locked(&guard_key(pending.user_id)) {
             return Err(AppError::TooMany);
         }
+        // Counted before it is checked: answers sent together cannot each be tried
+        // against a limit that none of them has reached yet
+        if !db.count_mfa_attempt(&hash)? {
+            db.drop_spent_mfa_pending(&hash)?;
+            return Ok(back_to_login(&st));
+        }
+        let key = guard_key(pending.user_id);
+        st.login_guard.record(&key, false);
         if code_is_valid(&db, pending.user_id, &form.code)? {
+            // A right answer clears what was counted
             return finish_login(&st, &db, &hash, pending.user_id);
         }
-        wrong_answer(&st, &db, pending.user_id)?;
-        if !db.fail_mfa_pending(&hash)? {
+        if st.login_guard.is_locked(&key) {
+            trail_of(&db, pending.user_id, "second_step_locked")?;
+        }
+        if db.drop_spent_mfa_pending(&hash)? {
             return Ok(back_to_login(&st));
         }
         Ok((
@@ -691,7 +702,7 @@ fn recovery_codes_card(codes: &[String]) -> Markup {
 
 fn new_recovery_codes(db: &Database, user_id: i64) -> Result<Vec<String>, AppError> {
     let codes = mfa::new_recovery_codes();
-    let hashes: Vec<String> = codes.iter().map(|c| auth::hash_token(c)).collect();
+    let hashes: Vec<String> = codes.iter().map(|c| db.recovery_code_hash(c)).collect();
     db.replace_recovery_codes(user_id, &hashes)?;
     Ok(codes)
 }
@@ -699,6 +710,11 @@ fn new_recovery_codes(db: &Database, user_id: i64) -> Result<Vec<String>, AppErr
 pub async fn totp_confirm(State(st): St, User(user): User, Form(form): Form<CodeForm>) -> ActionResult {
     blocking(|| {
         let db = st.db()?;
+        // A key shown and never confirmed does not wait for ever: past its time, the
+        // enrolment starts again, with the password
+        if db.expire_pending_totp(user.id)? {
+            return Err(AppError::Bad("This setup has expired. Start again from Two-step sign-in.".into()));
+        }
         let Some((secret, false, _)) = db.totp(user.id)? else {
             return Ok(redirect("/settings/mfa".into()));
         };
