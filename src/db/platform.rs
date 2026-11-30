@@ -925,9 +925,6 @@ pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: 
 // Subscriptions & notifications
 // ==========================================
 
-/// Subscriptions a project may hold
-pub const MAX_PROJECT_SUBSCRIPTIONS: i64 = 500;
-
 /// Projects subscribed to a vendor or product a CVE (`?1`) affects. Read from
 /// the products of the CVE to the subscriptions naming their vendor, in that
 /// order (`CROSS JOIN` holds it): a few index lookups, whatever the number of
@@ -944,9 +941,10 @@ impl Database {
             params![project_id, vendor, product],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if !already && held >= MAX_PROJECT_SUBSCRIPTIONS {
+        let limit = self.project_limits()?.subscriptions;
+        if !already && held >= limit {
             return Err(super::watchlist::UserFacing(format!(
-                "A project holds at most {MAX_PROJECT_SUBSCRIPTIONS} subscriptions: remove some, or subscribe to a vendor instead of each of its products."
+                "A project holds at most {limit} subscriptions: remove some, or subscribe to a vendor instead of each of its products."
             ))
             .into());
         }

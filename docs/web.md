@@ -94,6 +94,13 @@ database was last synchronized (administrators can start a sync from there):
     Another is the **accepted risks that reach their end**: a reminder 14 days before the day
     a risk was accepted until, and a message when it has expired and is back to review
     (`"event": "acceptance"`, with `expiring` and `expired`).
+    And the **deadlines**: once a day (from 07:00 UTC), a destination receives one message with
+    every entry to review that is past its remediation deadline, and those due within 3 days,
+    in all the projects it covers — one message a day whatever the number of entries,
+    applications and projects, a heading per project, for as long as something is late or
+    close; nothing when nothing is (`"event": "overdue"`, with `projects`, each with its
+    `overdue` and `due_soon`). The minimum CVSS of the destination applies. A digest that
+    could not be delivered is tried again within the hour.
     Destinations of the organization or of the
     instance also receive the project's notifications: they are managed by their administrators
     and are not shown here. Members with a right on the project only, and the invitations

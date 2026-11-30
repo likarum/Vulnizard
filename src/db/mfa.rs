@@ -92,12 +92,17 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("recovery_code_used", "Signed in with a recovery code"),
     ("second_step_locked", "Second step locked after too many wrong answers"),
     ("mfa_reset", "Two-step sign-in reset"),
+    ("password_reset", "Password reset by an administrator"),
+    ("account_reset", "Account reset: new password, second factors, sessions and tokens removed"),
+    ("account_suspended", "Account suspended"),
+    ("account_resumed", "Account resumed"),
     ("mfa_requirement", "Two-step sign-in requirement changed"),
     ("invitation_sent", "Invitation sent"),
     ("invitation_accepted", "Invitation accepted"),
     ("invitation_declined", "Invitation declined"),
     ("invitation_cancelled", "Invitation cancelled"),
     ("remediation_delays", "Remediation deadlines changed"),
+    ("project_limits", "Limits of a project changed"),
 ];
 
 #[derive(Debug, Clone)]
@@ -705,18 +710,50 @@ impl Database {
 
     // ---------- reset ----------
 
-    /// Sets the password of an account on behalf of someone else (an
-    /// administrator, the command line): whoever knew the old one is out.
-    /// Sessions and API tokens go, as with any password change, and so do the
-    /// second factors: a passkey signs in by itself, so one registered by
-    /// whoever held the old password would survive the reset. The account
-    /// signs in with the new password and enrols again if a factor is
-    /// required. Returns whether a factor was removed.
-    pub fn reset_password(&self, user_id: i64, password_hash: &str) -> Result<bool> {
-        let had_factor = self.has_second_factor(user_id)?;
+    // ---------- what an administrator does to an account ----------
+    //
+    // Each operation does one thing, so that whoever calls them (the
+    // administration page, the command line) composes what the situation
+    // asks for, and the security log names what was done:
+    // - a password is reset with `set_password` (the password only; sessions
+    //   and API tokens go, as with any password change);
+    // - `remove_authenticator`, `remove_passkeys`: one kind of second factor;
+    // - `reset_mfa`: every second factor, the sessions and the tokens (a
+    //   lost device);
+    // - `reset_account`: all of the above at once, the account starts over;
+    // - `set_disabled`: an account is suspended and resumed, never deleted.
+
+    /// Removes the authenticator app of an account (its secret and its
+    /// recovery codes, which go with it). A second step waiting for one of
+    /// its codes is dropped. Passkeys, sessions and tokens are not touched.
+    /// Returns whether there was one.
+    pub fn remove_authenticator(&self, user_id: i64) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let removed = tx.execute("DELETE FROM mfa_totp WHERE user_id = ?1", params![user_id])? > 0;
+        tx.execute("DELETE FROM mfa_recovery_codes WHERE user_id = ?1", params![user_id])?;
+        tx.execute("DELETE FROM mfa_pending WHERE user_id = ?1", params![user_id])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Removes every passkey of an account: none of them signs in or answers
+    /// the second step any more. The authenticator app, sessions and tokens
+    /// are not touched. Returns how many there were.
+    pub fn remove_passkeys(&self, user_id: i64) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let removed = tx.execute("DELETE FROM mfa_passkeys WHERE user_id = ?1", params![user_id])?;
+        tx.execute("DELETE FROM mfa_pending WHERE user_id = ?1", params![user_id])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Starts an account over: a new password, and every second factor,
+    /// session and API token gone. Whoever held anything of the account is
+    /// out; its owner signs in with the new password and enrols again if a
+    /// second factor is required.
+    pub fn reset_account(&self, user_id: i64, password_hash: &str) -> Result<()> {
         self.set_password(user_id, password_hash)?;
-        self.reset_mfa(user_id)?;
-        Ok(had_factor)
+        self.reset_mfa(user_id)
     }
 
     /// Removes every second factor of an account and closes its sessions
@@ -949,18 +986,68 @@ mod tests {
         assert!(!db.has_second_factor(alice).unwrap());
         assert!(db.get_session_account("session").unwrap().is_none());
 
-        // A password set by someone else puts out whoever knew the old one: a passkey
-        // registered meanwhile would sign in by itself, so the factors go with the sessions
-        // and the tokens
-        assert!(db.add_passkey(alice, "left by an intruder", "cred2", "{}").unwrap());
-        db.create_session(alice, "another", 3600).unwrap();
-        db.create_api_token(alice, "script", "tokenhash").unwrap();
-        assert!(db.reset_password(alice, "new-hash").unwrap());
-        assert!(!db.has_second_factor(alice).unwrap());
-        assert!(db.get_session_account("another").unwrap().is_none());
-        assert!(db.get_token_account("tokenhash").unwrap().is_none());
-        assert_eq!(db.get_credentials("alice").unwrap().unwrap().1, "new-hash");
-        // Without a factor there is nothing to say about one
-        assert!(!db.reset_password(alice, "newer-hash").unwrap());
+    }
+
+    #[test]
+    fn each_operation_on_an_account_does_one_thing() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = account(&db, "alice");
+        let enrol = |db: &Database| {
+            db.begin_totp(alice, "S").unwrap();
+            db.accept_totp_step(alice, 1).unwrap();
+            db.replace_recovery_codes(alice, &["code".to_string()]).unwrap();
+            db.add_passkey(alice, "laptop", "cred-a", "{}").unwrap();
+            db.add_passkey(alice, "phone", "cred-b", "{}").unwrap();
+        };
+        let sign_in = |db: &Database| {
+            db.create_session(alice, "session", 3600).unwrap();
+            db.create_api_token(alice, "script", "tokenhash").unwrap();
+        };
+        let state = |db: &Database| {
+            let mfa = db.mfa_status(alice).unwrap();
+            (
+                mfa.totp,
+                mfa.passkeys.len(),
+                db.get_session_account("session").unwrap().is_some(),
+                db.get_token_account("tokenhash").unwrap().is_some(),
+                db.get_credentials("alice").unwrap().unwrap().1,
+            )
+        };
+        enrol(&db);
+        sign_in(&db);
+        let before = db.get_credentials("alice").unwrap().unwrap().1;
+        assert_eq!(state(&db), (true, 2, true, true, before.clone()));
+
+        // The password, and only the password: sessions and tokens go as with any password
+        // change, the second factors stay
+        db.set_password(alice, "new-hash").unwrap();
+        assert_eq!(state(&db), (true, 2, false, false, "new-hash".to_string()));
+        sign_in(&db);
+
+        // The authenticator, with its recovery codes: nothing else
+        assert!(db.remove_authenticator(alice).unwrap());
+        assert_eq!(state(&db), (false, 2, true, true, "new-hash".to_string()));
+        assert!(!db.use_recovery_code(alice, "code").unwrap());
+        assert!(!db.remove_authenticator(alice).unwrap());
+
+        // The passkeys: nothing else
+        assert_eq!(db.remove_passkeys(alice).unwrap(), 2);
+        assert_eq!(state(&db), (false, 0, true, true, "new-hash".to_string()));
+        assert_eq!(db.remove_passkeys(alice).unwrap(), 0);
+
+        // Everything: the account starts over with the password it is given
+        enrol(&db);
+        db.reset_account(alice, "fresh-hash").unwrap();
+        assert_eq!(state(&db), (false, 0, false, false, "fresh-hash".to_string()));
+
+        // Suspended, it signs in with nothing; resumed, it is as it was
+        sign_in(&db);
+        let root = account(&db, "root");
+        db.conn().execute("UPDATE users SET is_admin = 1 WHERE id = ?1", [root]).unwrap();
+        db.set_disabled(alice, true).unwrap();
+        assert!(db.get_token_account("tokenhash").unwrap().is_none() && db.get_session_account("session").unwrap().is_none());
+        db.set_disabled(alice, false).unwrap();
+        assert!(db.get_token_account("tokenhash").unwrap().is_some());
+        assert_eq!(db.get_credentials("alice").unwrap().unwrap().1, "fresh-hash");
     }
 }

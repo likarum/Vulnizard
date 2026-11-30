@@ -207,9 +207,11 @@ enum LogAction {
     Verify {
         /// The JSON export
         file: PathBuf,
-        /// Fingerprint of the key expected to have signed (shown by the instance)
+        /// Fingerprint of the key expected to have signed: the instance shows it in
+        /// Admin → Security log and on the page of each organization. Required: the
+        /// export carries its own key, which proves nothing about who signed it.
         #[arg(long)]
-        key: Option<String>,
+        key: String,
     },
 }
 
@@ -235,15 +237,33 @@ enum UserAction {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Reset the password of a web account
+    /// Reset the password of a web account: the password only (its sessions and API
+    /// tokens are revoked; its second factors are kept)
     Passwd {
         username: String,
         /// Read the password from standard input instead of prompting
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Remove the second factors of a web account (lost device) and close its sessions
+    /// Remove the authenticator app of a web account, with its recovery codes
+    RemoveAuthenticator { username: String },
+    /// Remove every passkey of a web account
+    RemovePasskeys { username: String },
+    /// Remove every second factor of a web account (lost device), close its sessions
+    /// and revoke its API tokens
     ResetMfa { username: String },
+    /// Start a web account over: a new password, and its second factors, sessions
+    /// and API tokens removed
+    Reset {
+        username: String,
+        /// Read the password from standard input instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Suspend a web account: it can no longer sign in; nothing of it is deleted
+    Suspend { username: String },
+    /// Resume a suspended web account
+    Resume { username: String },
 }
 
 #[derive(Subcommand)]
@@ -431,22 +451,15 @@ fn main() -> Result<()> {
             LogAction::Verify { file, key } => {
                 let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
                 let export: trail::Export = serde_json::from_str(&text).context("this is not a signed log export (JSON)")?;
-                match trail::verify(&export, key.as_deref()) {
+                // An empty fingerprint would compare nothing
+                if key.trim().is_empty() {
+                    anyhow::bail!("--key takes the fingerprint of the key shown by the instance");
+                }
+                match trail::verify(&export, Some(key.as_str())) {
                     Ok(v) => {
                         println!("OK: {} log of {} — {} entries, exported {}", v.log, v.scope, v.count, v.exported_at);
                         println!("    every entry chains to the previous one; head {}", if v.head.is_empty() { "(empty log)" } else { &v.head });
-                        match key {
-                            Some(_) => println!("    signed by the expected key {}", v.key_fingerprint),
-                            None => {
-                                // The file is consistent with the key it carries, which anybody can
-                                // make: that is not a verification, and the exit code says so
-                                println!(
-                                    "SIGNER NOT VERIFIED: signed by key {} — compare it with the one shown by the instance, or pass --key",
-                                    v.key_fingerprint
-                                );
-                                std::process::exit(2);
-                            }
-                        }
+                        println!("    signed by the expected key {}", v.key_fingerprint);
                     }
                     Err(reason) => {
                         eprintln!("INVALID: {reason}");
@@ -805,6 +818,22 @@ fn read_password(from_stdin: bool, username: &str) -> Result<String> {
     Ok(password)
 }
 
+/// The web account bearing a name, however it signs in (password, SSO,
+/// provisioned): its id and its name as recorded
+fn web_account(db: &Database, username: &str) -> Result<(i64, String)> {
+    use rusqlite::OptionalExtension;
+    db.conn()
+        .query_row(
+            "SELECT id, username FROM users
+             WHERE username = ?1 COLLATE NOCASE
+               AND (password_hash IS NOT NULL OR oidc_subject IS NOT NULL OR provisioned != 0)",
+            [username],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("No web account named '{}'", username))
+}
+
 fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
     match action {
         UserAction::Create { username, email, admin, password_stdin } => {
@@ -815,23 +844,59 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
             db.create_account(&username, email.as_deref(), &hash, admin)?;
             println!("Account '{}' created{}", username, if admin { " (admin)" } else { "" });
         }
+        // Each command is one operation on the account, recorded under its own name
         UserAction::Passwd { username, password_stdin } => {
-            let (account, _) = db
-                .get_credentials(&username)?
-                .ok_or_else(|| anyhow::anyhow!("No web account named '{}'", username))?;
-            if db.reset_password(account.id, &auth::hash_password(&read_password(password_stdin, &account.username)?)?)? {
-                db.log_security_event(&db::Actor::system("cli"), Some(account.id), "mfa_reset", Some("with the password reset"))?;
-                println!("Two-step sign-in reset for '{}': the passkeys and codes of the account are removed", account.username);
+            let (id, name) = web_account(db, &username)?;
+            db.set_password(id, &auth::hash_password(&read_password(password_stdin, &name)?)?)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "password_reset", None)?;
+            println!("Password updated for '{name}' (its sessions and API tokens are revoked)");
+            let passkeys = db.mfa_status(id)?.passkeys.len();
+            if passkeys > 0 {
+                println!("Its {passkeys} passkey(s) still sign in without the password: `user remove-passkeys {name}` removes them.");
             }
-            println!("Password updated for '{}'", account.username);
+        }
+        UserAction::RemoveAuthenticator { username } => {
+            let (id, name) = web_account(db, &username)?;
+            if db.remove_authenticator(id)? {
+                db.log_security_event(&db::Actor::system("cli"), Some(id), "totp_removed", Some("from the command line"))?;
+                println!("Authenticator app and recovery codes removed for '{name}'");
+            } else {
+                println!("'{name}' has no authenticator app");
+            }
+        }
+        UserAction::RemovePasskeys { username } => {
+            let (id, name) = web_account(db, &username)?;
+            match db.remove_passkeys(id)? {
+                0 => println!("'{name}' has no passkey"),
+                n => {
+                    db.log_security_event(&db::Actor::system("cli"), Some(id), "passkey_removed", Some(&format!("all {n}, from the command line")))?;
+                    println!("{n} passkey(s) removed for '{name}'");
+                }
+            }
         }
         UserAction::ResetMfa { username } => {
-            let (account, _) = db
-                .get_credentials(&username)?
-                .ok_or_else(|| anyhow::anyhow!("No web account named '{}'", username))?;
-            db.reset_mfa(account.id)?;
-            db.log_security_event(&db::Actor::system("cli"), Some(account.id), "mfa_reset", None)?;
-            println!("Two-step sign-in reset for '{}'", account.username);
+            let (id, name) = web_account(db, &username)?;
+            db.reset_mfa(id)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "mfa_reset", None)?;
+            println!("Two-step sign-in reset for '{name}'");
+        }
+        UserAction::Reset { username, password_stdin } => {
+            let (id, name) = web_account(db, &username)?;
+            db.reset_account(id, &auth::hash_password(&read_password(password_stdin, &name)?)?)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "account_reset", None)?;
+            println!("'{name}' starts over: new password; second factors, sessions and API tokens removed");
+        }
+        UserAction::Suspend { username } => {
+            let (id, name) = web_account(db, &username)?;
+            db.set_disabled(id, true)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "account_suspended", None)?;
+            println!("'{name}' is suspended: it can no longer sign in (nothing of it is deleted)");
+        }
+        UserAction::Resume { username } => {
+            let (id, name) = web_account(db, &username)?;
+            db.set_disabled(id, false)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "account_resumed", None)?;
+            println!("'{name}' is resumed");
         }
     }
     Ok(())

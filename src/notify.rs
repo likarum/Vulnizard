@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::db::{
-    AcceptanceDispatch, AcceptanceNotice, ChangeRow, Database, Dispatch, Notification, TrackedDispatch, TrackedEntry,
-    ACCEPTANCE_EVENT, REMINDER_DAYS, TRACKED_EVENT,
+    AcceptanceDispatch, AcceptanceNotice, ChangeRow, Database, DeadlineItem, Dispatch, Notification, OverdueDigest,
+    TrackedDispatch, TrackedEntry, ACCEPTANCE_EVENT, DUE_SOON_DAYS, OVERDUE_EVENT, REMINDER_DAYS, TRACKED_EVENT,
 };
 
 /// Maximum number of changes detailed in a Slack/email message
@@ -99,6 +99,104 @@ fn tracked_line(config: &Config, e: &TrackedEntry) -> String {
         entry_head(&e.cve_id, e.cvss, e.kev, &e.application, e.version.as_deref()),
         cve_url(config, &e.cve_id)
     )
+}
+
+/// Sends a destination its digest of the day: everything past its deadline
+/// and what is about to be, in every project it covers, in one message
+pub fn send_overdue(config: &Config, d: &OverdueDigest) -> Result<()> {
+    let n = &d.notification;
+    let title = overdue_title(d);
+    let all = || d.projects.iter().flat_map(|p| p.overdue.iter().chain(&p.due_soon));
+    let worst = all().filter_map(|i| i.cvss).fold(0.0, f64::max);
+    match n.kind.as_str() {
+        "webhook" => post_json(config, url_of(n)?, &overdue_payload(config, d)),
+        "slack" => post_json(config, url_of(n)?, &json!({ "text": slack_plain(&overdue_summary(config, d)) })),
+        "ntfy" => post_ntfy(config, url_of(n)?, &title, &overdue_summary(config, d), worst, all().next().map(|i| cve_url(config, &i.cve_id))),
+        "email" => send_email(config, n, &format!("[Vulnizard] {title}"), &overdue_summary(config, d)),
+        other => bail!("unknown notification type: {other}"),
+    }
+}
+
+fn overdue_title(d: &OverdueDigest) -> String {
+    match (d.overdue(), d.due_soon()) {
+        (late, 0) => format!("{late} entries past their deadline"),
+        (0, soon) => format!("{soon} entries due within {DUE_SOON_DAYS} days"),
+        (late, soon) => format!("{late} entries past their deadline, {soon} due within {DUE_SOON_DAYS} days"),
+    }
+}
+
+fn overdue_payload(config: &Config, d: &OverdueDigest) -> serde_json::Value {
+    let items = |items: &[DeadlineItem]| -> Vec<serde_json::Value> {
+        items
+            .iter()
+            .map(|i| {
+                json!({
+                    "cve_id": i.cve_id,
+                    "url": cve_url(config, &i.cve_id),
+                    "application": i.application,
+                    "version": i.version,
+                    "cvss": i.cvss,
+                    "kev": i.kev,
+                    "due_at": i.due_at,
+                    "overdue_days": i.overdue_days,
+                    "days_left": i.days_left,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "event": OVERDUE_EVENT,
+        "notification": d.notification.name,
+        "overdue": d.overdue(),
+        "due_soon": d.due_soon(),
+        "projects": d.projects.iter().map(|p| json!({
+            "organization": p.organization,
+            "project": p.project,
+            "overdue": items(&p.overdue),
+            "due_soon": items(&p.due_soon),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The digest as text: a heading per project, the entries past their deadline
+/// first. At most `MAX_LISTED` entries are detailed over the whole message;
+/// every project keeps its counts.
+fn overdue_summary(config: &Config, d: &OverdueDigest) -> String {
+    let plain = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    let mut out = format!("{}\n", overdue_title(d));
+    let mut room = MAX_LISTED;
+    for p in &d.projects {
+        let mut counts = Vec::new();
+        if !p.overdue.is_empty() {
+            counts.push(format!("{} overdue", p.overdue.len()));
+        }
+        if !p.due_soon.is_empty() {
+            counts.push(format!("{} due soon", p.due_soon.len()));
+        }
+        out.push_str(&format!("\n[{}/{}] {}\n", plain(&p.organization), plain(&p.project), counts.join(", ")));
+        let mut hidden = 0;
+        for i in p.overdue.iter().chain(&p.due_soon) {
+            if room == 0 {
+                hidden += 1;
+                continue;
+            }
+            room -= 1;
+            let when = match (i.overdue_days, i.days_left) {
+                (late, _) if late > 0 => format!("{late} day(s) overdue, was due {}", i.due_at),
+                (_, 0) => "due today".to_string(),
+                (_, left) => format!("due in {left} day(s), {}", i.due_at),
+            };
+            out.push_str(&format!(
+                "{} — {when} — {}\n",
+                entry_head(&i.cve_id, i.cvss, i.kev, &i.application, i.version.as_deref()),
+                cve_url(config, &i.cve_id)
+            ));
+        }
+        if hidden > 0 {
+            out.push_str(&format!("… and {hidden} more\n"));
+        }
+    }
+    out
 }
 
 /// Tells one destination covering a project about its accepted risks that
@@ -819,6 +917,71 @@ mod tests {
         // A part with nothing in it is not announced
         d.expired.clear();
         assert!(!acceptance_summary(&config, &d).contains("expired"));
+    }
+
+    #[test]
+    fn the_digest_of_the_deadlines_is_one_message_for_every_project() {
+        use crate::db::ProjectDeadlines;
+        let config = Config::default();
+        let item = |cve: &str, app: &str, due: &str, late: i64, left: i64| DeadlineItem {
+            cve_id: cve.to_string(),
+            application: app.to_string(),
+            version: Some("1.0".to_string()),
+            cvss: Some(9.8),
+            kev: false,
+            due_at: due.to_string(),
+            overdue_days: late,
+            days_left: left,
+        };
+        let notification = Notification {
+            id: 1,
+            name: "everyone".into(),
+            kind: "slack".into(),
+            target: String::new(),
+            events: vec![OVERDUE_EVENT.into()],
+            min_cvss: None,
+            enabled: true,
+            scope: "instance".into(),
+            config: json!({}),
+        };
+        let mut d = OverdueDigest {
+            notification,
+            projects: vec![
+                ProjectDeadlines {
+                    organization: "acme".into(),
+                    project: "infra".into(),
+                    overdue: vec![item("CVE-2024-0001", "widget", "2026-11-17", 13, -13)],
+                    due_soon: vec![],
+                },
+                ProjectDeadlines {
+                    organization: "acme".into(),
+                    project: "web".into(),
+                    overdue: vec![item("CVE-2024-0004", "gadget", "2026-11-27", 3, -3)],
+                    due_soon: vec![item("CVE-2024-0003", "gadget", "2026-12-02", 0, 2), item("CVE-2024-0005", "gadget", "2026-11-30", 0, 0)],
+                },
+            ],
+        };
+        let base = config.web.base_url.trim_end_matches('/').to_string();
+        assert_eq!(
+            overdue_summary(&config, &d),
+            format!(
+                "2 entries past their deadline, 2 due within 3 days\n\n\
+                 [acme/infra] 1 overdue\n\
+                 - CVE-2024-0001 (CVSS 9.8) — widget 1.0 — 13 day(s) overdue, was due 2026-11-17 — {base}/cve/CVE-2024-0001\n\n\
+                 [acme/web] 1 overdue, 2 due soon\n\
+                 - CVE-2024-0004 (CVSS 9.8) — gadget 1.0 — 3 day(s) overdue, was due 2026-11-27 — {base}/cve/CVE-2024-0004\n\
+                 - CVE-2024-0003 (CVSS 9.8) — gadget 1.0 — due in 2 day(s), 2026-12-02 — {base}/cve/CVE-2024-0003\n\
+                 - CVE-2024-0005 (CVSS 9.8) — gadget 1.0 — due today — {base}/cve/CVE-2024-0005\n"
+            )
+        );
+        let payload = overdue_payload(&config, &d);
+        assert_eq!((payload["event"].as_str(), payload["overdue"].as_i64(), payload["due_soon"].as_i64()), (Some("overdue"), Some(2), Some(2)));
+        assert_eq!(payload["projects"][1]["project"], "web");
+        assert_eq!(payload["projects"][0]["overdue"][0]["overdue_days"], 13);
+        // A long digest stays one message: the entries beyond the limit are counted, project by project
+        d.projects[0].overdue = (0..MAX_LISTED + 5).map(|n| item(&format!("CVE-2024-1{n:03}"), "widget", "2026-11-17", 13, -13)).collect();
+        let long = overdue_summary(&config, &d);
+        assert!(long.contains("[acme/infra] 35 overdue") && long.contains("… and 5 more\n\n[acme/web] 1 overdue, 2 due soon\n… and 3 more\n"), "{long}");
     }
 
     #[test]

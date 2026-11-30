@@ -60,10 +60,12 @@ pub fn spawn(db_path: PathBuf, base: Config, trigger: Receiver<SyncOrder>, queue
             let mut last_run = Instant::now();
             // Accepted risks reach their end whether a synchronization runs or not
             review_acceptances(&db_path, &base);
+            send_overdue_digests(&db_path, &base, chrono::Utc::now());
             let mut last_review = Instant::now();
             loop {
                 if last_review.elapsed() >= ACCEPTANCE_REVIEW {
                     review_acceptances(&db_path, &base);
+                    send_overdue_digests(&db_path, &base, chrono::Utc::now());
                     last_review = Instant::now();
                 }
                 match trigger.recv_timeout(TICK) {
@@ -237,6 +239,50 @@ fn review_acceptances(db_path: &Path, base: &Config) {
                 d.expiring.len()
             ),
             Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
+        }
+    }
+}
+
+/// Sends the digest of the deadlines to the destinations that have not had
+/// the one of the day: one message each, for every project they cover. A
+/// digest that fails is not recorded, and tried again at the next review.
+fn send_overdue_digests(db_path: &Path, base: &Config, now: chrono::DateTime<chrono::Utc>) {
+    let Some(day) = crate::db::digest_day(now) else {
+        return;
+    };
+    let db = match Database::connect(db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::error!("scheduler: cannot open database: {e:#}");
+            return;
+        }
+    };
+    let digests = match db.overdue_digests(day) {
+        Ok(digests) => digests,
+        Err(e) => {
+            tracing::error!("scheduler: digest of the deadlines not built: {e:#}");
+            return;
+        }
+    };
+    if digests.is_empty() {
+        return;
+    }
+    let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
+    for d in &digests {
+        match notify::deliver(d.notification.id, || notify::send_overdue(&config, d)) {
+            Ok(()) => {
+                tracing::info!(
+                    "notification '{}' sent (digest of the deadlines: {} overdue, {} due soon, {} project(s))",
+                    d.notification.name,
+                    d.overdue(),
+                    d.due_soon(),
+                    d.projects.len()
+                );
+                if let Err(e) = db.overdue_digest_sent(d.notification.id, day) {
+                    tracing::error!("scheduler: digest of '{}' sent but not recorded: {e:#}", d.notification.name);
+                }
+            }
+            Err(e) => tracing::warn!("notification '{}' (digest of the deadlines) failed: {e:#}", d.notification.name),
         }
     }
 }

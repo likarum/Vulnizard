@@ -17,6 +17,7 @@ mod keys;
 mod lifecycle;
 mod mfa;
 mod osv;
+mod overdue;
 mod platform;
 mod provisioning;
 mod roles;
@@ -34,6 +35,7 @@ pub use invitations::*;
 pub use lifecycle::*;
 pub use mfa::*;
 pub use osv::*;
+pub use overdue::*;
 pub use sso::*;
 pub use tracked::*;
 pub use trail::*;
@@ -701,6 +703,12 @@ impl Database {
             self.migrate_match_keys()?;
         }
 
+        // Migration -> v35: the deadlines are an event destinations send, once a day
+        if schema_version < 35 {
+            tracing::info!("Upgrading database schema to v35 (daily digest of the deadlines)");
+            self.migrate_overdue_digest()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -856,6 +864,7 @@ impl Database {
         self.migrate_tracked_event()?;
         self.migrate_acceptance_expiry()?;
         self.migrate_match_keys()?;
+        self.migrate_overdue_digest()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1791,7 +1800,7 @@ mod tests {
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "34");
+        assert_eq!(version, "35");
     }
 
     #[test]

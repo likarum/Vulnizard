@@ -3,6 +3,40 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.6
+
+### Added
+
+- **Deadlines are notified** (#127). A new event type, *Deadline passed or close*: once a day
+  (from 07:00 UTC) a destination receives **one message** listing every entry to review that
+  is past its remediation deadline and those due within 3 days, in all the projects it
+  covers, a heading per project — never one message per application or per project. It
+  comes every day for as long as something is late or close, and not at all otherwise; what
+  is already overdue at the upgrade is in the first one. The minimum CVSS of the destination
+  applies; a webhook receives `"event": "overdue"`. Destinations that send the new CVEs of
+  tracked applications get the event checked by the upgrade (schema v35); the others are
+  left as they are.
+
+### Changed
+
+- **Administration actions on an account are separate** (#132). 0.3.5 made a password reset
+  also remove the second factors: these are different operations, and each is now its own
+  action, on the page of the account and on the command line, recorded in the security log
+  under its own name: reset the password (the password only), remove the authenticator,
+  remove the passkeys, reset everything (a new password, and every second factor, session
+  and token removed), suspend and resume. The page of an account says when it has passkeys,
+  which still sign in after a password reset. New commands: `vulnizard user
+  remove-authenticator`, `remove-passkeys`, `reset`, `suspend`, `resume`; `user passwd`
+  resets the password only again. "Disable" is now called "Suspend": accounts are never
+  deleted.
+- **The limits of a project are settings of the instance** (#133): how many notification
+  destinations it may own and how many subscriptions it may hold (20 and 500 unless changed)
+  are set in *Admin → Notifications → Delivery*. A change is written to the security log;
+  what a project already holds beyond a lowered limit stays.
+- `vulnizard log verify` requires `--key` (#134): an export carries its own key, so without
+  the fingerprint shown by the instance nothing says who signed it. 0.3.5 answered with
+  status 2 in that case; the command no longer runs without it.
+
 ## 0.3.5
 
 Fixes from the second security audit (0.3.2), continued.

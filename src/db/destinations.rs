@@ -64,9 +64,69 @@ END;
 INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '13');
 "#;
 
-/// Destinations a project may own: each one is a send, one after the other,
-/// at every event of the project
-pub const MAX_PROJECT_DESTINATIONS: usize = 20;
+/// What a project may hold, set for the instance by its administrators.
+/// Each destination is a send, one after the other, at every event of the
+/// project; each subscription is matched at every synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectLimits {
+    pub destinations: usize,
+    pub subscriptions: i64,
+}
+
+impl Default for ProjectLimits {
+    fn default() -> Self {
+        ProjectLimits { destinations: 20, subscriptions: 500 }
+    }
+}
+
+impl ProjectLimits {
+    /// Bounds of what an administrator may set
+    pub const DESTINATIONS: std::ops::RangeInclusive<usize> = 1..=200;
+    pub const SUBSCRIPTIONS: std::ops::RangeInclusive<i64> = 1..=50_000;
+}
+
+const KEY_MAX_DESTINATIONS: &str = "setting.max_project_destinations";
+const KEY_MAX_SUBSCRIPTIONS: &str = "setting.max_project_subscriptions";
+
+impl Database {
+    /// The limits in force: those an administrator set, else the defaults
+    pub fn project_limits(&self) -> Result<ProjectLimits> {
+        let default = ProjectLimits::default();
+        let stored = |key: &str| -> Result<Option<i64>> { Ok(self.get_metadata(key)?.and_then(|v| v.parse().ok())) };
+        Ok(ProjectLimits {
+            destinations: stored(KEY_MAX_DESTINATIONS)?
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| ProjectLimits::DESTINATIONS.contains(n))
+                .unwrap_or(default.destinations),
+            subscriptions: stored(KEY_MAX_SUBSCRIPTIONS)?.filter(|n| ProjectLimits::SUBSCRIPTIONS.contains(n)).unwrap_or(default.subscriptions),
+        })
+    }
+
+    /// Sets the limits of the instance. What a project already holds beyond a
+    /// lowered limit stays; it only cannot add more. A change is written to the
+    /// security log with its author; returns false when nothing changed.
+    pub fn set_project_limits(&self, limits: &ProjectLimits, actor: &crate::db::Actor) -> Result<bool> {
+        if !ProjectLimits::DESTINATIONS.contains(&limits.destinations) || !ProjectLimits::SUBSCRIPTIONS.contains(&limits.subscriptions) {
+            return Err(anyhow!(
+                "Destinations: {} to {}; subscriptions: {} to {}.",
+                ProjectLimits::DESTINATIONS.start(),
+                ProjectLimits::DESTINATIONS.end(),
+                ProjectLimits::SUBSCRIPTIONS.start(),
+                ProjectLimits::SUBSCRIPTIONS.end()
+            ));
+        }
+        let tx = self.write_tx()?;
+        if self.project_limits()? == *limits {
+            return Ok(false);
+        }
+        self.set_metadata(KEY_MAX_DESTINATIONS, &limits.destinations.to_string())?;
+        self.set_metadata(KEY_MAX_SUBSCRIPTIONS, &limits.subscriptions.to_string())?;
+        let detail = format!("per project: {} destinations, {} subscriptions", limits.destinations, limits.subscriptions);
+        self.log_security_event(actor, None, "project_limits", Some(&detail))?;
+        tx.commit()?;
+        Ok(true)
+    }
+}
 
 pub const DESTINATION_KINDS: [(&str, &str); 4] = [
     ("email", "Email"),
@@ -572,7 +632,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         let settings = |id: i64| {
             let d = db.get_destination(id).unwrap().unwrap();
             (d.events, d.min_cvss, d.enabled)
@@ -581,9 +641,9 @@ mod tests {
         assert_eq!(settings(ops), (all_events(), None, true));
         assert_eq!(settings(team), (all_events(), None, true));
         assert!(db.get_destination(ops).unwrap().unwrap().system_events);
-        // A destination of a project keeps exactly what its rule said (v32 and v33 then add the
-        // new CVEs of tracked applications and the expiring acceptances to one that sends new CVEs)
-        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string(), "tracked".to_string(), "acceptance".to_string()], Some(7.0), false));
+        // A destination of a project keeps exactly what its rule said (v32, v33 and v35 then add the
+        // new CVEs of tracked applications, the expiring acceptances and the deadlines to one that sends new CVEs)
+        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string(), "tracked".to_string(), "acceptance".to_string(), "overdue".to_string()], Some(7.0), false));
         assert_eq!(settings(everything), (all_events(), None, true));
         // One that no rule used sent nothing, and still sends nothing
         assert_eq!(settings(unused), (vec![], None, true));
@@ -596,7 +656,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev", "tracked", "acceptance"]);
+        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev", "tracked", "acceptance", "overdue"]);
     }
 
     /// A version 27 database, as one that used browser notifications was
@@ -619,7 +679,7 @@ mod tests {
                      min_cvss REAL,
                      enabled INTEGER NOT NULL DEFAULT 1
                  );
-                 INSERT INTO destinations SELECT * FROM destinations_new;
+                 INSERT INTO destinations SELECT id, scope, scope_id, name, kind, config, system_events, created_at, events, min_cvss, enabled FROM destinations_new;
                  DROP TABLE destinations_new;
                  CREATE INDEX idx_destinations_scope ON destinations(scope, scope_id);
                  CREATE TRIGGER destinations_project_deleted AFTER DELETE ON projects BEGIN
@@ -693,7 +753,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         // The browser destinations are gone, of the instance and of the project alike
         assert!(db.get_destination(instance_browsers).unwrap().is_none() && db.get_destination(project_browsers).unwrap().is_none());
@@ -728,7 +788,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         assert_eq!(db.list_all_destinations().unwrap().len(), 2);
     }
 }

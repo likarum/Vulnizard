@@ -66,14 +66,31 @@ mod tests {
         let org = db.create_org("acme", alice).unwrap();
         let infra = db.create_org_project(org, alice, "infra", None).unwrap();
         let web = db.create_org_project(org, alice, "web", None).unwrap();
-        for n in 0..crate::db::MAX_PROJECT_SUBSCRIPTIONS {
+        // The limit is a setting of the instance: 500 unless an administrator says otherwise
+        let root = crate::db::Actor::user(alice, "alice");
+        assert_eq!(db.project_limits().unwrap(), crate::db::ProjectLimits::default());
+        let limits = crate::db::ProjectLimits { destinations: 5, subscriptions: 30 };
+        assert!(db.set_project_limits(&limits, &root).unwrap());
+        assert!(!db.set_project_limits(&limits, &root).unwrap());
+        assert_eq!(db.project_limits().unwrap(), limits);
+        for out_of_range in [crate::db::ProjectLimits { destinations: 0, ..limits }, crate::db::ProjectLimits { subscriptions: 100_000, ..limits }] {
+            assert!(db.set_project_limits(&out_of_range, &root).is_err());
+        }
+        let logged = db.list_security_events(None, 1).unwrap().remove(0);
+        assert_eq!((logged.event.as_str(), logged.detail.as_deref()), ("project_limits", Some("per project: 5 destinations, 30 subscriptions")));
+        for n in 0..limits.subscriptions {
             db.subscribe(infra, &format!("vendor-{n}"), "").unwrap();
         }
         // One more is refused, with a message for the person; what is held can be asked again
         let refused = db.subscribe(infra, "one-too-many", "").unwrap_err();
         assert!(refused.is::<crate::db::watchlist::UserFacing>(), "{refused}");
         db.subscribe(infra, "vendor-3", "").unwrap();
-        assert_eq!(db.list_subscriptions(infra).unwrap().len() as i64, crate::db::MAX_PROJECT_SUBSCRIPTIONS);
+        assert_eq!(db.list_subscriptions(infra).unwrap().len() as i64, limits.subscriptions);
+        // Lowered under what a project holds: what it has stays, it only cannot add
+        db.set_project_limits(&crate::db::ProjectLimits { subscriptions: 10, ..limits }, &root).unwrap();
+        assert_eq!(db.list_subscriptions(infra).unwrap().len(), 30);
+        assert!(db.subscribe(infra, "another", "").is_err());
+        db.set_project_limits(&limits, &root).unwrap();
         // The count is that of the project, and removing one makes room
         db.subscribe(web, "one-too-many", "").unwrap();
         db.unsubscribe(infra, "vendor-3", "").unwrap();
@@ -83,7 +100,7 @@ mod tests {
     #[test]
     fn version_34_keys_are_stored_filled_and_served_by_indexes() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         let mut cve = Cve::new("CVE-2024-3401".into());
         cve.affected_products.push(AffectedProduct {
             vendor: Some("Sudo_Project".into()),

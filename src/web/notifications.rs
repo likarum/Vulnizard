@@ -401,11 +401,9 @@ pub async fn project_destination_create(
         let kind = field(&fields, "kind");
         let name = destination_name(&fields)?;
         let settings = destination_config(&config, kind, &fields, false)?;
-        if db.list_project_destinations(project.id)?.len() >= crate::db::MAX_PROJECT_DESTINATIONS {
-            return Err(AppError::Bad(format!(
-                "A project has at most {} destinations of its own.",
-                crate::db::MAX_PROJECT_DESTINATIONS
-            )));
+        let limit = db.project_limits()?.destinations;
+        if db.list_project_destinations(project.id)?.len() >= limit {
+            return Err(AppError::Bad(format!("A project has at most {limit} destinations of its own.")));
         }
         db.create_destination("project", Some(project.id), name, kind, &settings, false)
             .map_err(AppError::bad)?;
@@ -524,6 +522,19 @@ pub async fn admin(
                         " Allow webhook, Slack and ntfy targets on private or loopback addresses"
                     }
                     p.muted { "Needed for a self-hosted ntfy or webhook receiver on your network. It lets any project editor make the server send requests to internal addresses." }
+                    @let limits = db.project_limits()?;
+                    h3 { "Limits of a project" }
+                    label {
+                        "Destinations a project may own"
+                        input type="number" name="max_destinations" required value=(limits.destinations)
+                            min=(crate::db::ProjectLimits::DESTINATIONS.start()) max=(crate::db::ProjectLimits::DESTINATIONS.end());
+                    }
+                    label {
+                        "Subscriptions a project may hold"
+                        input type="number" name="max_subscriptions" required value=(limits.subscriptions)
+                            min=(crate::db::ProjectLimits::SUBSCRIPTIONS.start()) max=(crate::db::ProjectLimits::SUBSCRIPTIONS.end());
+                    }
+                    p.muted { "Every destination of a project is one more send at each of its events, and every subscription is matched at each synchronization: the limits keep one project from slowing down the others. What a project already holds beyond a lowered limit stays." }
                     button type="submit" { "Save" }
                 }
             },
@@ -810,12 +821,26 @@ pub async fn admin_destination_action(
 pub struct DeliveryForm {
     #[serde(default)]
     allow_private: String,
+    /// Limits of a project; absent from an older form: left as they are
+    #[serde(default)]
+    max_destinations: String,
+    #[serde(default)]
+    max_subscriptions: String,
 }
 
 pub async fn admin_delivery(State(st): St, User(user): User, Form(form): Form<DeliveryForm>) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        crate::settings::set_private_webhooks(&st.db()?, !form.allow_private.is_empty())?;
+        let db = st.db()?;
+        if !form.max_destinations.is_empty() || !form.max_subscriptions.is_empty() {
+            let number = |value: &str| value.trim().parse::<i64>().map_err(|_| AppError::Bad("The limits are whole numbers.".into()));
+            let limits = crate::db::ProjectLimits {
+                destinations: usize::try_from(number(&form.max_destinations)?).map_err(|_| AppError::Bad("The limits are whole numbers.".into()))?,
+                subscriptions: number(&form.max_subscriptions)?,
+            };
+            db.set_project_limits(&limits, &crate::db::Actor::user(user.id, &user.username)).map_err(AppError::bad)?;
+        }
+        crate::settings::set_private_webhooks(&db, !form.allow_private.is_empty())?;
         Ok(flash_redirect(&st, "/admin/notifications?tab=delivery", "Delivery settings saved."))
     })
 }
