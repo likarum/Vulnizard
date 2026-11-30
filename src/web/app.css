@@ -760,27 +760,29 @@ footer.bottom a { color: var(--muted); text-decoration: underline; }
 footer.bottom a:hover { color: var(--accent); }
 
 /* ---------- Not wide enough for the whole menu ----------
-   The views and the CVE database fold behind a three-line button and unroll
-   as one vertical menu over the page. */
-@media (max-width: 1100px) {
-  label.menu-btn { display: inline-flex; }
-  .zone.product.head { flex: 1; flex-wrap: nowrap; padding-right: 24px; }
-  .menu-panel {
-    display: none;
-    position: absolute; left: 0; right: 0; top: 100%; z-index: 40;
-    flex-direction: column;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    box-shadow: 0 14px 28px rgba(0, 0, 0, 0.28);
-  }
-  header.top:has(.menu-toggle:checked) .menu-panel { display: flex; }
-  header.top:has(.menu-toggle:checked) label.menu-btn { color: var(--accent); border-color: var(--accent); }
-  header.top .menu-panel .zone { flex: none; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; padding-top: 8px; padding-bottom: 10px; box-shadow: none; border-left: none; }
-  header.top .menu-panel .zone { padding-left: 14px; padding-right: 14px; }
-  header.top .menu-panel .zone.info { border-top: 1px solid var(--border); }
-  .menu-panel .zone a { padding: 8px 10px; font-size: 15px; }
-  .menu-panel .zone-label { margin: 2px 0 4px 10px; }
+   When the views do not hold on one line with the two menus (filter.js
+   measures it and sets `folded`), they fold with the CVE database behind a
+   three-line button and unroll as one vertical menu over the page. Without
+   the script nothing folds: the menu takes the lines it needs. */
+header.top.folded label.menu-btn { display: inline-flex; }
+header.top.folded .zone.product.head { flex: 1; flex-wrap: nowrap; padding-right: 24px; }
+header.top.folded .menu-panel {
+  display: none;
+  position: absolute; left: 0; right: 0; top: 100%; z-index: 40;
+  flex-direction: column;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 14px 28px rgba(0, 0, 0, 0.28);
 }
+header.top.folded:has(.menu-toggle:checked) .menu-panel { display: flex; }
+header.top.folded:has(.menu-toggle:checked) label.menu-btn { color: var(--accent); border-color: var(--accent); }
+header.top.folded .menu-panel .zone {
+  display: flex; flex: none; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px;
+  margin: 0; padding: 8px 14px 10px; box-shadow: none; border-left: none;
+}
+header.top.folded .menu-panel .zone.info { border-top: 1px solid var(--border); }
+header.top.folded .menu-panel .zone a { padding: 8px 10px; font-size: 15px; }
+header.top.folded .menu-panel .zone-label { margin: 2px 0 4px 10px; }
 
 /* ---------- Narrow screens (phones) ----------
    The layout is the desktop one made to fit: navigation on single scrolling
@@ -798,7 +800,7 @@ footer.bottom a:hover { color: var(--accent); }
   header.top .bar { padding: 8px 12px; gap: 6px 12px; }
   header.top .user { margin-left: 0; width: 100%; justify-content: flex-end; }
   .zone.product.head { padding: 6px 12px 8px; }
-  .menu-panel .zone { padding-left: 12px; padding-right: 12px; }
+  header.top.folded .zone.product.head { padding-right: 12px; }
   .zone-label { flex: none; }
   details.menu { flex: none; min-width: 0; }
   /* Two menus side by side: a long name is cut so that the second one stays in sight */

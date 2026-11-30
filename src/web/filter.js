@@ -124,3 +124,37 @@
 
   bind();
 })();
+
+// The menu of the header: when the views do not hold on one line with the two
+// menus, they fold behind the three-line button (the stylesheet does the rest).
+(function () {
+  "use strict";
+  var header = document.querySelector("header.top");
+  var zones = header && header.querySelector(".zones");
+  if (!zones) return;
+  var head = zones.querySelector(".zone.head");
+  var views = zones.querySelector(".zone.views");
+  var info = zones.querySelector(".zone.info");
+  var toggle = zones.querySelector(".menu-toggle");
+  if (!head || !views) return;
+
+  function fold() {
+    // Measured unfolded: is everything on the line of the two menus?
+    header.classList.remove("folded");
+    var links = views.querySelectorAll("a");
+    var wrapped = views.offsetTop > head.offsetTop
+      || (info && info.offsetTop > head.offsetTop)
+      || (links.length > 1 && links[links.length - 1].offsetTop > links[0].offsetTop)
+      || head.offsetHeight > views.offsetHeight + 8;
+    if (wrapped) header.classList.add("folded");
+    else if (toggle) toggle.checked = false;
+  }
+
+  var pending = false;
+  window.addEventListener("resize", function () {
+    if (pending) return;
+    pending = true;
+    window.requestAnimationFrame(function () { pending = false; fold(); });
+  });
+  fold();
+})();

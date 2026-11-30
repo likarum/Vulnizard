@@ -18,8 +18,8 @@ The navigation has two visibly separate sides, and the header always shows when 
 database was last synchronized (administrators can start a sync from there):
 
 In the header, the actions are icons: synchronize now (administrators), administration, your
-account, log out. In a window under 1100 px wide, the views and the CVE database fold behind
-the three-line button, which unrolls them as a menu over the page.
+account, log out. When the window is too narrow for the views to hold on one line, they fold with the CVE
+database behind the three-line button, which unrolls them as a menu over the page.
 
 - **My products** — what you run and follow. A project selector (all projects `*` by default)
   filters every view:

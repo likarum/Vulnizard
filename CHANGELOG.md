@@ -13,9 +13,10 @@ before 1.0, a minor version may change behaviour.
   an executive sees them too; the charts over time stay in *History*.
 - **Icons in the header** (#137): Admin, the account, Log out and Sync now are icons; each
   keeps its name as a tooltip and for screen readers (the account one says whose it is).
-- **A window too narrow for the menu folds it** (#138): under 1100 px the views and the CVE
-  database go behind a three-line button and unroll as one vertical menu over the page. No
-  script is involved; the organization and project menus stay in place.
+- **A window too narrow for the menu folds it** (#138): when the views do not hold on one
+  line with the organization and project menus, they go with the CVE database behind a
+  three-line button and unroll as one vertical menu over the page. The two menus stay in
+  place. Without JavaScript nothing folds: the menu takes the lines it needs.
 
 ## 0.3.6
 
