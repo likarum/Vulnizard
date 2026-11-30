@@ -76,6 +76,9 @@ pub struct ReceivedInvitation {
     pub role: Role,
     pub invited_by: String,
     pub expires_at: String,
+    /// The organization requires two-step sign-in of its members: accepting
+    /// means setting it up (a password account without it is kept out)
+    pub requires_mfa: bool,
 }
 
 impl ReceivedInvitation {
@@ -261,7 +264,8 @@ impl Database {
         let rows: Vec<(i64, Option<i64>, Option<i64>, String, ReceivedInvitation)> = {
             let mut stmt = self.conn().prepare(
                 "SELECT i.invited_by, i.organization_id, i.project_id, i.role,
-                        i.id, COALESCE(o.name, po.name, ''), p.name, u.username, i.expires_at
+                        i.id, COALESCE(o.name, po.name, ''), p.name, u.username, i.expires_at,
+                        COALESCE(o.require_mfa, po.require_mfa, 0)
                  FROM invitations i
                  JOIN users u ON u.id = i.invited_by
                  JOIN users me ON me.id = i.invitee_id AND me.disabled = 0
@@ -286,6 +290,7 @@ impl Database {
                             role: Role::Viewer,
                             invited_by: r.get(7)?,
                             expires_at: r.get(8)?,
+                            requires_mfa: r.get::<_, i64>(9)? != 0,
                         },
                     ))
                 })?

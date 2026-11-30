@@ -52,9 +52,23 @@ fn normalized(code: &str) -> String {
 }
 
 impl Database {
-    /// The setup is open while no account exists
+    /// The setup is open while the instance has no administrator able to sign
+    /// in: no account at all, or only accounts that came by single sign-on or
+    /// provisioning, none of which administers. Whoever holds the setup code
+    /// (the log of the server, the command line) creates the administrator.
     pub fn setup_is_open(&self) -> Result<bool> {
-        Ok(self.count_accounts()? == 0)
+        Ok(self.count_administrators()? == 0)
+    }
+
+    /// Enabled administrators able to sign in
+    pub fn count_administrators(&self) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM users
+             WHERE is_admin != 0 AND disabled = 0
+               AND (password_hash IS NOT NULL OR oidc_subject IS NOT NULL OR provisioned != 0)",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// The one-time setup code, created on first use. None once an account exists.
@@ -96,7 +110,7 @@ impl Database {
     /// setup code is forgotten in the same transaction.
     pub fn create_first_administrator(&self, username: &str, email: Option<&str>, password_hash: &str) -> Result<i64> {
         self.conn().execute_batch("BEGIN IMMEDIATE")?;
-        let result = self.count_accounts().and_then(|n| {
+        let result = self.count_administrators().and_then(|n| {
             if n != 0 {
                 return Err(anyhow::Error::new(SetupClosed));
             }
@@ -115,6 +129,21 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setup_stays_open_until_an_administrator_can_sign_in() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.setup_is_open().unwrap());
+        // An account that came by single sign-on administers nothing: the setup is still there
+        let sso = db.create_account("carol", None, "h", false).unwrap();
+        db.conn().execute("UPDATE users SET password_hash = NULL, oidc_subject = 'idp|carol' WHERE id = ?1", [sso]).unwrap();
+        assert!(db.setup_is_open().unwrap() && db.setup_code().unwrap().is_some());
+        let admin = db.create_first_administrator("root", None, "h").unwrap();
+        assert!(!db.setup_is_open().unwrap() && db.setup_code().unwrap().is_none());
+        // Once there is one, nobody creates another this way
+        assert!(db.create_first_administrator("mallory", None, "h").is_err());
+        assert!(db.get_account(admin).unwrap().unwrap().is_admin);
+    }
 
     #[test]
     fn the_code_opens_the_setup_once() {

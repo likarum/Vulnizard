@@ -860,10 +860,13 @@ pub async fn passkey_delete(
 /// has to stay where they were added.
 pub async fn org_leave(State(st): St, User(user): User, Path(org): Path<String>) -> ActionResult {
     blocking(|| {
-        if !st.db()?.leave_org(&org, user.id)? {
+        let db = st.db()?;
+        // Where the account only reads figures, the list of organizations is not its to open
+        let confined = db.summary_only(user.id)?;
+        if !db.leave_org(&org, user.id)? {
             return Err(AppError::NotFound);
         }
-        Ok(redirect("/orgs".into()))
+        Ok(redirect(if confined { "/settings" } else { "/orgs" }.into()))
     })
 }
 

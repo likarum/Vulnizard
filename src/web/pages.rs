@@ -1002,6 +1002,28 @@ fn settings_page(db: &Database, user: &Account, new_token: Option<&str>, message
             h1 { "Settings" }
             @if let Some(m) = message { p { strong { (m) } } }
             (super::invitations::received_section(db, user)?)
+            // An account confined to the figures cannot open the list of organizations:
+            // what it holds there is given up from here
+            @if db.summary_only(user.id)? {
+                @let own = db.own_org_memberships(user.id)?;
+                @if !own.is_empty() {
+                    h2 { "Organizations" }
+                    table.list.fit {
+                        tbody {
+                            @for org in &own {
+                                tr {
+                                    td { (org) }
+                                    td.right {
+                                        form.inline method="post" action={ "/orgs/" (enc(org)) "/leave" } {
+                                            button.small.secondary type="submit" { "Leave" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             h2 { "API tokens" }
             @if let Some(token) = new_token {

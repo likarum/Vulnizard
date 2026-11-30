@@ -412,6 +412,8 @@ pub(crate) const CONFINED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/product"),
     ("GET", "/product/{org}/{project}"),
     ("POST", "/org-filter"),
+    // What it holds is its own to give up
+    ("POST", "/orgs/{org}/leave"),
     // Its own settings: password, two-step sign-in, tokens, invitations
     ("GET", "/settings"),
     ("POST", "/settings/password"),
@@ -5580,6 +5582,15 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             serde_json::json!([{ "org": "acme", "project": "infra", "summary_only": true }])
         );
+
+        // What an executive holds is its own to give up, from its settings: the list of
+        // organizations is not a page it can open
+        let settings = app.get("/settings", Some(&world.exec)).await.body;
+        assert!(settings.contains("<form class=\"inline\" method=\"post\" action=\"/orgs/acme/leave\">"), "{settings}");
+        let left = app.post("/orgs/acme/leave", Some(&world.exec), "").await;
+        assert_eq!((left.status, left.location.as_deref()), (StatusCode::SEE_OTHER, Some("/settings")));
+        let (failed, _) = mcp_tool(&app, &token, "get_summary", serde_json::json!({ "org": "acme", "project": "infra" })).await;
+        assert!(failed);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -96,7 +96,10 @@ pub(super) fn received_section(db: &Database, user: &Account) -> Result<Markup, 
                 tbody {
                     @for i in &received {
                         tr {
-                            td { (i.target()) }
+                            td {
+                                (i.target())
+                                @if i.requires_mfa { div.muted { "requires two-step sign-in: you will have to set it up to get in" } }
+                            }
                             td data-label="Role" { (i.role.as_str()) }
                             td data-label="Invited by" { (i.invited_by) }
                             td data-label="Expires" { (views::short_date(Some(&i.expires_at))) }
