@@ -634,7 +634,9 @@ impl Database {
             .optional()?;
         if account.is_some() {
             self.conn().execute(
-                "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1",
+                // To the minute: a token used by every request of a client writes once a minute
+                "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1
+                 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))",
                 params![token_hash],
             )?;
         }

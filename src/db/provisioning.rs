@@ -314,7 +314,8 @@ impl Database {
         let scope = row.and_then(|(level, id)| Scope::from_parts(&level, id));
         if scope.is_some() {
             self.conn().execute(
-                "UPDATE scim_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1",
+                "UPDATE scim_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1
+                 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))",
                 params![token_hash],
             )?;
         }

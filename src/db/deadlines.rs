@@ -110,6 +110,23 @@ impl Database {
         Ok(true)
     }
 
+    /// The last changes of the delays that apply to an organization — its own
+    /// and those of the instance — most recent first: (when, what, who). Read
+    /// from the security log, where each change is written.
+    pub fn delay_changes(&self, org_name: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
+        let own = format!("organization {org_name}: ");
+        let mut stmt = self.conn().prepare(
+            "SELECT at, detail, actor FROM security_events
+             WHERE event = 'remediation_delays'
+               AND (substr(detail, 1, 10) = 'instance: ' OR substr(detail, 1, length(?1)) = ?1)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![own, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Delays of the instance and of every organization, read at once: what
     /// a list or a count spanning several organizations resolves each entry
     /// with ([`Policies::deadline`], [`crate::deadlines::tracks`]).
@@ -437,6 +454,11 @@ mod tests {
         // Back to the instance, as a whole
         assert!(db.set_org_delay_override(acme, &DelayOverride::default(), &actor).unwrap());
         assert_eq!(db.org_delays(acme).unwrap().critical, 3);
+
+        // The organization reads its own changes and those of the instance, and no other's
+        let changes = db.delay_changes("acme", 10).unwrap();
+        assert!(changes.len() >= 2 && changes.iter().all(|(_, detail, _)| detail.starts_with("organization acme: ") || detail.starts_with("instance: ")), "{changes:?}");
+        assert!(db.delay_changes("ac", 10).unwrap().iter().all(|(_, detail, _)| detail.starts_with("instance: ")));
 
         // Every change is in the security log, with who made it (latest first)
         let logged: Vec<_> = db

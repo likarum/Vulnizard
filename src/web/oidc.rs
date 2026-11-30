@@ -527,7 +527,9 @@ fn resolve_account(st: &AppState, config: &Provider, identity: &Identity) -> Res
             }
             match config.scope {
                 Scope::Instance => {
-                    if db.user_assignments(account.id)?.is_empty() {
+                    // A right held through a provisioned group is a right: the default is for
+                    // an account that holds nothing
+                    if db.user_assignments(account.id)?.is_empty() && !db.holds_group_right(account.id)? {
                         db.set_instance_role(account.id, Some(role))?;
                     }
                 }

@@ -77,6 +77,7 @@ pub(super) fn org_section(db: &Database, org: &Org) -> Result<Markup, AppError> 
     let replaced = db.org_delay_override(org.id)?;
     let effective = instance.with(&replaced);
     let manage = org.can(Permission::ManageMembers);
+    let changes = db.delay_changes(&org.name, 10)?;
     Ok(html! {
         h2 id="deadlines" { "Remediation deadlines" }
         p.muted {
@@ -107,6 +108,21 @@ pub(super) fn org_section(db: &Database, org: &Org) -> Result<Markup, AppError> 
                     }
                 }
                 button type="submit" { "Save" }
+            }
+        }
+        // A change applies to what is already tracked: who made it and when is said here,
+        // where the members of the organization read it, not only in the log of the instance
+        @if !changes.is_empty() {
+            h3 { "Changes of the delays" }
+            p.muted { "A change applies at once to every entry, those already detected included. The last ones, of this organization and of the instance:" }
+            table.list.fit {
+                (views::columns("when - name", true))
+                thead { tr { th { "When (UTC)" } th { "Change" } th { "By" } } }
+                tbody {
+                    @for (at, detail, actor) in &changes {
+                        tr { td.nowrap { (at) } td { (detail) } td { (actor) } }
+                    }
+                }
             }
         }
     })

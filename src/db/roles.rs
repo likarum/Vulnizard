@@ -172,6 +172,16 @@ impl Database {
         Ok(rows)
     }
 
+    /// True when a provisioned group the user belongs to gives it a role, at any level
+    pub fn holds_group_right(&self, user_id: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM scim_group_members gm
+                           JOIN scim_group_roles gr ON gr.group_id = gm.group_id WHERE gm.user_id = ?1)",
+            params![user_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Every right of a user, from the widest to the narrowest
     pub fn user_assignments(&self, user_id: i64) -> Result<Vec<Assignment>> {
         let mut out = Vec::new();
