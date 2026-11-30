@@ -13,7 +13,7 @@
 //! is tried again at the next hourly review.
 
 use anyhow::Result;
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -225,12 +225,13 @@ pub fn digest_day(now: chrono::DateTime<chrono::Utc>) -> Option<NaiveDate> {
 /// Used by the tests of this module and of the messages
 #[cfg(test)]
 pub fn days_ago(n: i64) -> String {
-    format!("{} 08:00:00", chrono::Utc::now().date_naive() - Duration::days(n))
+    format!("{} 08:00:00", chrono::Utc::now().date_naive() - chrono::Duration::days(n))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
     use crate::models::{AffectedProduct, Application, Cve};
     use serde_json::json;
 
