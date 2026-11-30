@@ -3882,11 +3882,19 @@ mod tests {
         assert_eq!(removal.status, StatusCode::BAD_REQUEST);
         assert!(db.has_second_factor(bob_id).unwrap());
 
-        // Lost device: an administrator resets it; the sessions close and the account enrols again
+        // Lost device: an administrator removes the authenticator, and that only. The sessions
+        // of the account stay; held to the requirement, it enrols again.
         enrol_totp(&app, &root).await;
         let detail = app.get(&format!("/admin/users/{bob_id}"), Some(&root)).await.body;
-        assert!(detail.contains("authenticator app") && detail.contains("reset_mfa"));
-        assert_eq!(app.post(&format!("/admin/users/{bob_id}"), Some(&bob), "action=reset_mfa").await.status, StatusCode::FORBIDDEN);
+        assert!(detail.contains("authenticator app") && detail.contains("remove_authenticator") && !detail.contains("remove_passkeys"));
+        assert_eq!(app.post(&format!("/admin/users/{bob_id}"), Some(&bob), "action=remove_authenticator").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=remove_authenticator").await.status, StatusCode::SEE_OTHER);
+        assert!(!db.has_second_factor(bob_id).unwrap());
+        assert_eq!(app.get("/product", Some(&bob)).await.location.as_deref(), Some("/settings/mfa"));
+        // What was done is in the security log, under its own name and the name of who did it
+        let events = db.list_security_events(Some(bob_id), 5).unwrap();
+        assert_eq!((events[0].event.as_str(), events[0].actor.as_str(), events[0].detail.as_deref()), ("totp_removed", "root", Some("by an administrator")));
+        // Every second factor at once, sessions and tokens included, is still an operation of its own
         assert_eq!(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=reset_mfa").await.status, StatusCode::SEE_OTHER);
         assert_eq!(app.get("/settings", Some(&bob)).await.location.as_deref(), Some("/login"));
         let again = app.post("/login", None, "username=bob&password=a-long-password").await;
@@ -5839,6 +5847,67 @@ mod tests {
         assert_eq!(app.post("/orgs/acme/members", Some(&world.owner), "username=board&role=viewer").await.status, StatusCode::SEE_OTHER);
         // (a member already there is not invited again: the change waits for nothing)
         let _ = world.chair;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_administrator_resets_one_thing_at_a_time() {
+        let app = app(open_registration());
+        let root = app.register("root").await;
+        app.register("bob").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let bob = db.get_credentials("bob").unwrap().unwrap().0.id;
+        let page = format!("/admin/users/{bob}");
+        let enrol = || {
+            db.begin_totp(bob, "S").unwrap();
+            db.accept_totp_step(bob, 1).unwrap();
+            db.add_passkey(bob, "laptop", "cred-a", "{}").unwrap();
+        };
+        let factors = || {
+            let mfa = db.mfa_status(bob).unwrap();
+            (mfa.totp, mfa.passkeys.len())
+        };
+        let last = || db.list_security_events(Some(bob), 1).unwrap().remove(0);
+        enrol();
+        db.create_api_token(bob, "script", "tokenhash").unwrap();
+
+        // The page says what the account has, and that a passkey outlives a password reset
+        let shown = app.get(&page, Some(&root)).await.body;
+        for expected in ["Remove authenticator", "Remove passkeys (1)", "Reset everything", "which sign in without the password", "Suspend"] {
+            assert!(shown.contains(expected), "{expected}");
+        }
+        // The password, and only the password
+        let new = "password=a-brand-new-long-password";
+        assert_eq!(app.post("/admin/users/password", Some(&root), &format!("user_id={bob}&{new}")).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(factors(), (true, 1));
+        assert!(db.get_token_account("tokenhash").unwrap().is_none());
+        assert_eq!((last().event.as_str(), last().actor.as_str()), ("password_reset", "root"));
+        // The passkeys, and only them; then the authenticator
+        assert_eq!(app.post(&page, Some(&root), "action=remove_passkeys").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(factors(), (true, 0));
+        assert_eq!((last().event.as_str(), last().detail.as_deref()), ("passkey_removed", Some("all 1, by an administrator")));
+        assert_eq!(app.post(&page, Some(&root), "action=remove_authenticator").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(factors(), (false, 0));
+        // Everything at once: the account starts over
+        enrol();
+        db.create_api_token(bob, "script", "tokenhash2").unwrap();
+        assert_eq!(app.post("/admin/users/password", Some(&root), &format!("user_id={bob}&everything=1&{new}-2")).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(factors(), (false, 0));
+        assert!(db.get_token_account("tokenhash2").unwrap().is_none());
+        assert_eq!(last().event, "account_reset");
+        assert_eq!(app.post("/login", None, "username=bob&password=a-brand-new-long-password-2").await.location.as_deref(), Some("/"));
+        // Suspended and resumed, never deleted: both are recorded
+        assert_eq!(app.post(&page, Some(&root), "action=disable").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(last().event, "account_suspended");
+        assert!(app.get(&page, Some(&root)).await.body.contains("suspended"));
+        assert_ne!(app.post("/login", None, "username=bob&password=a-brand-new-long-password-2").await.location.as_deref(), Some("/"));
+        assert_eq!(app.post(&page, Some(&root), "action=enable").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(last().event, "account_resumed");
+        assert!(db.get_credentials("bob").unwrap().is_some());
+        // None of it is for someone who is not an administrator
+        let bob_session = app.post("/login", None, "username=bob&password=a-brand-new-long-password-2").await.cookie.unwrap();
+        for body in ["action=remove_passkeys", "action=disable"] {
+            assert_eq!(app.post(&format!("/admin/users/{}", db.get_credentials("root").unwrap().unwrap().0.id), Some(&bob_session), body).await.status, StatusCode::FORBIDDEN);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

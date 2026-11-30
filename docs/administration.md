@@ -119,10 +119,21 @@ organization, which administrators can open from the UI.
 Security defaults: the server listens on loopback only, self-registration is
 off (`web.allow_registration`), webhooks cannot target private addresses
 (`web.allow_private_webhooks`), logins are throttled per username, and changing
-a password revokes sessions and API tokens. A password reset by an administrator
-(or `vulnizard user passwd`) also removes the second factors of the account: a
-passkey signs in by itself, so one registered by whoever knew the old password
-would otherwise survive the reset.
+a password revokes sessions and API tokens.
+
+**What an administrator does to an account.** Each action is one operation, on the page of
+the account (*Admin → Users*) and on the command line, and each is recorded in the security log
+under its own name:
+
+| Action | What it does | Command |
+|---|---|---|
+| Reset the password | The password only; sessions and API tokens are revoked. Second factors are kept: a passkey still signs in without the password, and the page says so. | `vulnizard user passwd <name>` |
+| Remove the authenticator | The authenticator app and its recovery codes. | `vulnizard user remove-authenticator <name>` |
+| Remove the passkeys | Every passkey of the account. | `vulnizard user remove-passkeys <name>` |
+| Reset everything | A new password, and every second factor, session and API token removed: the account starts over. | `vulnizard user reset <name>` |
+| Suspend, resume | The account can no longer sign in, and its sessions and tokens stop working. Nothing of it is deleted: accounts are never deleted. | `vulnizard user suspend <name>`, `resume` |
+
+After a compromise, "reset everything" is the one that puts out whoever held the account.
 
 Behind a reverse proxy with HTTPS, set `web.secure_cookies = true` and
 `web.base_url`; the proxy must forward the original `Host` header.
@@ -184,8 +195,10 @@ It can be **required**:
   required by the instance.
 - Wrong passwords are counted per client address: someone failing on purpose locks themselves
   out, not the account's owner. Behind a reverse proxy, make it send `X-Forwarded-For`.
-- Lost device and no recovery code: an administrator resets the account from its page, or
-  `vulnizard user reset-mfa <username>` on the server.
+- Lost device and no recovery code: an administrator removes the authenticator or the passkeys
+  from the page of the account, or `vulnizard user remove-authenticator <username>` /
+  `remove-passkeys` on the server (`reset-mfa` removes both, closes the sessions and revokes the
+  tokens).
 - Every change is recorded (*Admin → Security log*, and on the account's own page): factor set up or
   removed, recovery codes generated or used, lock after too many wrong answers, reset, change of
   the requirement. Invitations are recorded there too: sent, accepted, declined, cancelled.

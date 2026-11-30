@@ -3,6 +3,24 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+### Changed
+
+- **Administration actions on an account are separate** (#132). 0.3.5 made a password reset
+  also remove the second factors: these are different operations, and each is now its own
+  action, on the page of the account and on the command line, recorded in the security log
+  under its own name: reset the password (the password only), remove the authenticator,
+  remove the passkeys, reset everything (a new password, and every second factor, session
+  and token removed), suspend and resume. The page of an account says when it has passkeys,
+  which still sign in after a password reset. New commands: `vulnizard user
+  remove-authenticator`, `remove-passkeys`, `reset`, `suspend`, `resume`; `user passwd`
+  resets the password only again. "Disable" is now called "Suspend": accounts are never
+  deleted.
+- `vulnizard log verify` requires `--key` (#134): an export carries its own key, so without
+  the fingerprint shown by the instance nothing says who signed it. 0.3.5 answered with
+  status 2 in that case; the command no longer runs without it.
+
 ## 0.3.5
 
 Fixes from the second security audit (0.3.2), continued.

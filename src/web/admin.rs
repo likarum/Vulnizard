@@ -311,8 +311,8 @@ pub async fn users(
                     div.toolbar data-selection="ids" {
                         select name="action" aria-label="Action on the selected users" {
                             option value="assign" { "Give or change a right" }
-                            option value="enable" { "Enable" }
-                            option value="disable" { "Disable" }
+                            option value="enable" { "Resume" }
+                            option value="disable" { "Suspend" }
                             option value="grant_admin" { "Make administrator" }
                             option value="revoke_admin" { "Remove administrator" }
                         }
@@ -348,7 +348,7 @@ pub async fn users(
                                         td { @if a.is_admin { "yes" } @else { span.muted { "no" } } }
                                         td { @if let Some(role) = &a.instance_role { (role) } @else { span.muted { "—" } } }
                                         td { @if a.assignments > 0 { (a.assignments) } @else { span.muted { "none" } } }
-                                        td { @if a.disabled { span.error { "disabled" } } @else { "active" } }
+                                        td { @if a.disabled { span.error { "suspended" } } @else { "active" } }
                                         td.nowrap { (a.last_login_at.as_deref().unwrap_or("never")) }
                                     }
                                 }
@@ -434,15 +434,26 @@ fn account_action(db: &crate::db::Database, caller: &Account, id: i64, action: &
     if action == "grant_admin" && !db.may_hold_right(id, crate::db::Scope::Instance)? {
         return Err(AppError::Bad("Only an account of the instance can be administrator.".into()));
     }
+    // Each action is one operation of `db::mfa`, recorded under its own name
+    let by = crate::db::Actor::user(caller.id, &caller.username);
+    let log = |event: &str, detail: Option<&str>| db.log_security_event(&by, Some(id), event, detail);
     match action {
         "grant_admin" => db.set_admin(id, true),
         "revoke_admin" => db.set_admin(id, false),
-        "disable" => db.set_disabled(id, true),
-        "enable" => db.set_disabled(id, false),
-        // Lost device: the account signs in with its password and enrols again if required
-        "reset_mfa" => db.reset_mfa(id).and_then(|_| {
-            db.log_security_event(&crate::db::Actor::user(caller.id, &caller.username), Some(id), "mfa_reset", None)
+        // Suspended, never deleted: the account and what it did stay
+        "disable" => db.set_disabled(id, true).and_then(|_| log("account_suspended", None)),
+        "enable" => db.set_disabled(id, false).and_then(|_| log("account_resumed", None)),
+        "remove_authenticator" => db.remove_authenticator(id).and_then(|removed| match removed {
+            true => log("totp_removed", Some("by an administrator")),
+            false => Ok(()),
         }),
+        "remove_passkeys" => db.remove_passkeys(id).and_then(|removed| match removed {
+            0 => Ok(()),
+            n => log("passkey_removed", Some(&format!("all {n}, by an administrator"))),
+        }),
+        // Lost device: every second factor, the sessions and the tokens; the
+        // account signs in with its password and enrols again if required
+        "reset_mfa" => db.reset_mfa(id).and_then(|_| log("mfa_reset", None)),
         _ => return Err(AppError::Bad("Invalid action".into())),
     }
     .map_err(AppError::bad)?;
@@ -654,24 +665,27 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                             } @else if mfa_required { span.error { "required, not set up" } }
                             @else { "not set up" }
                         }
-                        dt { "Status" } dd { @if account.disabled { span.error { "disabled" } } @else { "active" } }
+                        dt { "Status" } dd { @if account.disabled { span.error { "suspended" } } @else { "active" } }
                         dt { "Administrator" } dd { @if account.is_admin { "yes" } @else { "no" } }
                         dt { "Last login (UTC)" } dd { (account.last_login_at.as_deref().unwrap_or("never")) }
                     }
                     @if !me {
                         form.row method="post" action={ "/admin/users/" (id) } {
                             @if account.disabled {
-                                button.small type="submit" name="action" value="enable" { "Enable" }
+                                button.small type="submit" name="action" value="enable" title="The account signs in again, with what it had" { "Resume" }
                             } @else {
-                                button.small.danger type="submit" name="action" value="disable" { "Disable" }
+                                button.small.danger type="submit" name="action" value="disable" title="The account can no longer sign in and its sessions and tokens stop working; nothing of it is deleted" { "Suspend" }
                             }
                             @if account.is_admin {
                                 button.small.secondary type="submit" name="action" value="revoke_admin" { "Remove administrator" }
                             } @else {
                                 button.small.secondary type="submit" name="action" value="grant_admin" { "Make administrator" }
                             }
-                            @if mfa.enrolled() {
-                                button.small.danger type="submit" name="action" value="reset_mfa" title="Removes the second factors of this account, closes its sessions and revokes its API tokens (lost device)" { "Reset two-step sign-in" }
+                            @if mfa.totp {
+                                button.small.danger type="submit" name="action" value="remove_authenticator" title="Removes the authenticator app of this account and its recovery codes; passkeys, sessions and tokens stay" { "Remove authenticator" }
+                            }
+                            @if !mfa.passkeys.is_empty() {
+                                button.small.danger type="submit" name="action" value="remove_passkeys" title="Removes every passkey of this account: none of them signs in any more; the authenticator, sessions and tokens stay" { "Remove passkeys (" (mfa.passkeys.len()) ")" }
                             }
                         }
                     }
@@ -725,8 +739,22 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                     form.stack.card method="post" action="/admin/users/password" {
                         input type="hidden" name="user_id" value=(id);
                         label { "New password" input type="password" name="password" required autocomplete="new-password"; }
-                        p.muted { "Signs the user out everywhere, revokes their API tokens and removes their second factors (passkeys, authenticator, recovery codes): whoever knew the old password is out. The user enrols again if two-step sign-in is required." }
+                        p.muted {
+                            "The password only: the user is signed out everywhere and their API tokens are revoked. Second factors are kept."
+                            @if !mfa.passkeys.is_empty() {
+                                " " strong { "This account has " (mfa.passkeys.len()) " passkey(s), which sign in without the password:" }
+                                " if someone else knew the old password, remove them above or reset everything below."
+                            }
+                        }
                         button type="submit" { "Reset password" }
+                    }
+                    h2 { "Reset everything" }
+                    form.stack.card method="post" action="/admin/users/password" {
+                        input type="hidden" name="user_id" value=(id);
+                        input type="hidden" name="everything" value="1";
+                        label { "New password" input type="password" name="password" required autocomplete="new-password"; }
+                        p.muted { "The account starts over: a new password, and its authenticator, recovery codes, passkeys, sessions and API tokens are all removed. Whoever held anything of it is out; the user enrols again if two-step sign-in is required." }
+                        button.danger type="submit" { "Reset everything" }
                     }
                 }
             },
@@ -763,6 +791,9 @@ pub async fn user_assign(
 pub struct ResetForm {
     user_id: i64,
     password: String,
+    /// "1": every second factor, session and token goes with the old password
+    #[serde(default)]
+    everything: Option<String>,
 }
 
 pub async fn user_password(State(st): St, User(user): User, Form(form): Form<ResetForm>) -> ActionResult {
@@ -774,10 +805,16 @@ pub async fn user_password(State(st): St, User(user): User, Form(form): Form<Res
         let db = st.db()?;
         let target = db.get_account(form.user_id)?.ok_or(AppError::NotFound)?;
         check_password(&form.password, &target.username)?;
-        // Whoever knew the old password is out: sessions, tokens and second factors go
-        if db.reset_password(form.user_id, &hash_new_password(&st, &form.password)?)? {
-            let by = crate::db::Actor::user(user.id, &user.username);
-            db.log_security_event(&by, Some(form.user_id), "mfa_reset", Some("with the password reset"))?;
+        let hash = hash_new_password(&st, &form.password)?;
+        let by = crate::db::Actor::user(user.id, &user.username);
+        if form.everything.as_deref() == Some("1") {
+            // The account starts over: password, second factors, sessions and tokens
+            db.reset_account(form.user_id, &hash)?;
+            db.log_security_event(&by, Some(form.user_id), "account_reset", None)?;
+        } else {
+            // The password, and only the password (sessions and tokens go with it)
+            db.set_password(form.user_id, &hash)?;
+            db.log_security_event(&by, Some(form.user_id), "password_reset", None)?;
         }
         Ok(redirect(format!("/admin/users/{}", form.user_id)))
     })
