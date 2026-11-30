@@ -17,6 +17,10 @@ vulnizard setup-code                # code asked by the setup page at first visi
 The navigation has two visibly separate sides, and the header always shows when the
 database was last synchronized (administrators can start a sync from there):
 
+In the header, the actions are icons: synchronize now (administrators), administration, your
+account, log out. In a window under 1100 px wide, the views and the CVE database fold behind
+the three-line button, which unrolls them as a menu over the page.
+
 - **My products** — what you run and follow. A project selector (all projects `*` by default)
   filters every view:
   - *Overview*: the executive figures, and nothing else. How many vulnerabilities are **open**
@@ -29,7 +33,8 @@ database was last synchronized (administrators can start a sync from there):
     last 90 days (30, 90 or 365 on request) that still stand, so one reopened since does not
     count, and one taken before its application was removed does. The severity is the one the
     CVE has today. A figure with nothing to measure shows a dash, never a zero. Each count leads
-    to the list of what it counts
+    to the list of what it counts. The same figures are drawn above the table: open by
+    severity, in time or overdue, average time to resolve, resolutions of the period
   - *Vulnerabilities*: CVEs affecting the deployed versions. Those still to review are listed
     first (the default filter); the other filters list those overdue and those already decided.
     **Close** once fixed, **accept the risk** with a justification, or mark **not applicable**.

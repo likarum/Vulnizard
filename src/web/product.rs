@@ -529,6 +529,8 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
             }))
         }
 
+        (overview_charts(&f, last))
+
         h2 { "By severity" }
         table.list.fit.totals {
             (views::columns("- num num kind num", true))
@@ -565,6 +567,47 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
             }
         }
     })
+}
+
+/// The figures of the Overview, drawn: nothing here that the tiles and the
+/// table do not say, and nothing read beyond what they read
+fn overview_charts(f: &crate::deadlines::Figures, last: &str) -> Markup {
+    let (open, overdue, resolved, took) = (f.open.bands(), f.overdue.bands(), f.resolved.bands(), f.resolved_avg_days.bands());
+    if f.open.total == 0 && f.resolved.total == 0 {
+        return html! {};
+    }
+    let per_severity = |value: &dyn Fn(usize) -> i64| -> Vec<Segment> {
+        charts::SEVERITIES.iter().enumerate().map(|(i, (_, label, color))| Segment::new(*label, value(i), *color)).collect()
+    };
+    let in_time = [Segment::new("In time", 0, "st-closed"), Segment::new("Overdue", 0, "sev-critical")];
+    let deadlines: Vec<(String, Vec<Segment>)> = charts::SEVERITIES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label, _))| {
+            (label.to_string(), vec![Segment::new("In time", *open[i] - *overdue[i], "st-closed"), Segment::new("Overdue", *overdue[i], "sev-critical")])
+        })
+        .collect();
+    let single = |values: Vec<Segment>| -> Vec<(String, Vec<Segment>)> { values.into_iter().map(|s| (s.label.clone(), vec![s])).collect() };
+    html! {
+        div.charts.figures {
+            div.card {
+                h3 { "Open, by severity" }
+                (charts::donut(&per_severity(&|i| *open[i]), "open"))
+            }
+            div.card {
+                h3 { "Open: in time or overdue" }
+                (charts::stacked_rows(&deadlines, &in_time))
+            }
+            div.card {
+                h3 { "Average time to resolve " small { "days, last " (last) } }
+                (charts::stacked_rows(&single(per_severity(&|i| took[i].map_or(0, |days| days.round() as i64))), &[]))
+            }
+            div.card {
+                h3 { "Resolved " small { "last " (last) } }
+                (charts::stacked_rows(&single(per_severity(&|i| *resolved[i])), &[]))
+            }
+        }
+    }
 }
 
 // ==========================================

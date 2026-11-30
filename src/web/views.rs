@@ -198,7 +198,7 @@ fn sync_status(ctx: &PageContext, user: Option<&Account>) -> Markup {
             @if user.is_some_and(|u| u.is_admin) && !ctx.sync_running {
                 form.inline method="post" action="/sync" {
                     input type="hidden" name="back" value=(ctx.path);
-                    button.small.secondary type="submit" { "Sync now" }
+                    button.icon type="submit" title="Sync now" aria-label="Sync now" { (icon("sync")) }
                 }
             }
         }
@@ -270,6 +270,29 @@ fn project_menu(ctx: &PageContext, scope: Option<(&str, &str)>, view: &str) -> M
 
 /// Theme menu and day/night button. The choice lives in the browser, so the
 /// two are driven by theme.js and hidden by the stylesheet where it does not run.
+/// Icons of the header, drawn in the color of the text around them. An icon
+/// says nothing by itself: what carries it gives the name (`title` and
+/// `aria-label`).
+pub fn icon(name: &str) -> Markup {
+    let paths: &[&str] = match name {
+        "admin" => &[
+            "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+            "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+        ],
+        "account" => &["M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"],
+        "logout" => &["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"],
+        "menu" => &["M3 6h18", "M3 12h18", "M3 18h18"],
+        "sync" => &["M23 4v6h-6", "M1 20v-6h6", "M3.5 9a9 9 0 0 1 14.9-3.4L23 10", "M1 14l4.6 4.4A9 9 0 0 0 20.5 15"],
+        _ => &[],
+    };
+    html! {
+        svg.icon viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
+            @for d in paths { path d=(d) {} }
+        }
+    }
+}
+
 fn theme_controls() -> Markup {
     html! {
         div.theme {
@@ -323,16 +346,16 @@ pub fn layout_refreshing(nav: Nav, title: &str, user: Option<&Account>, refresh:
                             (theme_controls())
                             @if let Some(u) = user {
                                 @if u.is_admin {
-                                    a href="/admin" class=[(nav == Nav::Admin).then_some("active")] { "Admin" }
+                                    a.icon href="/admin" title="Admin" aria-label="Admin" class=[(nav == Nav::Admin).then_some("active")] { (icon("admin")) }
                                 }
                                 @if ctx.invitations > 0 {
                                     a.invited href="/settings#invitations" title="You were invited to an organization or a project: accept or decline in your settings" {
                                         (ctx.invitations) @if ctx.invitations == 1 { " invitation" } @else { " invitations" }
                                     }
                                 }
-                                a href="/settings" { (u.username) }
+                                a.icon href="/settings" title={ (u.username) " — your settings" } aria-label={ (u.username) " — your settings" } { (icon("account")) }
                                 form.inline method="post" action="/logout" {
-                                    button.link type="submit" { "Log out" }
+                                    button.icon type="submit" title="Log out" aria-label="Log out" { (icon("logout")) }
                                 }
                             } @else {
                                 a href="/login" { "Log in" }
@@ -341,29 +364,37 @@ pub fn layout_refreshing(nav: Nav, title: &str, user: Option<&Account>, refresh:
                     }
                     @if user.is_some() {
                         div.zones {
-                            nav.zone.product {
+                            div.zone.product.head {
                                 span.zone-label { "My products" }
                                 // From a products page the choice leads to all the projects of the view
                                 // shown; from any other page, back to that page
                                 (org_menu(&ctx, &if on_products && !view.is_empty() { product_url(None, view) } else { ctx.path.clone() }))
                                 (project_menu(&ctx, scope, if view.is_empty() { "overview" } else { view }))
-                                // Where the account is executive, the Overview is all there is
-                                @let lists = ctx.can_list(scope);
-                                @for (key, label) in PRODUCT_VIEWS {
-                                    @if lists || key == "overview" {
-                                        a href=(product_url(scope, key)) class=[(on_products && view == key).then_some("active")] { (label) }
+                                // Where the window is too narrow for the views, this button unrolls them
+                                // over the page (no script: the box holds whether the menu is open)
+                                input #menu-toggle.menu-toggle type="checkbox" aria-label="Menu" autocomplete="off";
+                                label.menu-btn for="menu-toggle" title="Menu" { (icon("menu")) }
+                            }
+                            div.menu-panel {
+                                nav.zone.product.views {
+                                    // Where the account is executive, the Overview is all there is
+                                    @let lists = ctx.can_list(scope);
+                                    @for (key, label) in PRODUCT_VIEWS {
+                                        @if lists || key == "overview" {
+                                            a href=(product_url(scope, key)) class=[(on_products && view == key).then_some("active")] { (label) }
+                                        }
+                                    }
+                                    @if scope.is_some() && lists {
+                                        a href=(product_url(scope, "settings")) class=[(view == "settings").then_some("active")] { "Settings" }
                                     }
                                 }
-                                @if scope.is_some() && lists {
-                                    a href=(product_url(scope, "settings")) class=[(view == "settings").then_some("active")] { "Settings" }
-                                }
-                            }
-                            @if !ctx.confined {
-                                nav.zone.info {
-                                    span.zone-label { "CVE database" }
-                                    (info(ExploreTab::Cves, "/cve", "CVEs"))
-                                    (info(ExploreTab::Vendors, "/vendors", "Vendors"))
-                                    (info(ExploreTab::Weaknesses, "/weaknesses", "Weaknesses"))
+                                @if !ctx.confined {
+                                    nav.zone.info {
+                                        span.zone-label { "CVE database" }
+                                        (info(ExploreTab::Cves, "/cve", "CVEs"))
+                                        (info(ExploreTab::Vendors, "/vendors", "Vendors"))
+                                        (info(ExploreTab::Weaknesses, "/weaknesses", "Weaknesses"))
+                                    }
                                 }
                             }
                         }

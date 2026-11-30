@@ -5039,8 +5039,12 @@ mod tests {
                 assert!(body.contains(&format!("<a href=\"{scope}?period=365\">365 days</a>")), "{scope}");
                 assert!(body.contains("<strong>Resolved</strong> means decided: closed, not applicable or risk accepted."), "{scope}");
                 assert!(body.contains(&format!("during the last 90 days ({} to {today}, UTC)", day(89))), "{scope}");
-                // Figures only: no chart, no list of CVEs, no decision button, no change of a subscription
-                for gone in ["class=\"chart", "<polyline", "<circle", "CVE-2024", "/watchlist/", "list triage", "To review first", "Latest changes", "What changed", "widget", "gadget"] {
+                // The figures are drawn as well (#136): what is open by severity, in time or overdue, and the resolutions
+                for chart in ["<h3>Open, by severity</h3>", "<h3>Open: in time or overdue</h3>", "<h3>Average time to resolve <small>days, last 90 days</small></h3>", "<h3>Resolved <small>last 90 days</small></h3>", "aria-label=\"open: 5\""] {
+                    assert!(body.contains(chart), "{scope}: {chart}");
+                }
+                // Figures only: no chart over time, no list of CVEs, no decision button, no change of a subscription
+                for gone in ["<polyline", "CVE-2024", "/watchlist/", "list triage", "To review first", "Latest changes", "What changed", "widget", "gadget"] {
                     assert!(!body.contains(gone), "{scope}: {gone}");
                 }
                 assert!(!body.contains("style="), "{scope}");

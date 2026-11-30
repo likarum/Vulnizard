@@ -3,6 +3,20 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+### Changed
+
+- **The Overview draws its figures** (#136): what is open by severity, what is in time and
+  what is overdue, the average time to resolve and the resolutions of the period, as four
+  charts above the table. They show nothing the figures do not say and read nothing more, so
+  an executive sees them too; the charts over time stay in *History*.
+- **Icons in the header** (#137): Admin, the account, Log out and Sync now are icons; each
+  keeps its name as a tooltip and for screen readers (the account one says whose it is).
+- **A window too narrow for the menu folds it** (#138): under 1100 px the views and the CVE
+  database go behind a three-line button and unroll as one vertical menu over the page. No
+  script is involved; the organization and project menus stay in place.
+
 ## 0.3.6
 
 ### Added
