@@ -207,9 +207,11 @@ enum LogAction {
     Verify {
         /// The JSON export
         file: PathBuf,
-        /// Fingerprint of the key expected to have signed (shown by the instance)
+        /// Fingerprint of the key expected to have signed: the instance shows it in
+        /// Admin → Security log and on the page of each organization. Required: the
+        /// export carries its own key, which proves nothing about who signed it.
         #[arg(long)]
-        key: Option<String>,
+        key: String,
     },
 }
 
@@ -431,22 +433,15 @@ fn main() -> Result<()> {
             LogAction::Verify { file, key } => {
                 let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
                 let export: trail::Export = serde_json::from_str(&text).context("this is not a signed log export (JSON)")?;
-                match trail::verify(&export, key.as_deref()) {
+                // An empty fingerprint would compare nothing
+                if key.trim().is_empty() {
+                    anyhow::bail!("--key takes the fingerprint of the key shown by the instance");
+                }
+                match trail::verify(&export, Some(key.as_str())) {
                     Ok(v) => {
                         println!("OK: {} log of {} — {} entries, exported {}", v.log, v.scope, v.count, v.exported_at);
                         println!("    every entry chains to the previous one; head {}", if v.head.is_empty() { "(empty log)" } else { &v.head });
-                        match key {
-                            Some(_) => println!("    signed by the expected key {}", v.key_fingerprint),
-                            None => {
-                                // The file is consistent with the key it carries, which anybody can
-                                // make: that is not a verification, and the exit code says so
-                                println!(
-                                    "SIGNER NOT VERIFIED: signed by key {} — compare it with the one shown by the instance, or pass --key",
-                                    v.key_fingerprint
-                                );
-                                std::process::exit(2);
-                            }
-                        }
+                        println!("    signed by the expected key {}", v.key_fingerprint);
                     }
                     Err(reason) => {
                         eprintln!("INVALID: {reason}");
