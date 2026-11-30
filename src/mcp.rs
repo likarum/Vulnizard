@@ -494,12 +494,13 @@ fn read_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_watchlist",
-            "List watchlist entries: CVEs tracked per application, with treatment status and priority, and the start of the CVE description (`get_cve` gives it whole). An entry to review carries its remediation deadline: `due_at`, `days_left` (negative once overdue) and `overdue_days`; a decided one `resolved_in_days`. Answers one page (`entries`) with the `total`; ask for the next with `offset`.",
+            "List watchlist entries: CVEs tracked per application, one short line each (`cve_id`, `application`, `version`, `org`, `project`, `status`, `cvss`, `kev`, `detected`). An entry to review carries its remediation deadline: `due_at`, `days_left` (negative once overdue) and `overdue_days`; a decided one `resolved_in_days`. `detail: full` gives every field of an entry, with the start of the CVE description (`get_cve` gives it whole). Answers one page (`entries`) with the `total`; ask for the next with `offset`.",
             json!({
                 "project": { "type": "string", "description": "Only this project (name)" },
                 "application": { "type": "string", "description": "Only this application (its name, whatever the case)" },
                 "status": { "type": "string", "enum": ["untreated", "accepted", "treated", "not_applicable"] },
                 "overdue": { "type": "boolean", "description": "Only the entries to review that are past their remediation deadline, most overdue first" },
+                "detail": { "type": "string", "enum": ["compact", "full"], "description": "`compact` (default): what tells an entry from another and where it stands; `full`: every field, with the start of the description" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Entries returned (default 50); refused outside 1 to 500" },
                 "offset": { "type": "integer", "minimum": 0, "description": "Entries skipped (default 0)" },
             }),
@@ -701,6 +702,11 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 db.watchlist_page(&ids, status, opt_str(args, "application"), overdue, &policies, limit, offset)?;
             // The start of each description is enough to recognise a CVE in a list; `get_cve` has the rest
             let entries = crate::deadlines::entries_json(entries, &policies, false, Some(DESCRIPTION_CHARS));
+            let entries = match opt_str(args, "detail") {
+                None | Some("compact") => entries.iter().map(compact_entry).collect(),
+                Some("full") => entries,
+                Some(other) => return Err(anyhow!("detail must be 'compact' or 'full', not '{other}'")),
+            };
             json!({ "total": total, "offset": offset, "limit": limit, "entries": entries })
         }
         "get_summary" => {
@@ -1081,6 +1087,35 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
 }
 }
 
+/// A watchlist entry as a list gives it by default: what tells it from
+/// another and where it stands against its deadline. No description, no
+/// internal identifier, nothing empty.
+fn compact_entry(full: &Value) -> Value {
+    let entry = &full["entry"];
+    let mut out = serde_json::Map::new();
+    let mut put = |key: &str, value: &Value| {
+        if !value.is_null() && value != &Value::Bool(false) {
+            out.insert(key.to_string(), value.clone());
+        }
+    };
+    put("cve_id", &entry["cve_id"]);
+    put("application", &full["app_name"]);
+    put("version", &full["app_version"]);
+    put("org", &full["organization"]);
+    put("project", &full["project_name"]);
+    put("status", &entry["status"]);
+    put("cvss", &full["cve_cvss"]);
+    put("kev", &full["cve_kev"]);
+    let detected = entry["created_at"].as_str().and_then(|at| at.get(..10)).map(Value::from).unwrap_or(Value::Null);
+    put("detected", &detected);
+    for key in ["due_at", "days_left", "overdue_days", "resolved_in_days"] {
+        put(key, &full[key]);
+    }
+    put("accepted_until", &entry["accepted_until"]);
+    put("version_unknown", &full["version_unknown"]);
+    Value::Object(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,14 +1401,14 @@ mod tests {
         assert_eq!((accepted["status"].as_str(), accepted["accepted_until"].as_str()), (Some("accepted"), Some(later.as_str())));
         // The list says until when, and the audit log too
         let listed = server.call_tool("list_watchlist", &json!({ "org": "acme", "project": "infra" })).unwrap();
-        assert_eq!(listed["entries"][0]["entry"]["accepted_until"], later);
+        assert_eq!(listed["entries"][0]["accepted_until"], later);
         let events = db.lifecycle_events(alice, Some(project)).unwrap();
         assert_eq!(events.last().unwrap().comment, Some(format!("isolated (until {later})")));
         // Accepted again without a day: it holds until decided otherwise
         let kept = decide(json!({ "status": "accepted", "comment": "no fix planned" })).unwrap();
         assert!(kept.get("accepted_until").is_none());
         let listed = server.call_tool("list_watchlist", &json!({ "org": "acme", "project": "infra" })).unwrap();
-        assert!(listed["entries"][0]["entry"].get("accepted_until").is_none());
+        assert!(listed["entries"][0].get("accepted_until").is_none());
     }
 
     #[test]
@@ -1461,13 +1496,24 @@ mod tests {
         let listed = run(&alice_mcp, "list_watchlist", scope.clone()).unwrap();
         assert_eq!((listed["total"].as_u64(), listed["entries"].as_array().unwrap().len()), (Some(1), 1));
         // The owner of a project is an organization, and is named as one
-        assert!(listed["entries"][0]["organization"] == "acme" && listed["entries"][0].get("username").is_none());
-        assert_eq!(listed["entries"][0]["cve_description"], "Flaw in widget");
+        assert!(listed["entries"][0]["org"] == "acme" && listed["entries"][0].get("username").is_none());
+        // By default an entry is one short line: no description, no internal identifier, nothing empty
+        let compact = listed["entries"][0].as_object().unwrap();
+        let mut keys: Vec<&str> = compact.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["application", "cve_id", "detected", "org", "project", "resolved_in_days", "status", "version", "version_unknown"], "{compact:?}");
+        assert!(listed["entries"][0].to_string().len() < 300);
+        // `detail: full` gives everything, with the start of the description
+        let full_scope = with(json!({ "detail": "full" }));
+        let full = run(&alice_mcp, "list_watchlist", full_scope.clone()).unwrap();
+        assert_eq!(full["entries"][0]["cve_description"], "Flaw in widget");
+        assert_eq!(full["entries"][0]["entry"]["cve_id"], listed["entries"][0]["cve_id"]);
+        assert!(run(&alice_mcp, "list_watchlist", with(json!({ "detail": "everything" }))).is_err());
         let past = run(&alice_mcp, "list_watchlist", with(json!({ "offset": 1 }))).unwrap();
         assert_eq!((past["total"].as_u64(), past["entries"].as_array().unwrap().len()), (Some(1), 0));
         assert_eq!(run(&alice_mcp, "list_watchlist", with(json!({ "application": "nothing" }))).unwrap()["total"], 0);
         // The name of an application is matched whatever its case
-        let app_name = listed["entries"][0]["app_name"].as_str().unwrap().to_uppercase();
+        let app_name = listed["entries"][0]["application"].as_str().unwrap().to_uppercase();
         assert_eq!(run(&alice_mcp, "list_watchlist", with(json!({ "application": app_name }))).unwrap()["total"], 1);
         // A page out of bounds is refused, on both tools; the largest one is not
         for tool in ["list_watchlist", "get_audit_log"] {
@@ -1480,11 +1526,11 @@ mod tests {
         // A long description is cut in the list, on a character and not inside one; get_cve keeps it whole
         let long = "é".repeat(DESCRIPTION_CHARS + 50);
         db.conn().execute("UPDATE cves SET description = ?1 WHERE cve_id = 'CVE-2024-6000'", [&long]).unwrap();
-        let cut = run(&alice_mcp, "list_watchlist", scope.clone()).unwrap()["entries"][0]["cve_description"].as_str().unwrap().to_string();
+        let cut = run(&alice_mcp, "list_watchlist", full_scope.clone()).unwrap()["entries"][0]["cve_description"].as_str().unwrap().to_string();
         assert_eq!(cut, format!("{}…", "é".repeat(DESCRIPTION_CHARS)));
         let exact = "é".repeat(DESCRIPTION_CHARS);
         db.conn().execute("UPDATE cves SET description = ?1 WHERE cve_id = 'CVE-2024-6000'", [&exact]).unwrap();
-        assert_eq!(run(&alice_mcp, "list_watchlist", scope.clone()).unwrap()["entries"][0]["cve_description"], exact);
+        assert_eq!(run(&alice_mcp, "list_watchlist", full_scope.clone()).unwrap()["entries"][0]["cve_description"], exact);
         // An application brought by an inventory source says so
         db.conn().execute("UPDATE applications SET grp = 'servers'", []).unwrap();
         let brought = run(&alice_mcp, "list_applications", scope.clone()).unwrap();
@@ -1632,7 +1678,7 @@ mod tests {
         // Only the overdue ones, in one project or in all of them
         for scope in [json!({ "org": "acme", "project": "infra", "overdue": true }), json!({ "overdue": true })] {
             let overdue = run("list_watchlist", scope);
-            assert_eq!((overdue["total"].as_i64(), overdue["entries"][0]["entry"]["cve_id"].as_str()), (Some(1), Some("CVE-2024-6001")));
+            assert_eq!((overdue["total"].as_i64(), overdue["entries"][0]["cve_id"].as_str()), (Some(1), Some("CVE-2024-6001")));
         }
         // The delays of the organization apply
         db.set_org_delay_override(org, &crate::deadlines::DelayOverride { critical: Some(30), ..Default::default() }, &Actor::system("test")).unwrap();

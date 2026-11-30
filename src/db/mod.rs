@@ -248,6 +248,39 @@ fn register_functions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A duration as the log says it: "0.4 s", "36.2 s", "3 min 05 s"
+fn elapsed(since: std::time::Instant) -> String {
+    let seconds = since.elapsed().as_secs_f64();
+    if seconds < 60.0 {
+        format!("{seconds:.1} s")
+    } else {
+        format!("{} min {:02} s", seconds as u64 / 60, seconds as u64 % 60)
+    }
+}
+
+/// One step of a schema upgrade, timed: when it is left with the version
+/// reached, the log says so and how long it took. A step that fails says
+/// nothing here; its error does.
+struct UpgradeStep<'a> {
+    db: &'a Database,
+    version: i32,
+    started: std::time::Instant,
+}
+
+impl<'a> UpgradeStep<'a> {
+    fn begin(db: &'a Database, version: i32) -> Self {
+        Self { db, version, started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for UpgradeStep<'_> {
+    fn drop(&mut self) {
+        if self.db.schema_version().is_ok_and(|v| v >= self.version as i64) {
+            tracing::info!("Database schema at v{} after {}", self.version, elapsed(self.started));
+        }
+    }
+}
+
 impl Database {
     /// Get a reference to the underlying connection (for watchlist module)
     pub fn conn(&self) -> &Connection {
@@ -365,7 +398,21 @@ impl Database {
     }
 
     /// Vérifie et met à jour le schéma si nécessaire
+    /// Brings the schema to the current version. Each step says when it
+    /// begins and, once the version is reached, how long it took; a last line
+    /// says the upgrade is over, so that the log tells a migration still
+    /// running from one that is done.
     fn ensure_schema_updated(&self) -> Result<()> {
+        let (before, started) = (self.schema_version().unwrap_or(1), std::time::Instant::now());
+        self.run_schema_upgrades()?;
+        let after = self.schema_version().unwrap_or(before);
+        if after != before {
+            tracing::info!("Database schema upgraded from v{before} to v{after} in {}: the database is ready", elapsed(started));
+        }
+        Ok(())
+    }
+
+    fn run_schema_upgrades(&self) -> Result<()> {
         // Get current schema version
         let schema_version: i32 = self.conn.query_row(
             "SELECT COALESCE(CAST(value AS INTEGER), 1) FROM metadata WHERE key = 'schema_version'",
@@ -376,6 +423,7 @@ impl Database {
         // Migration v1 -> v2: affected_products_normalized table
         if schema_version < 2 {
             tracing::info!("Upgrading database schema to v2");
+            let _step = UpgradeStep::begin(self, 2);
             self.conn.execute_batch(r#"
                 CREATE TABLE IF NOT EXISTS affected_products_normalized (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -398,6 +446,7 @@ impl Database {
         // Migration v2 -> v3: enrichment columns + affected_packages table
         if schema_version < 3 {
             tracing::info!("Upgrading database schema to v3 (enrichment fields)");
+            let _step = UpgradeStep::begin(self, 3);
             self.conn.execute_batch(r#"
                 ALTER TABLE cves ADD COLUMN exploit_public INTEGER DEFAULT 0;
                 ALTER TABLE cves ADD COLUMN exploit_urls TEXT DEFAULT '[]';
@@ -430,6 +479,7 @@ impl Database {
         // Migration v3 -> v4: watchlist tables
         if schema_version < 4 {
             tracing::info!("Upgrading database schema to v4 (watchlist tables)");
+            let _step = UpgradeStep::begin(self, 4);
             self.conn.execute_batch(r#"
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -510,6 +560,7 @@ impl Database {
         // Migration v4 -> v5: SSVC columns (Vulnrichment)
         if schema_version < 5 {
             tracing::info!("Upgrading database schema to v5 (SSVC columns)");
+            let _step = UpgradeStep::begin(self, 5);
             self.conn.execute_batch(r#"
                 ALTER TABLE cves ADD COLUMN ssvc_exploitation TEXT;
                 ALTER TABLE cves ADD COLUMN ssvc_automatable TEXT;
@@ -527,96 +578,112 @@ impl Database {
         // Migration v5 -> v6: web platform (accounts, organizations, change tracking)
         if schema_version < 6 {
             tracing::info!("Upgrading database schema to v6 (web platform)");
+            let _step = UpgradeStep::begin(self, 6);
             self.migrate_platform()?;
         }
 
         // Migration v6 -> v7: roles (owner/editor/viewer), account status, SSO
         if schema_version < 7 {
             tracing::info!("Upgrading database schema to v7 (roles, SSO)");
+            let _step = UpgradeStep::begin(self, 7);
             self.migrate_access()?;
         }
 
         // Migration v7 -> v8: watchlist lifecycle (accepted status, event log)
         if schema_version < 8 {
             tracing::info!("Upgrading database schema to v8 (watchlist lifecycle)");
+            let _step = UpgradeStep::begin(self, 8);
             self.migrate_lifecycle()?;
         }
 
         // Migration v8 -> v9: SSO providers managed from the UI
         if schema_version < 9 {
             tracing::info!("Upgrading database schema to v9 (SSO providers)");
+            let _step = UpgradeStep::begin(self, 9);
             self.migrate_sso()?;
         }
 
         // Migration v9 -> v10: decision history outlives deleted projects
         if schema_version < 10 {
             tracing::info!("Upgrading database schema to v10 (durable history)");
+            let _step = UpgradeStep::begin(self, 10);
             self.migrate_history()?;
         }
 
         // Migration v10 -> v11: ntfy notification type
         if schema_version < 11 {
             tracing::info!("Upgrading database schema to v11 (ntfy notifications)");
+            let _step = UpgradeStep::begin(self, 11);
             self.migrate_notifications()?;
         }
 
         // Migration v11 -> v12: rights at instance, organization and project level
         if schema_version < 12 {
             tracing::info!("Upgrading database schema to v12 (three levels of rights)");
+            let _step = UpgradeStep::begin(self, 12);
             self.migrate_roles()?;
         }
 
         // Migration v12 -> v13: notification destinations
         if schema_version < 13 {
             tracing::info!("Upgrading database schema to v13 (notification destinations)");
+            let _step = UpgradeStep::begin(self, 13);
             self.migrate_destinations()?;
         }
 
         // Migration v13 -> v14: scoped identity (SSO per scope, SCIM)
         if schema_version < 14 {
             tracing::info!("Upgrading database schema to v14 (scoped identity, SCIM)");
+            let _step = UpgradeStep::begin(self, 14);
             self.migrate_provisioning()?;
         }
 
         // Migration v14 -> v15: inventory sources and discovered components
         if schema_version < 15 {
             tracing::info!("Upgrading database schema to v15 (inventory)");
+            let _step = UpgradeStep::begin(self, 15);
             self.migrate_inventory()?;
         }
 
         // Migration v15 -> v16: distribution advisories, groups of inventory sources
         if schema_version < 16 {
             tracing::info!("Upgrading database schema to v16 (distribution packages, groups)");
+            let _step = UpgradeStep::begin(self, 16);
             self.migrate_distro()?;
         }
 
         // Migration v16 -> v17: second factors
         if schema_version < 17 {
             tracing::info!("Upgrading database schema to v17 (second factors)");
+            let _step = UpgradeStep::begin(self, 17);
             self.migrate_mfa()?;
         }
 
         // Migration v17 -> v18: trail of account security events
         if schema_version < 18 {
             tracing::info!("Upgrading database schema to v18 (security events)");
+            let _step = UpgradeStep::begin(self, 18);
             self.migrate_security()?;
         }
 
         // Migration v18 -> v19: sign-in with a passkey alone
         if schema_version < 19 {
             tracing::info!("Upgrading database schema to v19 (passkey sign-in)");
+            let _step = UpgradeStep::begin(self, 19);
             self.migrate_passkey_login()?;
         }
 
         // Migration v19 -> v20: an organization's second-factor requirement closes that organization only
         if schema_version < 20 {
             tracing::info!("Upgrading database schema to v20 (access views, admin-disabled accounts)");
+            let _step = UpgradeStep::begin(self, 20);
             self.migrate_access_v20()?;
         }
 
         // Migration v20 -> v21: secrets encrypted at rest
         if schema_version < 21 {
             tracing::info!("Upgrading database schema to v21 (secrets encrypted at rest)");
+            let _step = UpgradeStep::begin(self, 21);
             if self.migrate_seal_secrets()? > 0 {
                 // The values just replaced are still in freed pages and in the journal:
                 // rewrite the file so that a copy taken from now on does not hold them
@@ -628,84 +695,98 @@ impl Database {
         // Migration v21 -> v22: chained logs
         if schema_version < 22 {
             tracing::info!("Upgrading database schema to v22 (chained logs)");
+            let _step = UpgradeStep::begin(self, 22);
             self.migrate_trail()?;
         }
 
         // Migration v22 -> v23: each bound of a version range is included or not
         if schema_version < 23 {
             tracing::info!("Upgrading database schema to v23 (inclusive and exclusive version bounds)");
+            let _step = UpgradeStep::begin(self, 23);
             self.migrate_bounds()?;
         }
 
         // Migration v23 -> v24: entries kept without a version from the sources
         if schema_version < 24 {
             tracing::info!("Upgrading database schema to v24 (entries whose version no source gives)");
+            let _step = UpgradeStep::begin(self, 24);
             self.migrate_version_unknown()?;
         }
 
         // Migration v24 -> v25: advisories of package ecosystems kept one by one
         if schema_version < 25 {
             tracing::info!("Upgrading database schema to v25 (package advisories kept one by one)");
+            let _step = UpgradeStep::begin(self, 25);
             self.migrate_osv_advisories()?;
         }
 
         // Migration v25 -> v26: how many CVEs a run read again and found as they were
         if schema_version < 26 {
             tracing::info!("Upgrading database schema to v26 (unchanged CVEs counted apart)");
+            let _step = UpgradeStep::begin(self, 26);
             self.migrate_sync_unchanged()?;
         }
 
         // Migration v26 -> v27: a destination receives by its scope, and holds what it sends
         if schema_version < 27 {
             tracing::info!("Upgrading database schema to v27 (destinations receive by their scope; the per-project rules are gone)");
+            let _step = UpgradeStep::begin(self, 27);
             self.migrate_destination_settings()?;
         }
 
         // Migration v27 -> v28: browser notifications are removed
         if schema_version < 28 {
             tracing::info!("Upgrading database schema to v28 (browser notifications removed)");
+            let _step = UpgradeStep::begin(self, 28);
             self.migrate_remove_browser_notifications()?;
         }
 
         // Migration v28 -> v29: remediation delays an organization replaces
         if schema_version < 29 {
             tracing::info!("Upgrading database schema to v29 (remediation deadlines)");
+            let _step = UpgradeStep::begin(self, 29);
             self.migrate_deadlines()?;
         }
 
         // Migration -> v30: a member is invited, and accepts
         if schema_version < 30 {
             tracing::info!("Upgrading database schema to v30 (invitations)");
+            let _step = UpgradeStep::begin(self, 30);
             self.migrate_invitations()?;
         }
 
         // Migration -> v31: the executive role, which reads the figures and nothing else
         if schema_version < 31 {
             tracing::info!("Upgrading database schema to v31 (executive role)");
+            let _step = UpgradeStep::begin(self, 31);
             self.migrate_executive()?;
         }
 
         // Migration -> v32: the new CVEs of tracked applications are an event destinations send
         if schema_version < 32 {
             tracing::info!("Upgrading database schema to v32 (notification of tracked applications)");
+            let _step = UpgradeStep::begin(self, 32);
             self.migrate_tracked_event()?;
         }
 
         // Migration -> v33: a risk may be accepted until a day
         if schema_version < 33 {
             tracing::info!("Upgrading database schema to v33 (expiry of accepted risks)");
+            let _step = UpgradeStep::begin(self, 33);
             self.migrate_acceptance_expiry()?;
         }
 
         // Migration -> v34: stored keys and indexes for what every synchronization matches
         if schema_version < 34 {
             tracing::info!("Upgrading database schema to v34 (indexed product keys; a large database takes a moment)");
+            let _step = UpgradeStep::begin(self, 34);
             self.migrate_match_keys()?;
         }
 
         // Migration -> v35: the deadlines are an event destinations send, once a day
         if schema_version < 35 {
             tracing::info!("Upgrading database schema to v35 (daily digest of the deadlines)");
+            let _step = UpgradeStep::begin(self, 35);
             self.migrate_overdue_digest()?;
         }
 
