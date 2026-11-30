@@ -5,6 +5,18 @@ before 1.0, a minor version may change behaviour.
 
 ## Unreleased
 
+### Added
+
+- **Deadlines are notified** (#127). A new event type, *Deadline passed or close*: once a day
+  (from 07:00 UTC) a destination receives **one message** listing every entry to review that
+  is past its remediation deadline and those due within 3 days, in all the projects it
+  covers, a heading per project — never one message per application or per project. It
+  comes every day for as long as something is late or close, and not at all otherwise; what
+  is already overdue at the upgrade is in the first one. The minimum CVSS of the destination
+  applies; a webhook receives `"event": "overdue"`. Destinations that send the new CVEs of
+  tracked applications get the event checked by the upgrade (schema v35); the others are
+  left as they are.
+
 ### Changed
 
 - **Administration actions on an account are separate** (#132). 0.3.5 made a password reset

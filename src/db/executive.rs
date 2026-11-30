@@ -482,7 +482,7 @@ INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '30');
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         // Rows, identifiers, indexes, triggers and the next identifiers are what they were
         assert_eq!(snapshot(&db), before);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
@@ -520,7 +520,7 @@ INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '30');
         let after = snapshot(&db);
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         assert_eq!(snapshot(&db), after);
     }
 

@@ -632,7 +632,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         let settings = |id: i64| {
             let d = db.get_destination(id).unwrap().unwrap();
             (d.events, d.min_cvss, d.enabled)
@@ -641,9 +641,9 @@ mod tests {
         assert_eq!(settings(ops), (all_events(), None, true));
         assert_eq!(settings(team), (all_events(), None, true));
         assert!(db.get_destination(ops).unwrap().unwrap().system_events);
-        // A destination of a project keeps exactly what its rule said (v32 and v33 then add the
-        // new CVEs of tracked applications and the expiring acceptances to one that sends new CVEs)
-        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string(), "tracked".to_string(), "acceptance".to_string()], Some(7.0), false));
+        // A destination of a project keeps exactly what its rule said (v32, v33 and v35 then add the
+        // new CVEs of tracked applications, the expiring acceptances and the deadlines to one that sends new CVEs)
+        assert_eq!(settings(phone), (vec!["created".to_string(), "kev".to_string(), "tracked".to_string(), "acceptance".to_string(), "overdue".to_string()], Some(7.0), false));
         assert_eq!(settings(everything), (all_events(), None, true));
         // One that no rule used sent nothing, and still sends nothing
         assert_eq!(settings(unused), (vec![], None, true));
@@ -656,7 +656,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev", "tracked", "acceptance"]);
+        assert_eq!(db.get_destination(phone).unwrap().unwrap().events, ["created", "kev", "tracked", "acceptance", "overdue"]);
     }
 
     /// A version 27 database, as one that used browser notifications was
@@ -679,7 +679,7 @@ mod tests {
                      min_cvss REAL,
                      enabled INTEGER NOT NULL DEFAULT 1
                  );
-                 INSERT INTO destinations SELECT * FROM destinations_new;
+                 INSERT INTO destinations SELECT id, scope, scope_id, name, kind, config, system_events, created_at, events, min_cvss, enabled FROM destinations_new;
                  DROP TABLE destinations_new;
                  CREATE INDEX idx_destinations_scope ON destinations(scope, scope_id);
                  CREATE TRIGGER destinations_project_deleted AFTER DELETE ON projects BEGIN
@@ -753,7 +753,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         // The browser destinations are gone, of the instance and of the project alike
         assert!(db.get_destination(instance_browsers).unwrap().is_none() && db.get_destination(project_browsers).unwrap().is_none());
@@ -788,7 +788,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 34);
+        assert_eq!(db.schema_version().unwrap(), 35);
         assert_eq!(db.list_all_destinations().unwrap().len(), 2);
     }
 }
