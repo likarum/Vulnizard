@@ -229,6 +229,7 @@ impl Database {
     }
 
     /// Whether the stored audit of an organization still chains from its first entry
+    #[cfg(test)]
     pub fn check_audit_log(&self, org_id: i64) -> Result<ChainCheck> {
         self.seal_audit_events()?;
         let mut stmt = self

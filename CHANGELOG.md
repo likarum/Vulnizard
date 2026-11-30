@@ -3,7 +3,37 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
-## Unreleased
+## 0.3.7
+
+### Upgrade notes
+
+- **Schema v37.** v36 adds two columns and an index to the audit events (a moment on a large
+  history); v37 re-hashes the stored recovery codes. The log now says when each step ends and
+  how long it took, and when the upgrade is over (#130).
+- **Audit exports written by 0.3.7 are checked with 0.3.7**: an event may carry two new
+  fields, hashed in the chain where they are set. Events written before verify as they did,
+  and so do earlier exports.
+- **SMTP on port 25 with a username and a password now requires TLS** (STARTTLS). A relay that
+  does not offer it stops receiving until the port or the credentials are changed.
+- `list_watchlist` (MCP) answers short entries by default; `detail: full` gives the former ones.
+
+### Added
+
+- **An entry found again keeps its deadline** (#124). When an application is removed — or
+  left out of an inventory — and added again, a CVE that was still to review is not a new
+  detection: the entry keeps the day it was first detected, so a late entry stays late. The
+  audit record says so (`since`). What had been decided comes back as a new detection.
+- **The end of an acceptance is a field of the audit record** (`until`), signed with the rest
+  (#124). It was text appended to the justification, where a typed "(until …)" could not be
+  told from it. The pages show it as before.
+- **Limits of accounts and organizations** (#124), set in *Admin → Notifications → Delivery*
+  with those of a project: organizations an account may own (20), projects an organization
+  may hold (200), API tokens an account may hold (20).
+- **Changes of the remediation delays are listed on the page of the organization** (#124):
+  when, what, by whom — its own and those of the instance, which apply to it too.
+- An invitation says when the organization **requires two-step sign-in** (#124).
+- An account confined to the figures (executive) can **leave** an organization, from its
+  settings (#124).
 
 ### Changed
 
@@ -17,6 +47,28 @@ before 1.0, a minor version may change behaviour.
   line with the organization and project menus, they go with the CVE database behind a
   three-line button and unroll as one vertical menu over the page. The two menus stay in
   place. Without JavaScript nothing folds: the menu takes the lines it needs.
+
+- **The setup page stays open until an administrator can sign in** (#124). With single
+  sign-on declared in the configuration file, a first account created by the provider used to
+  close the setup with nobody to administer the instance; the setup code still protects it.
+- **Recovery codes are stored under a keyed hash** (#124): the table alone no longer allows
+  them to be searched for. The codes already given keep working.
+- **Setting up an authenticator**: the key shown waits ten minutes for its first code (#124).
+- **Second step of the sign-in**: an attempt is counted before the answer is looked at, so
+  answers sent together cannot exceed the limit (#124).
+- The default role of an SSO provider of the instance is no longer given to an account that
+  already holds a right through a provisioned group (#124).
+- Bulk monitoring of inventory components counts as one of the few scans people may run at
+  once; the last use of a token is written at most once a minute (#124).
+- **Log exports are written while the log is read** (#129): what the server holds is the
+  text of the export, no longer the whole log as values beside it. The JSON has one entry
+  per line.
+- **The integrity of the audit on the page of an organization** is checked from where the
+  last check stopped, and from the first entry again every ten minutes (#129): the page no
+  longer reads the whole history each time.
+- `list_watchlist` (MCP) is compact by default (#131): about 250 characters an entry instead
+  of 650, without the description nor the internal identifiers.
+- The actions of the CI are pinned to a commit (#124).
 
 ## 0.3.6
 

@@ -11,7 +11,8 @@ docker compose up -d                                              # or: docker b
 docker compose exec vulnizard vulnizard setup-code                # code asked by the setup page
 ```
 
-The first visit shows a setup page that creates the administrator; it asks for that code, which
+The first visit shows a setup page that creates the administrator (it stays there for as long
+as no administrator can sign in, whatever accounts single sign-on created); it asks for that code, which
 changes at every start of the server while no account exists and
 is also in `docker compose logs vulnizard`. For an unattended deployment,
 `vulnizard user create admin --admin --password-stdin` creates the administrator instead and the

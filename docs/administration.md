@@ -174,7 +174,11 @@ Accounts that sign in with a password can add a second step (*Settings → Two-s
   own** from the login page, without username or password: it requires the device and its PIN or
   biometrics, so it counts for both steps. Old security keys that cannot store accounts only serve
   as second step;
-- ten single-use **recovery codes**, given with the first factor and renewable.
+- ten single-use **recovery codes**, given with the first factor and renewable. They are stored
+  under a hash keyed with the key of the instance.
+
+Setting up an authenticator app asks for the password, and the key shown waits ten minutes for
+its first code: after that the setup starts again.
 
 It can be **required**:
 
