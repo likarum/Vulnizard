@@ -17,6 +17,10 @@ before 1.0, a minor version may change behaviour.
   remove-authenticator`, `remove-passkeys`, `reset`, `suspend`, `resume`; `user passwd`
   resets the password only again. "Disable" is now called "Suspend": accounts are never
   deleted.
+- **The limits of a project are settings of the instance** (#133): how many notification
+  destinations it may own and how many subscriptions it may hold (20 and 500 unless changed)
+  are set in *Admin → Notifications → Delivery*. A change is written to the security log;
+  what a project already holds beyond a lowered limit stays.
 - `vulnizard log verify` requires `--key` (#134): an export carries its own key, so without
   the fingerprint shown by the instance nothing says who signed it. 0.3.5 answered with
   status 2 in that case; the command no longer runs without it.

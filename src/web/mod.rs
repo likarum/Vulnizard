@@ -5966,12 +5966,23 @@ mod tests {
             let admin = &admin;
             async move { app.post(&format!("/orgs/acme/projects/{project}/destinations"), Some(admin), &body).await.status }
         };
-        // Each destination is one more send at every event of the project: twenty, no more
-        for n in 0..crate::db::MAX_PROJECT_DESTINATIONS {
+        // Each destination is one more send at every event of the project: the instance sets
+        // how many a project may own, and an administrator changes it
+        assert_eq!(db.project_limits().unwrap().destinations, 20);
+        let delivery = app.get("/admin/notifications?tab=delivery", Some(&admin)).await.body;
+        assert!(delivery.contains("name=\"max_destinations\"") && delivery.contains("value=\"20\"") && delivery.contains("value=\"500\""));
+        let saved = app.post("/admin/notifications/delivery", Some(&admin), "max_destinations=3&max_subscriptions=40").await;
+        assert_eq!(saved.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.project_limits().unwrap(), crate::db::ProjectLimits { destinations: 3, subscriptions: 40 });
+        for refused in ["max_destinations=0&max_subscriptions=40", "max_destinations=x&max_subscriptions=40", "max_destinations=3&max_subscriptions=999999"] {
+            assert_eq!(app.post("/admin/notifications/delivery", Some(&admin), refused).await.status, StatusCode::BAD_REQUEST, "{refused}");
+        }
+        let limit = db.project_limits().unwrap().destinations;
+        for n in 0..limit {
             assert_eq!(create("infra", n).await, StatusCode::SEE_OTHER, "{n}");
         }
         assert_eq!(create("infra", 99).await, StatusCode::BAD_REQUEST);
-        assert_eq!(db.list_project_destinations(infra).unwrap().len(), crate::db::MAX_PROJECT_DESTINATIONS);
+        assert_eq!(db.list_project_destinations(infra).unwrap().len(), limit);
         // The count is that of the project: another one has its own
         assert_eq!(create("web", 0).await, StatusCode::SEE_OTHER);
     }
