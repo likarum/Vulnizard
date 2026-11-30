@@ -150,11 +150,26 @@ pub struct LifecycleEvent {
     /// The project no longer exists
     pub project_deleted: bool,
     pub comment: Option<String>,
+    /// Last day the accepted risk holds, for an acceptance that has an end
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// First detection, for an entry found again after its application was removed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
     pub cvss: Option<f64>,
     pub kev: bool,
 }
 
 impl LifecycleEvent {
+    /// The justification as it is shown: what was typed, and until when the risk is accepted
+    pub fn justification(&self) -> String {
+        match (self.comment.as_deref(), self.until.as_deref()) {
+            (Some(why), Some(day)) => format!("{why} (until {day})"),
+            (None, Some(day)) => format!("until {day}"),
+            (why, None) => why.unwrap_or("").to_string(),
+        }
+    }
+
     pub fn day(&self) -> &str {
         self.at.get(..10).unwrap_or(&self.at)
     }
@@ -214,17 +229,35 @@ impl Database {
         actor: &Actor,
         comment: Option<&str>,
     ) -> Result<()> {
+        self.log_event_with(entry_id, kind, status, previous, actor, comment, None, None)
+    }
+
+    /// Same, with the fields only some events carry: `until`, the last day an
+    /// accepted risk holds; `since`, the first detection an entry found again
+    /// keeps its deadline from
+    #[allow(clippy::too_many_arguments)]
+    fn log_event_with(
+        &self,
+        entry_id: i64,
+        kind: &str,
+        status: Option<&str>,
+        previous: Option<&str>,
+        actor: &Actor,
+        comment: Option<&str>,
+        until: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<()> {
         self.conn().execute(
             "INSERT INTO watchlist_events
                 (organization_id, project_id, project_name, entry_id, cve_id, app_name, app_version, at, kind,
-                 status, previous, user_id, actor, comment)
+                 status, previous, user_id, actor, comment, until, since)
              SELECT p.organization_id, p.id, p.name, w.id, w.cve_id, a.name, a.version, datetime('now'), ?2, ?3, ?4,
-                    ?5, ?6, ?7
+                    ?5, ?6, ?7, ?8, ?9
              FROM watchlist_entries w
              JOIN applications a ON a.id = w.app_id
              JOIN projects p ON p.id = a.project_id
              WHERE w.id = ?1 AND p.organization_id IS NOT NULL",
-            params![entry_id, kind, status, previous, actor.user_id, actor.name, comment],
+            params![entry_id, kind, status, previous, actor.user_id, actor.name, comment, until, since],
         )?;
         // Linked to the previous event of the organization at once. Detections come by
         // the thousand during a scan: the scan links them all when it ends.
@@ -235,8 +268,49 @@ impl Database {
     }
 
     /// Records the detection of a new entry (called by the scan)
+    ///
+    /// An entry found again — its application was removed, or left out of an
+    /// inventory, while the entry was still to review, and is back — is not a
+    /// new one: it keeps the day it was first detected, in the entry and in
+    /// the record (`since`), so that removing an application and adding it
+    /// again does not give a late entry a new deadline.
     pub(super) fn log_detected(&self, entry_id: i64) -> Result<()> {
-        self.log_event(entry_id, "detected", Some("untreated"), None, &Actor::system("system"), None)
+        let since = self.first_detection_of_returning(entry_id)?;
+        if let Some(since) = &since {
+            self.conn().execute("UPDATE watchlist_entries SET created_at = ?2 WHERE id = ?1", params![entry_id, since])?;
+        }
+        self.log_event_with(entry_id, "detected", Some("untreated"), None, &Actor::system("system"), None, None, since.as_deref())
+    }
+
+    /// When the CVE of a new entry was last seen on an application of that
+    /// name in the project, removed while still to review: when it was first
+    /// detected then
+    fn first_detection_of_returning(&self, entry_id: i64) -> Result<Option<String>> {
+        let last: Option<(i64, String, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT e.entry_id, e.kind, e.previous
+                 FROM watchlist_entries w
+                 JOIN applications a ON a.id = w.app_id
+                 JOIN watchlist_events e ON e.cve_id = w.cve_id AND e.project_id = a.project_id
+                 WHERE w.id = ?1 AND e.app_name = a.name AND e.entry_id != w.id
+                 ORDER BY e.id DESC LIMIT 1",
+                params![entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((earlier, kind, previous)) = last else { return Ok(None) };
+        if kind != "removed" || previous.as_deref() != Some("untreated") {
+            return Ok(None);
+        }
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT COALESCE(since, at) FROM watchlist_events WHERE entry_id = ?1 AND kind = 'detected' ORDER BY id LIMIT 1",
+                params![earlier],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Changes the status of an entry and records who did it and why.
@@ -288,13 +362,9 @@ impl Database {
              WHERE id = ?3",
             params![status.as_str(), comment, entry_id, until_day, reminded as i32],
         )?;
-        // The history says until when: the entry itself forgets it once decided otherwise
-        let logged = match (&until_day, comment) {
-            (Some(day), Some(why)) => Some(format!("{why} (until {day})")),
-            (Some(day), None) => Some(format!("until {day}")),
-            (None, why) => why.map(str::to_string),
-        };
-        self.log_event(entry_id, "status", Some(status.as_str()), Some(&current), actor, logged.as_deref())?;
+        // The record says until when, in a field of its own: the entry forgets it once
+        // decided otherwise, and a justification is only what was typed
+        self.log_event_with(entry_id, "status", Some(status.as_str()), Some(&current), actor, comment, until_day.as_deref(), None)?;
         tx.commit()?;
         Ok(true)
     }
@@ -578,7 +648,7 @@ static LARGE_HISTORIES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 const EVENT_SELECT: &str = "SELECT e.id, e.entry_id, o.name, e.project_name, e.cve_id, e.app_name, e.app_version, e.at, e.kind,
             e.status, e.previous, e.actor, e.comment, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0),
-            e.user_id IS NULL, NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = e.project_id)
+            e.user_id IS NULL, NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = e.project_id), e.until, e.since
      FROM watchlist_events e
      JOIN organizations o ON o.id = e.organization_id
      LEFT JOIN cves c ON c.cve_id = e.cve_id";
@@ -616,6 +686,8 @@ fn lifecycle_event(r: &rusqlite::Row) -> rusqlite::Result<LifecycleEvent> {
         kev: r.get::<_, i64>(14)? != 0,
         automatic: r.get(15)?,
         project_deleted: r.get(16)?,
+        until: r.get(17)?,
+        since: r.get(18)?,
     })
 }
 
@@ -1021,6 +1093,7 @@ mod tests {
         // The table was rebuilt in its v8 shape: the later migrations follow, as on a real upgrade
         db.migrate_version_unknown().unwrap();
         db.migrate_acceptance_expiry().unwrap();
+        db.migrate_record_fields().unwrap();
         let events = db.lifecycle_events(alice, Some(project)).unwrap();
         assert_eq!(events.iter().filter(|e| e.kind == "detected").count(), 2);
         let decision = events.iter().find(|e| e.kind == "status").unwrap();
@@ -1052,6 +1125,8 @@ mod tests {
             automatic: false,
             project_deleted: false,
             comment: None,
+            until: None,
+            since: None,
             cvss,
             kev: false,
         };

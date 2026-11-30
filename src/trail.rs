@@ -61,11 +61,28 @@ pub fn hashed_fields(log: &str) -> &'static [&'static str] {
     }
 }
 
+/// Fields of an entry that exist only where they mean something, hashed when
+/// set. Audit: `until`, the last day an accepted risk holds; `since`, the
+/// first detection an entry found again keeps its deadline from.
+pub fn optional_fields(log: &str) -> &'static [&'static str] {
+    match log {
+        SECURITY => &[],
+        _ => &["until", "since"],
+    }
+}
+
 /// Hash of an entry given the hash of the previous one (empty for the first):
 /// SHA-256 of the previous hash, a line feed, and the JSON array of the
 /// hashed fields in order, as serialized by `serde_json` (no spaces).
 pub fn link(log: &str, previous: &str, entry: &Value) -> String {
-    let fields: Vec<Value> = hashed_fields(log).iter().map(|f| entry.get(*f).cloned().unwrap_or(Value::Null)).collect();
+    let mut fields: Vec<Value> = hashed_fields(log).iter().map(|f| entry.get(*f).cloned().unwrap_or(Value::Null)).collect();
+    // A field added to the record since is hashed where it is set, with its name: the
+    // entries written before it existed, and those that do not carry it, hash as before
+    for name in optional_fields(log) {
+        if let Some(value) = entry.get(*name).filter(|v| !v.is_null()) {
+            fields.push(serde_json::json!([name, value]));
+        }
+    }
     let mut hasher = Sha256::new();
     hasher.update(previous.as_bytes());
     hasher.update(b"\n");
@@ -187,6 +204,7 @@ pub fn verify(export: &Export, expected_key: Option<&str>) -> Result<Verified, S
 /// hashes but is not the verifiable format: use the JSON export for that.
 pub fn to_csv(export: &Export) -> String {
     let mut columns: Vec<&str> = hashed_fields(&export.log).to_vec();
+    columns.extend(optional_fields(&export.log));
     columns.push("chain");
     let cell = |value: &Value| -> String {
         let text = match value {

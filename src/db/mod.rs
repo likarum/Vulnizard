@@ -20,6 +20,7 @@ mod osv;
 mod overdue;
 mod platform;
 mod provisioning;
+mod record;
 mod roles;
 mod setup;
 mod sso;
@@ -790,6 +791,13 @@ impl Database {
             self.migrate_overdue_digest()?;
         }
 
+        // Migration -> v36: the end of an acceptance and the first detection, as fields of the record
+        if schema_version < 36 {
+            tracing::info!("Upgrading database schema to v36 (fields of the audit record)");
+            let _step = UpgradeStep::begin(self, 36);
+            self.migrate_record_fields()?;
+        }
+
         // Check if normalized table needs to be populated
         let normalized_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM affected_products_normalized",
@@ -946,6 +954,7 @@ impl Database {
         self.migrate_acceptance_expiry()?;
         self.migrate_match_keys()?;
         self.migrate_overdue_digest()?;
+        self.migrate_record_fields()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1881,7 +1890,7 @@ mod tests {
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "35");
+        assert_eq!(version, "36");
     }
 
     #[test]

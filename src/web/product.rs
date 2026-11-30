@@ -1395,7 +1395,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                 i.event.project,
                 charts::status_label(&i.status),
                 i.event.actor,
-                i.event.comment.as_deref().unwrap_or("")
+                i.event.justification()
             )
         },
         |i, column| match column {
@@ -1528,7 +1528,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                             td { (status_badge(&item.status)) }
                             td.nowrap { (e.at) }
                             td { (actor_cell(e)) }
-                            td { (e.comment.as_deref().unwrap_or("")) }
+                            td { (e.justification()) }
                         }
                     }
                     @if state.is_empty() { tr { td colspan="8" .muted { "Nothing was tracked at that date." } } }
@@ -1593,7 +1593,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                 e.project,
                 e.actor,
                 charts::status_label(e.status.as_deref().unwrap_or("")),
-                e.comment.as_deref().unwrap_or("")
+                e.justification()
             )
         },
         |e, column| match column {
@@ -1662,7 +1662,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                             td.nowrap { (views::cvss_badge(e.cvss)) }
                             td { (e.app_name) " " span.muted { (e.app_version.as_deref().unwrap_or("")) } }
                             @if scope.all() { td { (project_cell(e)) } }
-                            td { (e.comment.as_deref().unwrap_or("")) }
+                            td { (e.justification()) }
                         }
                     }
                     @if decisions.is_empty() { tr { td colspan="8" .muted { "No decision of this kind yet." } } }

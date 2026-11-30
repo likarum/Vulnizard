@@ -175,7 +175,7 @@ impl Database {
         let policies = self.deadline_policies()?;
         let mut tally = Tally::new(today, period_days);
         let mut stmt = self.conn().prepare(&format!(
-            "SELECT o.name, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), first.at, said.status, said.at, g.removed
+            "SELECT o.name, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), COALESCE(first.since, first.at), said.status, said.at, g.removed
              FROM (
                  SELECT e.entry_id,
                         MIN(e.id) AS first_id,

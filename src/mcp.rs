@@ -770,7 +770,7 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                             let mut item = json!({
                                 "cve_id": i.event.cve_id, "application": i.event.app_name, "version": i.event.app_version,
                                 "project": i.event.project, "status": i.status, "since": i.event.at,
-                                "by": i.event.actor, "justification": i.event.comment, "cvss": i.event.cvss, "kev": i.event.kev,
+                                "by": i.event.actor, "justification": i.event.comment, "accepted_until": i.event.until, "cvss": i.event.cvss, "kev": i.event.kev,
                             });
                             // To review that day: when it was due, and how late it was then
                             if let Some(track) = tracks.get(&i.event.entry_id).filter(|_| i.status == "untreated") {
@@ -807,7 +807,7 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                             json!({
                                 "at": e.at, "event": e.kind, "by": e.actor, "automatic": e.automatic, "from": e.previous, "to": e.status,
                                 "cve_id": e.cve_id, "application": e.app_name, "version": e.app_version, "project": e.project,
-                                "project_deleted": e.project_deleted, "justification": e.comment,
+                                "project_deleted": e.project_deleted, "justification": e.comment, "accepted_until": e.until, "first_detected": e.since,
                             })
                         })
                         .collect();
@@ -1403,7 +1403,7 @@ mod tests {
         let listed = server.call_tool("list_watchlist", &json!({ "org": "acme", "project": "infra" })).unwrap();
         assert_eq!(listed["entries"][0]["accepted_until"], later);
         let events = db.lifecycle_events(alice, Some(project)).unwrap();
-        assert_eq!(events.last().unwrap().comment, Some(format!("isolated (until {later})")));
+        assert_eq!((events.last().unwrap().comment.as_deref(), events.last().unwrap().until.clone()), (Some("isolated"), Some(later.to_string())));
         // Accepted again without a day: it holds until decided otherwise
         let kept = decide(json!({ "status": "accepted", "comment": "no fix planned" })).unwrap();
         assert!(kept.get("accepted_until").is_none());

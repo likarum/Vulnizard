@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(state("CVE-2024-0004"), (CveStatus::Treated, None));
         // The history says until when, the note of the entry what was typed
         let events = db.lifecycle_events(alice, Some(infra)).unwrap();
-        let comment = |cve: &str| events.iter().rev().find(|e| e.cve_id == cve).and_then(|e| e.comment.clone());
+        let comment = |cve: &str| events.iter().rev().find(|e| e.cve_id == cve).map(|e| e.justification());
         assert_eq!(comment("CVE-2024-0001"), Some(format!("isolated network (until {})", in_days(60))));
         assert_eq!(comment("CVE-2024-0002").as_deref(), Some("no fix upstream"));
 
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn version_33_destinations_sending_new_cves_are_told_of_expiring_acceptances() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 35);
+        assert_eq!(db.schema_version().unwrap(), 36);
         let hook = json!({ "url": "https://example.org/h" });
         let with = |name: &str, events: &[&str]| {
             let id = db.create_destination("instance", None, name, "webhook", &hook, false).unwrap();

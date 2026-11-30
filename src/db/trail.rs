@@ -59,7 +59,7 @@ fn security_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 const SECURITY_COLUMNS: &str = "id, at, actor_id, actor, user_id, username, event, detail, chain";
 
 fn audit_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let mut entry = json!({
         "id": r.get::<_, i64>(0)?,
         "organization_id": r.get::<_, i64>(1)?,
         "project": r.get::<_, String>(2)?,
@@ -74,7 +74,14 @@ fn audit_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "actor": r.get::<_, String>(11)?,
         "comment": r.get::<_, Option<String>>(12)?,
         "chain": r.get::<_, Option<String>>(13)?,
-    }))
+    });
+    // Present only where set: an entry without them is what it was before they existed
+    for (name, column) in [("until", 14), ("since", 15)] {
+        if let Some(value) = r.get::<_, Option<String>>(column)? {
+            entry[name] = value.into();
+        }
+    }
+    Ok(entry)
 }
 
 const AUDIT_COLUMNS: &str =
@@ -111,6 +118,18 @@ impl Database {
         self.seal_security_events()?;
         self.seal_audit_events()?;
         Ok(())
+    }
+
+    /// The columns of an audit entry. While an older database is being
+    /// brought up to date, the fields added since (v36) are not there yet:
+    /// no event carries them.
+    fn audit_columns(&self) -> Result<String> {
+        let recent: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('watchlist_events') WHERE name = 'since')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(format!("{AUDIT_COLUMNS}, {}", if recent { "until, since" } else { "NULL, NULL" }))
     }
 
     /// True once the tables carry their chain column (false while an older
@@ -161,7 +180,7 @@ impl Database {
         let pending: Vec<Value> = {
             let mut stmt = self
                 .conn()
-                .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE chain IS NULL ORDER BY id"))?;
+                .prepare(&format!("SELECT {} FROM watchlist_events WHERE chain IS NULL ORDER BY id", self.audit_columns()?))?;
             let rows = stmt.query_map([], audit_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
@@ -200,7 +219,7 @@ impl Database {
         self.seal_audit_events()?;
         let mut stmt = self
             .conn()
-            .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id"))?;
+            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
         let rows = stmt.query_map(params![org_id], audit_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -218,7 +237,7 @@ impl Database {
         self.seal_audit_events()?;
         let mut stmt = self
             .conn()
-            .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id"))?;
+            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
         let rows = stmt.query_map(params![org_id], audit_entry)?;
         check(trail::AUDIT, rows)
     }
