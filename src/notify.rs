@@ -665,11 +665,6 @@ pub fn check_smtp_settings(config: &Config, host: &str, port: u16) -> Result<()>
 }
 
 fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> Result<()> {
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{Message, SmtpTransport, Transport};
-
-    use lettre::transport::smtp::client::{Tls, TlsParameters};
-
     let smtp = smtp_of(config, n)?;
     // A server chosen in a destination obeys the same rule as webhook targets;
     // the one of the configuration file is the operator's choice. The address
@@ -686,6 +681,20 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         .get("to")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("destination has no recipient"))?;
+    smtp_send(&smtp, pinned, to, subject, body)
+}
+
+/// A message of the instance to the address of an account (a password reset
+/// link), through the mail server of the configuration file
+pub fn send_account_mail(config: &Config, to: &str, subject: &str, body: &str) -> Result<()> {
+    let smtp = config.smtp.clone().ok_or_else(|| anyhow!("the instance has no mail server"))?;
+    smtp_send(&smtp, None, to, subject, body)
+}
+
+fn smtp_send(smtp: &crate::config::SmtpConfig, pinned: Option<IpAddr>, to: &str, subject: &str, body: &str) -> Result<()> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Tls, TlsParameters};
+    use lettre::{Message, SmtpTransport, Transport};
 
     let message = Message::builder()
         .from(smtp.from.parse().context("invalid sender address")?)

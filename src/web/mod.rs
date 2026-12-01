@@ -16,6 +16,7 @@ mod oidc;
 mod pages;
 mod product;
 mod projects;
+mod reset;
 mod scim;
 mod setup;
 mod views;
@@ -467,6 +468,10 @@ pub(crate) const CONFINED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/login"),
     ("GET", "/register"),
     ("POST", "/register"),
+    ("GET", "/forgot"),
+    ("POST", "/forgot"),
+    ("GET", "/reset/{token}"),
+    ("POST", "/reset/{token}"),
     ("GET", "/setup"),
     ("POST", "/setup"),
     ("GET", "/auth/oidc/{provider}/login"),
@@ -785,6 +790,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Accounts
         .route("/login", get(pages::login_form).post(pages::login))
         .route("/register", get(pages::register_form).post(pages::register))
+        .route("/forgot", get(reset::forgot_form).post(reset::forgot))
+        .route("/reset/{token}", get(reset::reset_form).post(reset::reset))
         .route("/setup", get(setup::form).post(setup::submit))
         .route("/logout", post(pages::logout))
         .route("/auth/oidc/{provider}/login", get(oidc::login))
@@ -3360,6 +3367,67 @@ mod tests {
         assert!(app.get("/login", None).await.body.contains(r#"name="password""#));
     }
 
+    /// #40: a password is reset with a link sent to the address of the account
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_is_reset_with_a_link_sent_by_mail() {
+        // Without a mail server the instance does not offer it
+        let plain = app(open_registration());
+        plain.register("root").await;
+        assert_eq!(plain.get("/forgot", None).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(plain.post("/forgot", None, "account=root").await.status, StatusCode::NOT_FOUND);
+        assert!(!plain.get("/login", None).await.body.contains("/forgot"));
+
+        let mut config = open_registration();
+        config.web.base_url = "http://localhost".into();
+        // Nothing listens there: the message is not sent, which the page must not show
+        config.smtp = Some(crate::config::SmtpConfig { host: "127.0.0.1".into(), port: 1, username: None, password: None, from: "vz@example.org".into() });
+        let app = app(config);
+        app.register("root").await;
+        let alice = app.register("alice").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        db.conn().execute("UPDATE users SET email = 'alice@example.org' WHERE username = 'alice'", []).unwrap();
+        let token = api_token(&app, &alice).await;
+        assert!(app.get("/login", None).await.body.contains(r#"href="/forgot""#));
+        assert_eq!(app.get("/forgot", None).await.status, StatusCode::OK);
+
+        // Asking answers the same for an account and for nobody; a link exists for the account only
+        let links = || -> i64 { db.conn().query_row("SELECT COUNT(*) FROM password_resets", [], |r| r.get(0)).unwrap() };
+        let unknown = app.post("/forgot", None, "account=nobody").await;
+        assert_eq!((unknown.status, links()), (StatusCode::OK, 0));
+        let known = app.post("/forgot", None, "account=alice%40example.org").await;
+        assert_eq!((known.status, links()), (StatusCode::OK, 1));
+        assert_eq!(unknown.body, known.body);
+        assert!(known.cookie.is_none());
+
+        // The link is only in the message: one is made here to follow it
+        let (link, hash) = auth::new_token();
+        assert!(db.start_password_reset("alice", &hash).unwrap().is_some());
+        let path = format!("/reset/{link}");
+        assert_eq!(app.get("/reset/not-a-link-anyone-was-sent", None).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.get(&path, None).await.status, StatusCode::OK);
+        let differ = app.post(&path, None, "password=a-new-long-password&confirm=another-long-password").await;
+        assert_eq!(differ.status, StatusCode::BAD_REQUEST);
+        let weak = app.post(&path, None, "password=short&confirm=short").await;
+        assert_eq!(weak.status, StatusCode::BAD_REQUEST);
+        // A refused password does not use the link
+        let done = app.post(&path, None, "password=a-new-long-password&confirm=a-new-long-password").await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+        assert!(done.cookie.is_none(), "a reset opens no session");
+
+        // The old password, the sessions and the tokens are gone; the link works once
+        assert_eq!(app.post("/login", None, "username=alice&password=a-long-password").await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(app.post("/login", None, "username=alice&password=a-new-long-password").await.status, StatusCode::SEE_OTHER);
+        assert_ne!(app.get("/settings", Some(&alice)).await.status, StatusCode::OK);
+        assert_eq!(app.api("/api/cve", Some(&format!("Bearer {token}"))).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(app.post(&path, None, "password=yet-another-long-password&confirm=yet-another-long-password").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(links(), 0, "every link of the account went with the one used");
+
+        // An instance that refuses passwords resets none
+        crate::settings::set_password_sign_in(&db, false).unwrap();
+        assert_eq!(app.get("/forgot", None).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post("/forgot", None, "account=alice").await.status, StatusCode::NOT_FOUND);
+    }
+
     /// #8: GitHub is OAuth 2.0 without an ID token; the identity is read from its API
     #[tokio::test(flavor = "multi_thread")]
     async fn github_signs_in_without_an_id_token() {
@@ -5751,7 +5819,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 129;
+    const CLASSIFIED_ROUTES: usize = 131;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

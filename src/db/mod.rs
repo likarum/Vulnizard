@@ -23,6 +23,7 @@ mod overdue;
 mod platform;
 mod provisioning;
 mod record;
+mod reset;
 mod roles;
 mod setup;
 mod sso;
@@ -47,6 +48,7 @@ pub use trail::*;
 pub use setup::SetupClosed;
 pub use platform::*;
 pub use provisioning::*;
+pub use reset::*;
 
 use crate::changes::{self, Snapshot};
 use crate::extraction;
@@ -265,7 +267,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -819,6 +821,12 @@ impl Database {
             self.migrate_sso_kinds()?;
         }
 
+        if schema_version < 39 {
+            tracing::info!("Upgrading database schema to v39 (password reset links)");
+            let _step = UpgradeStep::begin(self, 39);
+            self.migrate_password_resets()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -977,6 +985,7 @@ impl Database {
         self.migrate_record_fields()?;
         self.migrate_recovery_codes()?;
         self.migrate_sso_kinds()?;
+        self.migrate_password_resets()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

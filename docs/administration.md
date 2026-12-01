@@ -153,6 +153,16 @@ under its own name:
 
 After a compromise, "reset everything" is the one that puts out whoever held the account.
 
+**Password reset by e-mail.** With a mail server in the configuration file (`[smtp]`) and
+`web.base_url` set, the sign-in page offers *Forgot your password?*. The link goes to the address
+of the account, works once and for 30 minutes, and is kept as a hash. Asking answers the same
+whether an account matches or not, and one account is sent at most three links an hour. Using the
+link replaces the password, closes the sessions and revokes the API tokens of the account, and is
+written in the security log; it opens no session, so a second factor is still asked at the next
+sign-in. Nothing is sent to an account without an address, to a suspended account, to an account
+of a sign-on provider, or when the address is shared by several accounts: an administrator resets
+those (*Admin → Users*, or `vulnizard user passwd <name>`).
+
 **Unused accounts.** *Admin → Users* sets a number of months after which an account that was not
 used is suspended (0, the default: never). Used means a sign-in, a session still open, an API
 token used through the API or the MCP, or a change of the account by an administrator. Accounts of

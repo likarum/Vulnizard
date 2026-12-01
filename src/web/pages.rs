@@ -820,7 +820,7 @@ pub(super) fn auth_page(
     sso: &[(String, String)],
     passkeys: bool,
 ) -> Markup {
-    auth_page_with(title, error, register, show_register_link, sso, passkeys, true)
+    auth_page_with(title, error, register, show_register_link, sso, passkeys, true, false)
 }
 
 /// The sign-in page. Without `password`, the instance refuses passwords: the
@@ -834,6 +834,7 @@ pub(super) fn auth_page_with(
     sso: &[(String, String)],
     passkeys: bool,
     password: bool,
+    forgot: bool,
 ) -> Markup {
     page(
         title,
@@ -870,6 +871,9 @@ pub(super) fn auth_page_with(
                 @for (slug, name) in sso {
                     p { a.button href={ "/auth/oidc/" (enc(slug)) "/login" } { "Log in with " (name) } }
                 }
+            }
+            @if !register && password && forgot {
+                p { a href="/forgot" { "Forgot your password?" } }
             }
             @if !register && show_register_link {
                 p { "No account yet? " a href="/register" { "Register" } }
@@ -909,8 +913,10 @@ pub async fn login_form(State(st): St) -> ActionResult {
         if sso.is_empty() && st.db()?.setup_is_open()? {
             return Ok(Redirect::to("/setup").into_response());
         }
-        let password = crate::settings::password_sign_in(&st.db()?)?;
-        Ok(auth_page_with("Log in", None, false, password && registration_open(&st), &sso, super::mfa::passkeys_available(&st), password)
+        let db = st.db()?;
+        let password = crate::settings::password_sign_in(&db)?;
+        let forgot = super::reset::available(&st, &db)?;
+        Ok(auth_page_with("Log in", None, false, password && registration_open(&st), &sso, super::mfa::passkeys_available(&st), password, forgot)
             .into_response())
     })
 }
@@ -940,6 +946,7 @@ pub async fn login(
                     &super::oidc::login_buttons(&st),
                     super::mfa::passkeys_available(&st),
                     false,
+                    false,
                 ),
             )
                 .into_response());
@@ -959,7 +966,16 @@ pub async fn login(
             }
             None => Ok((
                 axum::http::StatusCode::UNAUTHORIZED,
-                auth_page("Log in", Some("Invalid username or password."), false, false, &super::oidc::login_buttons(&st), super::mfa::passkeys_available(&st)),
+                auth_page_with(
+                    "Log in",
+                    Some("Invalid username or password."),
+                    false,
+                    false,
+                    &super::oidc::login_buttons(&st),
+                    super::mfa::passkeys_available(&st),
+                    true,
+                    super::reset::available(&st, &db)?,
+                ),
             )
                 .into_response()),
         }

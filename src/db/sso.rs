@@ -387,7 +387,7 @@ mod tests {
         // The migration can run again on a database that already has the columns
         db.conn().execute("UPDATE metadata SET value = '37' WHERE key = 'schema_version'", []).unwrap();
         db.migrate_sso_kinds().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 38);
+        assert_eq!(db.schema_version().unwrap(), 38, "the version of this migration");
         assert!(db.get_sso_provider("gh").unwrap().is_some());
     }
 

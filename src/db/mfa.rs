@@ -93,6 +93,7 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("second_step_locked", "Second step locked after too many wrong answers"),
     ("mfa_reset", "Two-step sign-in reset"),
     ("password_reset", "Password reset by an administrator"),
+    ("password_reset_email", "Password reset with a link sent by e-mail"),
     ("account_reset", "Account reset: new password, second factors, sessions and tokens removed"),
     ("account_suspended", "Account suspended"),
     ("account_resumed", "Account resumed"),
