@@ -500,7 +500,7 @@ fn read_tool_definitions() -> Vec<Value> {
                 "application": { "type": "string", "description": "Only this application (its name, whatever the case)" },
                 "status": { "type": "string", "enum": ["untreated", "accepted", "treated", "not_applicable"] },
                 "overdue": { "type": "boolean", "description": "Only the entries to review that are past their remediation deadline, most overdue first" },
-                "detail": { "type": "string", "enum": ["compact", "full"], "description": "`compact` (default): what tells an entry from another and where it stands; `full`: every field, with the start of the description" },
+                "detail": { "type": "string", "enum": ["compact", "full"], "description": "`compact` (default): what tells an entry from another and where it stands. A field that does not apply is left out: no `kev` or `version_unknown` means false, no `cvss`, `due_at`, `days_left`, `overdue_days`, `resolved_in_days` or `accepted_until` means there is none. `full`: every field, with the start of the description" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Entries returned (default 50); refused outside 1 to 500" },
                 "offset": { "type": "integer", "minimum": 0, "description": "Entries skipped (default 0)" },
             }),

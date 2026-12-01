@@ -67,7 +67,12 @@ before 1.0, a minor version may change behaviour.
   last check stopped, and from the first entry again every ten minutes (#129): the page no
   longer reads the whole history each time.
 - `list_watchlist` (MCP) is compact by default (#131): about 250 characters an entry instead
-  of 650, without the description nor the internal identifiers.
+  of 650, without the description nor the internal identifiers. A field that does not apply is
+  left out (#141): no `kev` means it is not in the KEV, no `due_at` means no deadline.
+- **A start no longer counts two large tables** (#140): the check that fills the table of
+  affected products looked at every row of it and of the CVEs at each start, several seconds
+  during which the server did not listen, and which the log of an upgrade counted in its total
+  without naming them. It now stops at the first row.
 - The actions of the CI are pinned to a commit (#124).
 
 ## 0.3.6

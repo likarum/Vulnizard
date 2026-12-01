@@ -807,21 +807,14 @@ impl Database {
             self.migrate_recovery_codes()?;
         }
 
-        // Check if normalized table needs to be populated
-        let normalized_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM affected_products_normalized",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let cves_with_products: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM cves WHERE affected_products != '[]'",
-            [],
-            |row| row.get(0),
-        )?;
-
-        // If we have CVEs with products but normalized table is mostly empty, populate it
-        if cves_with_products > 0 && normalized_count < cves_with_products / 2 {
+        // The normalized table is filled once, from the products the CVEs
+        // already name. Both questions stop at the first row: counting the two
+        // tables took several seconds at every start, with the service not
+        // listening yet.
+        let exists = |sql: &str| self.conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+        if !exists("SELECT EXISTS (SELECT 1 FROM affected_products_normalized)")?
+            && exists("SELECT EXISTS (SELECT 1 FROM cves WHERE affected_products != '[]')")?
+        {
             self.populate_normalized_products()?;
         }
 
@@ -874,6 +867,10 @@ impl Database {
     /// Peuple la table normalisée depuis le JSON existant
     fn populate_normalized_products(&self) -> Result<()> {
         tracing::info!("Populating normalized products table from existing data...");
+        // All or nothing: a table left half filled would never be completed,
+        // since it is only filled when it is empty
+        let tx = self.write_tx()?;
+        let started = std::time::Instant::now();
 
         let mut stmt = self.conn.prepare("SELECT cve_id, affected_products FROM cves WHERE affected_products != '[]'")?;
         let rows = stmt.query_map([], |row| {
@@ -894,7 +891,9 @@ impl Database {
             }
         }
 
-        tracing::info!("Populated {} product entries", count);
+        drop(stmt);
+        tx.commit()?;
+        tracing::info!("Populated {} product entries in {}", count, elapsed(started));
         Ok(())
     }
 
@@ -1860,6 +1859,31 @@ mod tests {
         let db_path = temp_dir.path().join("test.db");
         let db = Database::open(&db_path).unwrap();
         (db, temp_dir)
+    }
+
+    /// #140: the table of affected products is filled when it is empty, and
+    /// only then: a start does not read it whole to find out.
+    #[test]
+    fn the_products_table_is_filled_once_when_it_is_empty() {
+        let db = Database::open_in_memory().unwrap();
+        let mut cve = crate::models::Cve::new("CVE-2024-0140".into());
+        cve.affected_products = serde_json::from_str(
+            r#"[{"vendor":"acme","product":"anvil","version":"1.0","cpe":null},
+                {"vendor":"acme","product":"rocket","version":"2.0","cpe":null}]"#,
+        ).unwrap();
+        db.upsert_cve(&cve).unwrap();
+        let rows = |db: &Database| -> i64 {
+            db.conn.query_row("SELECT COUNT(*) FROM affected_products_normalized", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(rows(&db), 2);
+
+        db.conn.execute("DELETE FROM affected_products_normalized", []).unwrap();
+        db.run_schema_upgrades().unwrap();
+        assert_eq!(rows(&db), 2, "an empty table is filled from the CVEs");
+
+        db.conn.execute("DELETE FROM affected_products_normalized WHERE product = 'rocket'", []).unwrap();
+        db.run_schema_upgrades().unwrap();
+        assert_eq!(rows(&db), 1, "a table that holds rows is left alone, not filled twice");
     }
 
     #[test]

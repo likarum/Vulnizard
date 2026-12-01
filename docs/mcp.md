@@ -49,6 +49,9 @@ severity is the one each CVE has today.
 the next page. An entry of `list_watchlist` is one short line by default (`cve_id`, `application`,
 `version`, `org`, `project`, `status`, `cvss`, `kev`, `detected`, and its deadline); `detail: full`
 gives every field, with the CVE description cut after 200 characters (`get_cve` gives it whole).
+In the short form a field that does not apply is left out: no `kev` or `version_unknown` means
+false; no `cvss`, `due_at`, `days_left`, `overdue_days`, `resolved_in_days` or `accepted_until`
+means there is none.
 A `limit` outside 1 to 500 is refused. The `application` filter of `list_watchlist` matches the name
 whatever its case. An entry to review carries its remediation deadline: `due_at` (a day, UTC),
 `days_left` (negative once overdue) and `overdue_days`; a decided one carries `resolved_in_days`
