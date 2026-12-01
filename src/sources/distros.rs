@@ -51,7 +51,7 @@ impl DistrosSource {
         let mut content = String::new();
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
-            if !file.name().ends_with(".json") {
+            if !file.name().is_ok_and(|name| name.ends_with(".json")) {
                 continue;
             }
             content.clear();

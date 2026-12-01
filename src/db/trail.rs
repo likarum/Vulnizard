@@ -322,7 +322,7 @@ impl Database {
             let bytes = hex::decode(stored).map_err(|_| anyhow!("invalid log signing key"))?;
             return SigningKey::from_slice(&bytes).map_err(|_| anyhow!("invalid log signing key"));
         }
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::trail::new_signing_key();
         self.set_secret(KEY_SIGNING, &hex::encode(key.to_bytes()))?;
         Ok(key)
     }

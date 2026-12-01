@@ -95,9 +95,21 @@ pub fn signed_message(log: &str, scope: &str, count: usize, head: &str, exported
     format!("{FORMAT}|{log}|{scope}|{count}|{head}|{exported_at}")
 }
 
+/// A new key: 32 bytes of the system generator; the few values that are not
+/// a scalar of the curve are drawn again
+pub fn new_signing_key() -> SigningKey {
+    loop {
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        if let Ok(key) = SigningKey::from_slice(&bytes) {
+            return key;
+        }
+    }
+}
+
 pub fn public_key_of(key: &SigningKey) -> String {
     use base64::Engine;
-    B64.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+    B64.encode(key.verifying_key().to_sec1_point(false).as_bytes())
 }
 
 /// Short identifier of a public key, to compare with the one the
@@ -328,7 +340,7 @@ mod tests {
     }
 
     fn sample() -> (SigningKey, Export) {
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = new_signing_key();
         let entries = chained(
             SECURITY,
             (1..=3)
@@ -372,7 +384,7 @@ mod tests {
         assert!(!broken(&|e| e.exported_at = "2020-01-01T00:00:00Z".into()).is_empty());
         assert!(!broken(&|e| e.count = 4).is_empty());
         // Rewritten and chained again, but signed by someone else: valid in itself, another key
-        let other = SigningKey::random(&mut rand::rngs::OsRng);
+        let other = new_signing_key();
         let mut entries = export.entries.clone();
         entries[1]["actor"] = json!("mallory");
         let forged = sign_export(&other, SECURITY, "instance", chained(SECURITY, entries));
@@ -383,7 +395,7 @@ mod tests {
 
     #[test]
     fn csv_is_readable_and_inert_in_a_spreadsheet() {
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = new_signing_key();
         let entries = chained(
             SECURITY,
             vec![json!({ "id": 1, "at": "2026-01-01 00:00:00", "actor_id": null, "actor": "=cmd|' /C calc'!A0", "user_id": 2, "username": "a \"b\"", "event": "x", "detail": "line, with comma" })],
