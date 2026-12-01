@@ -4464,6 +4464,20 @@ mod tests {
         app.post("/orgs/acme/mfa", Some(&root), "").await;
         assert_eq!(db.list_security_events(None, 100).unwrap().iter().filter(|e| e.event == "mfa_requirement").count(), 4);
         assert_eq!(app.get("/settings", Some(&carol)).await.status, StatusCode::OK);
+
+        // #129: an export larger than one part of the answer arrives whole, in order, and verifies
+        let by = crate::db::Actor::system("cli");
+        for n in 0..1_500 {
+            db.log_security_event(&by, None, "instance_setting", Some(&format!("a long enough line to fill the parts of an answer, number {n:05}"))).unwrap();
+        }
+        let large = app.get("/admin/security/export?format=json", Some(&root)).await;
+        assert!(large.body.len() > 5 * 64 * 1024, "{} bytes: not larger than a few parts", large.body.len());
+        let export: crate::trail::Export = serde_json::from_str(&large.body).unwrap();
+        let verified = crate::trail::verify(&export, Some(&db.log_key_fingerprint().unwrap())).unwrap();
+        assert!(verified.count >= 1_500);
+        let csv = app.get("/admin/security/export?format=csv", Some(&root)).await.body;
+        assert_eq!(csv.lines().count(), verified.count + 1);
+        assert!(csv.contains("number 00000") && csv.contains("number 01499"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

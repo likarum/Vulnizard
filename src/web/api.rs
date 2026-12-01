@@ -215,13 +215,7 @@ pub async fn security_log(State(st): St, ApiUser(user): ApiUser) -> Result<axum:
     if !user.is_admin {
         return Err(AppError::Forbidden.into());
     }
-    blocking(|| Ok(json_text(st.db()?.export_security_text(crate::trail::ExportFormat::Json)?.text)))
-}
-
-/// A JSON document already written as text
-fn json_text(text: String) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    ([(axum::http::header::CONTENT_TYPE, "application/json")], text).into_response()
+    Ok(super::admin::export_response(&st, super::admin::ExportOf::Security, crate::trail::ExportFormat::Json, None))
 }
 
 /// Signed export of the audit of decisions of an organization
@@ -229,6 +223,7 @@ pub async fn audit_log(State(st): St, ApiUser(user): ApiUser, Path(org): Path<St
     blocking(|| {
         let db = st.db()?;
         let org = super::pages::load_org(&db, &user, &org)?;
-        Ok(json_text(db.export_audit_text(org.id, &org.name, crate::trail::ExportFormat::Json)?.text))
+        let what = super::admin::ExportOf::Audit { org_id: org.id, org_name: org.name.clone() };
+        Ok(super::admin::export_response(&st, what, crate::trail::ExportFormat::Json, None))
     })
 }

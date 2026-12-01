@@ -1530,7 +1530,8 @@ pub async fn org_audit_export(
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         let format = super::admin::export_format(&q.format)?;
-        Ok(super::admin::export_response(db.export_audit_text(org.id, &org.name, format)?, format, &format!("audit-{}", org.name)))
+        let what = super::admin::ExportOf::Audit { org_id: org.id, org_name: org.name.clone() };
+        Ok(super::admin::export_response(&st, what, format, Some(&format!("audit-{}", org.name))))
     })
 }
 

@@ -214,11 +214,12 @@ pub enum ExportFormat {
 /// of the export, never the entries as values next to it. The JSON has the
 /// fields of `Export` (one entry per line); its signature comes last, once
 /// the count and the head are known.
+#[cfg(test)]
 pub struct ExportText {
     pub text: String,
-    pub exported_at: String,
 }
 
+#[cfg(test)]
 pub fn write_export<E>(
     key: &SigningKey,
     log: &str,
@@ -226,13 +227,33 @@ pub fn write_export<E>(
     format: ExportFormat,
     entries: impl Iterator<Item = Result<Value, E>>,
 ) -> Result<ExportText, E> {
+    let mut text = String::new();
+    write_export_into(key, log, scope, format, entries, &mut |part| {
+        text.push_str(part);
+        true
+    })?;
+    Ok(ExportText { text })
+}
+
+/// Writes an export part by part to whoever reads it (`out`), and gives the
+/// moment it is dated. Nothing of the log is held beyond the entry being
+/// written: an export of any size is sent as it is read. `out` answers false
+/// when nobody reads any more; the writing then stops.
+pub fn write_export_into<E>(
+    key: &SigningKey,
+    log: &str,
+    scope: &str,
+    format: ExportFormat,
+    entries: impl Iterator<Item = Result<Value, E>>,
+    out: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, E> {
     use base64::Engine;
     let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let text_of = |value: &str| Value::from(value).to_string();
     let mut columns: Vec<&str> = hashed_fields(log).to_vec();
     columns.extend(optional_fields(log));
     columns.push("chain");
-    let mut out = match format {
+    let start = match format {
         ExportFormat::Json => format!(
             "{{\"format\":{},\"log\":{},\"scope\":{},\"exported_at\":{},\"entries\":[",
             text_of(FORMAT),
@@ -242,20 +263,22 @@ pub fn write_export<E>(
         ),
         ExportFormat::Csv => format!("{}\n", columns.join(",")),
     };
+    if !out(&start) {
+        return Ok(exported_at);
+    }
     let (mut count, mut head) = (0usize, String::new());
     for entry in entries {
         let entry = entry?;
         head = entry.get("chain").and_then(Value::as_str).unwrap_or("").to_string();
-        match format {
-            ExportFormat::Json => {
-                out.push_str(if count == 0 { "\n" } else { ",\n" });
-                out.push_str(&entry.to_string());
-            }
+        let line = match format {
+            ExportFormat::Json => format!("{}{entry}", if count == 0 { "\n" } else { ",\n" }),
             ExportFormat::Csv => {
                 let row: Vec<String> = columns.iter().map(|c| csv_cell(entry.get(*c).unwrap_or(&Value::Null))).collect();
-                out.push_str(&row.join(","));
-                out.push('\n');
+                format!("{}\n", row.join(","))
             }
+        };
+        if !out(&line) {
+            return Ok(exported_at);
         }
         count += 1;
     }
@@ -266,13 +289,13 @@ pub fn write_export<E>(
             public_key: public_key_of(key),
             value: B64.encode(signature.to_bytes()),
         };
-        out.push_str(&format!(
+        out(&format!(
             "\n],\"count\":{count},\"head\":{},\"signature\":{}}}\n",
             text_of(&head),
             serde_json::to_string(&signature).unwrap_or_default()
         ));
     }
-    Ok(ExportText { text: out, exported_at })
+    Ok(exported_at)
 }
 
 fn csv_cell(value: &Value) -> String {

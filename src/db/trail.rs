@@ -240,23 +240,45 @@ impl Database {
     }
 
     /// The security log as the text of an export, written as it is read
+    #[cfg(test)]
     pub fn export_security_text(&self, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        let mut text = String::new();
+        self.export_security_into(format, &mut |part| {
+            text.push_str(part);
+            true
+        })?;
+        Ok(trail::ExportText { text })
+    }
+
+    /// The security log as an export, sent part by part as it is read
+    pub fn export_security_into(&self, format: trail::ExportFormat, out: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         self.seal_security_events()?;
         let key = self.log_signing_key()?;
         let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
         let rows = stmt.query_map([], security_entry)?;
-        Ok(trail::write_export(&key, trail::SECURITY, "instance", format, rows)?)
+        Ok(trail::write_export_into(&key, trail::SECURITY, "instance", format, rows, out)?)
     }
 
     /// The audit of an organization as the text of an export, written as it is read
+    #[cfg(test)]
     pub fn export_audit_text(&self, org_id: i64, org_name: &str, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        let mut text = String::new();
+        self.export_audit_into(org_id, org_name, format, &mut |part| {
+            text.push_str(part);
+            true
+        })?;
+        Ok(trail::ExportText { text })
+    }
+
+    /// The audit of an organization as an export, sent part by part as it is read
+    pub fn export_audit_into(&self, org_id: i64, org_name: &str, format: trail::ExportFormat, out: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         self.seal_audit_events()?;
         let key = self.log_signing_key()?;
         let mut stmt = self
             .conn()
             .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
         let rows = stmt.query_map(params![org_id], audit_entry)?;
-        Ok(trail::write_export(&key, trail::AUDIT, &format!("organization:{org_name}"), format, rows)?)
+        Ok(trail::write_export_into(&key, trail::AUDIT, &format!("organization:{org_name}"), format, rows, out)?)
     }
 
     /// Whether the audit of an organization chains, checked from where a

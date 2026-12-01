@@ -594,22 +594,71 @@ pub(super) fn export_format(format: &str) -> Result<crate::trail::ExportFormat, 
 
 /// A log export as a download. The text was written while the log was read:
 /// it is handed over as it is.
-pub(super) fn export_response(export: crate::trail::ExportText, format: crate::trail::ExportFormat, name: &str) -> axum::response::Response {
+/// A log to export
+pub(super) enum ExportOf {
+    Security,
+    Audit { org_id: i64, org_name: String },
+}
+
+/// How much of an export waits to be sent before the reading of the log waits too
+const EXPORT_PART_BYTES: usize = 64 * 1024;
+
+/// Answers an export as it is read (#129): the log is read aside, on a
+/// connection of its own, and sent part by part; the server holds a few
+/// parts at most, whatever the size of the log. With `download`, a file to
+/// save under that name; without, the JSON document of the API. A reading
+/// that fails cuts the answer short: the document is then incomplete, and
+/// unsigned.
+pub(super) fn export_response(
+    st: &std::sync::Arc<super::AppState>,
+    what: ExportOf,
+    format: crate::trail::ExportFormat,
+    download: Option<&str>,
+) -> axum::response::Response {
+    use axum::body::{Body, Bytes};
     use axum::http::header;
     use axum::response::IntoResponse;
+
+    let (parts, waiting) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let db_path = st.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut pending = String::new();
+        let written = (|| -> anyhow::Result<()> {
+            let db = crate::db::Database::connect(&db_path)?;
+            let mut out = |part: &str| {
+                pending.push_str(part);
+                pending.len() < EXPORT_PART_BYTES || parts.blocking_send(Ok(Bytes::from(std::mem::take(&mut pending)))).is_ok()
+            };
+            match &what {
+                ExportOf::Security => db.export_security_into(format, &mut out)?,
+                ExportOf::Audit { org_id, org_name } => db.export_audit_into(*org_id, org_name, format, &mut out)?,
+            };
+            Ok(())
+        })();
+        let last = match written {
+            Ok(()) => Ok(Bytes::from(pending)),
+            Err(e) => {
+                tracing::error!("export interrupted: {e:#}");
+                Err(std::io::Error::other("the export could not be read to its end"))
+            }
+        };
+        let _ = parts.blocking_send(last);
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(waiting, |mut waiting| async move {
+        waiting.recv().await.map(|part| (part, waiting))
+    }));
     let (content_type, extension) = match format {
         crate::trail::ExportFormat::Csv => ("text/csv; charset=utf-8", "csv"),
         crate::trail::ExportFormat::Json => ("application/json", "json"),
     };
-    let day = export.exported_at.get(..10).unwrap_or("export").to_string();
-    (
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"vulnizard-{name}-{day}.{extension}\"")),
-        ],
-        export.text,
-    )
-        .into_response()
+    let mut response = ([(header::CONTENT_TYPE, content_type)], body).into_response();
+    if let Some(name) = download {
+        let day = chrono::Utc::now().format("%Y-%m-%d");
+        if let Ok(value) = header::HeaderValue::from_str(&format!("attachment; filename=\"vulnizard-{name}-{day}.{extension}\"")) {
+            response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -622,7 +671,7 @@ pub async fn security_log_export(State(st): St, User(user): User, Query(q): Quer
     require_admin(&user)?;
     blocking(|| {
         let format = export_format(&q.format)?;
-        Ok(export_response(st.db()?.export_security_text(format)?, format, "security-log"))
+        Ok(export_response(&st, ExportOf::Security, format, Some("security-log")))
     })
 }
 

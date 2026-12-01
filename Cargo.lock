@@ -3963,6 +3963,7 @@ dependencies = [
  "clap_complete",
  "csv",
  "flate2",
+ "futures-util",
  "glob",
  "hex",
  "hmac 0.12.1",
