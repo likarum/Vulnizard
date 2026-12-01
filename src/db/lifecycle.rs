@@ -478,6 +478,7 @@ impl Database {
 
     /// Removes an application of the project, keeping the history of its entries
     pub fn delete_application_by_id(&self, project_id: i64, app_id: i64, actor: &Actor) -> Result<bool> {
+        self.check_history_room(project_id)?;
         let tx = self.write_tx()?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM applications WHERE id = ?1 AND project_id = ?2)",

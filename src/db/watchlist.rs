@@ -131,6 +131,7 @@ fn application_row(row: &rusqlite::Row) -> rusqlite::Result<Application> {
 impl Database {
     /// Create a new application
     pub fn create_application(&self, app: &Application) -> Result<i64> {
+        self.check_history_room(app.project_id)?;
         let tracked: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM applications WHERE project_id = ?1",
             params![app.project_id],
@@ -1028,6 +1029,7 @@ impl Database {
     pub fn change_application_version(&self, app_id: i64, version: &str, actor: &crate::db::Actor) -> Result<(i64, i64)> {
         let _slot = scan_slot()?;
         let mut app = self.get_application(app_id)?.ok_or_else(|| anyhow!("Unknown application"))?;
+        self.check_history_room(app.project_id)?;
         app.version = Some(version.to_string());
         self.matching_cve_ids(&app)?;
         self.update_application_version(app_id, version)?;

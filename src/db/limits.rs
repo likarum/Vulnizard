@@ -31,11 +31,48 @@ impl AccountLimits {
     pub const TOKENS: std::ops::RangeInclusive<i64> = 1..=200;
 }
 
+/// Events the history of one project may gain within a day through
+/// applications added, removed or changed of version (#129). Each of these
+/// writes an event per matching CVE, and nothing else bounded how fast a
+/// history, which is never pruned, could be made to grow. Far above what a
+/// project writes: an inventory of a thousand packages is a few thousand.
+/// Synchronizations and decisions are never refused.
+pub const HISTORY_EVENTS_PER_DAY: i64 = 100_000;
+
 const KEY_MAX_ORGANIZATIONS: &str = "setting.max_account_organizations";
 const KEY_MAX_PROJECTS: &str = "setting.max_organization_projects";
 const KEY_MAX_TOKENS: &str = "setting.max_account_tokens";
 
 impl Database {
+    /// Refuses a change of the applications of a project whose history
+    /// already gained `HISTORY_EVENTS_PER_DAY` events within a day
+    pub(super) fn check_history_room(&self, project_id: i64) -> Result<()> {
+        if self.history_gained_within_a_day(project_id, HISTORY_EVENTS_PER_DAY)? {
+            return Err(crate::db::watchlist::UserFacing(format!(
+                "The history of this project gained more than {HISTORY_EVENTS_PER_DAY} events within a day: \
+                 adding, removing and changing applications waits until tomorrow."
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Whether the last `count` events of a project were all written within
+    /// a day. Reads `count` rows of an index at most, whatever the history holds.
+    fn history_gained_within_a_day(&self, project_id: i64, count: i64) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let oldest_of_the_last: Option<bool> = self
+            .conn()
+            .query_row(
+                "SELECT at > datetime('now', '-1 day') FROM watchlist_events
+                 WHERE project_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                params![project_id, count - 1],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(oldest_of_the_last.unwrap_or(false))
+    }
+
     pub fn account_limits(&self) -> Result<AccountLimits> {
         let default = AccountLimits::default();
         let stored = |key: &str, range: &std::ops::RangeInclusive<i64>, default: i64| -> Result<i64> {
@@ -141,5 +178,47 @@ mod tests {
         db.create_org("third", alice).unwrap();
         let logged = db.list_security_events(None, 10).unwrap();
         assert!(logged.iter().any(|e| e.event == "account_limits" && e.detail.as_deref().is_some_and(|d| d.starts_with("2 organizations per account"))));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::models::Application;
+
+    /// #129: the growth of a history through its applications is bounded
+    #[test]
+    fn the_last_events_of_a_project_tell_how_fast_its_history_grows() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        let org = db.create_org("acme", alice).unwrap();
+        let project = db.create_org_project(org, alice, "infra", None).unwrap();
+        let other = db.create_org_project(org, alice, "web", None).unwrap();
+        for n in 0..6 {
+            let mut cve = crate::models::Cve::new(format!("CVE-2024-60{n:02}"));
+            cve.affected_products.push(crate::models::AffectedProduct {
+                vendor: Some("acme".into()),
+                product: Some("widget".into()),
+                version: Some("*".into()),
+                cpe: Some("cpe".into()),
+                ..Default::default()
+            });
+            db.upsert_cve(&cve).unwrap();
+        }
+        let mut app = Application::new(project, "widget".into());
+        app.version = Some("1.0".into());
+        assert_eq!(db.add_application_scanned(&mut app).unwrap(), 6);
+
+        // Six events today: the bound is reached at six, not at seven, and not for another project
+        assert!(db.history_gained_within_a_day(project, 6).unwrap());
+        assert!(!db.history_gained_within_a_day(project, 7).unwrap());
+        assert!(!db.history_gained_within_a_day(other, 1).unwrap());
+        // Written two days ago, they no longer count
+        db.rewriting_history();
+        db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-2 days')", []).unwrap();
+        assert!(!db.history_gained_within_a_day(project, 6).unwrap());
+        // Far from the bound, nothing is refused
+        db.check_history_room(project).unwrap();
+        db.delete_application_by_id(project, app.id.unwrap(), &crate::db::Actor::system("cli")).unwrap();
     }
 }

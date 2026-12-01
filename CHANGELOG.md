@@ -3,20 +3,28 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
-## 0.3.7
+## 0.4.0
 
 ### Upgrade notes
 
-- **Schema v41.** v36 adds two columns and an index to the audit events (a moment on a large
-  history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a table for
-  single sign-on and password resets (immediate); v40 rebuilds the six small tables that hold
-  a role and the access views, which now give sets of permissions instead of a rank; v41 adds
-  the triggers that keep the audit events as they were written.
+- **Schema v41, from v35.** v36 adds two columns and an index to the audit events (a moment on
+  a large history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a
+  table for single sign-on and password resets (immediate); v40 rebuilds the six small tables
+  that hold a role and the access views, which now give sets of permissions instead of a
+  rank; v41 adds the triggers that keep the audit events as they were written. The log says
+  when each step ends and how long it took, and when the upgrade is over (#130). Going back
+  is restoring the copy taken before.
+- **Single sign-on checks the signature of the ID token** against the keys the provider
+  publishes. A provider whose metadata names keys that do not sign its tokens, or keys of an
+  algorithm other than RS256/384/512, PS256/384/512, ES256 or ES384, no longer signs anyone
+  in: check a sign-in through each provider after the upgrade.
 - **The `role` of an API or MCP answer** is still `owner`, `editor`, `viewer` or `executive`
   for those; for an account whose roles add up to something else it is a text such as
-  `custom (view, triage)`. The log now says when each step ends and
-  how long it took, and when the upgrade is over (#130).
-- **Audit exports written by 0.3.7 are checked with 0.3.7**: an event may carry two new
+  `custom (view, triage)`.
+- **The audit events can no longer be changed or removed in the database** (triggers). A
+  script that rewrote `watchlist_events` by hand is refused; deleting an organization still
+  removes its history.
+- **Audit exports written by 0.4.0 are checked with 0.4.0**: an event may carry two new
   fields, hashed in the chain where they are set. Events written before verify as they did,
   and so do earlier exports.
 - **SMTP on port 25 with a username and a password now requires TLS** (STARTTLS). A relay that
@@ -115,9 +123,14 @@ before 1.0, a minor version may change behaviour.
   already holds a right through a provisioned group (#124).
 - Bulk monitoring of inventory components counts as one of the few scans people may run at
   once; the last use of a token is written at most once a minute (#124).
-- **Log exports are written while the log is read** (#129): what the server holds is the
-  text of the export, no longer the whole log as values beside it. The JSON has one entry
-  per line.
+- **Log exports are sent as the log is read** (#129): the server holds a few parts of the
+  answer at most, whatever the size of the log, through the pages and through the API. The
+  JSON has one entry per line. A reading that fails cuts the download short: the document is
+  then incomplete and unsigned, and does not verify.
+- **The history of a project gains at most 100,000 events a day through its applications**
+  (#129): adding, removing or changing the version of an application writes an event per
+  matching CVE, and nothing bounded how fast a history could be made to grow. Past that
+  bound these changes wait until the next day; synchronizations and decisions never do.
 - **The integrity of the audit on the page of an organization** is checked from where the
   last check stopped, and from the first entry again every ten minutes (#129): the page no
   longer reads the whole history each time.
