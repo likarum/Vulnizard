@@ -16,6 +16,12 @@ pub struct NvdSource {
     api_key: Option<String>,
     /// When the last request was sent: the NVD counts them
     last_request: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Where the API is, and how long a request waits its turn and a refused
+    /// one waits before it is tried again (the first time; then twice, three
+    /// times that): what a test replaces by a local server and no wait
+    base: String,
+    spacing: Duration,
+    retry_pause: Duration,
 }
 
 impl NvdSource {
@@ -26,7 +32,23 @@ impl NvdSource {
             .build()
             .expect("Failed to create HTTP client");
 
-        Self { client, api_key, last_request: std::sync::Mutex::new(None) }
+        // The NVD allows about 5 requests per 30 seconds without a key and 50
+        // with one, whatever they return
+        let spacing = if api_key.is_some() { Duration::from_millis(700) } else { Duration::from_millis(6500) };
+        Self {
+            client,
+            api_key,
+            last_request: std::sync::Mutex::new(None),
+            base: NVD_API_BASE.to_string(),
+            spacing,
+            retry_pause: Duration::from_secs(30),
+        }
+    }
+
+    /// The source reading a server that replays answers, without the waits
+    #[cfg(test)]
+    fn replayed_by(server: &str) -> Self {
+        Self { base: server.to_string(), spacing: Duration::ZERO, retry_pause: Duration::from_millis(1), ..Self::new(None) }
     }
 
     /// Fetch a page of CVEs. If `use_last_mod` is true, uses lastModStartDate/lastModEndDate
@@ -35,19 +57,18 @@ impl NvdSource {
         let url = if use_last_mod {
             format!(
                 "{}?resultsPerPage={}&startIndex={}&lastModStartDate={}&lastModEndDate={}",
-                NVD_API_BASE, RESULTS_PER_PAGE, start_index, date_start, date_end
+                self.base, RESULTS_PER_PAGE, start_index, date_start, date_end
             )
         } else {
             format!(
                 "{}?resultsPerPage={}&startIndex={}&pubStartDate={}&pubEndDate={}",
-                NVD_API_BASE, RESULTS_PER_PAGE, start_index, date_start, date_end
+                self.base, RESULTS_PER_PAGE, start_index, date_start, date_end
             )
         };
 
-        // The NVD allows about 5 requests per 30 seconds without a key and 50
-        // with one, whatever they return: every request waits its turn, and
-        // a refusal for going too fast is tried again after a pause
-        let spacing = if self.api_key.is_some() { Duration::from_millis(700) } else { Duration::from_millis(6500) };
+        // Every request waits its turn, and a refusal for going too fast is
+        // tried again after a pause
+        let spacing = self.spacing;
         const ATTEMPTS: u32 = 5;
         let mut attempt = 0;
         let response = loop {
@@ -69,7 +90,7 @@ impl NvdSource {
                 Err(e) => e.is_timeout() || e.is_connect(),
             };
             if retry && attempt < ATTEMPTS {
-                let pause = Duration::from_secs(30 * attempt as u64);
+                let pause = self.retry_pause * attempt;
                 tracing::warn!("NVD: request refused or failed (attempt {attempt}/{ATTEMPTS}), trying again in {}s", pause.as_secs());
                 std::thread::sleep(pause);
                 continue;
@@ -544,5 +565,175 @@ mod tests {
         assert_eq!(Backfill::load(&db).unwrap(), Some(reading));
         db.set_metadata(KEY_BACKFILL, "garbage").unwrap();
         assert_eq!(Backfill::load(&db).unwrap(), None);
+    }
+
+    /// A page of the API: the CVEs given, out of `total`
+    fn page(total: u32, cves: &[(&str, f64, &str)]) -> Vec<u8> {
+        let vulnerabilities: Vec<_> = cves
+            .iter()
+            .map(|(id, score, modified)| {
+                serde_json::json!({ "cve": {
+                    "id": id,
+                    "descriptions": [{ "lang": "en", "value": format!("{id} in acme widget") }],
+                    "metrics": { "cvssMetricV31": [{ "cvssData": { "baseScore": score, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" } }] },
+                    "published": "2026-01-01T00:00:00.000",
+                    "lastModified": modified,
+                } })
+            })
+            .collect();
+        serde_json::json!({ "totalResults": total, "vulnerabilities": vulnerabilities }).to_string().into_bytes()
+    }
+
+    fn parameter(path: &str, name: &str) -> Option<String> {
+        path.split_once('?')?.1.split('&').find_map(|pair| pair.strip_prefix(&format!("{name}=")).map(str::to_string))
+    }
+
+    /// A date of a request, as the source writes it
+    fn asked_date(path: &str, name: &str) -> chrono::DateTime<Utc> {
+        let text = parameter(path, name).unwrap_or_else(|| panic!("{name} not in {path}"));
+        chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.3f").unwrap().and_utc()
+    }
+
+    /// The history is read: only what changed is asked
+    fn history_read(db: &Database) {
+        db.set_metadata(KEY_HISTORY_FROM, FIRST_PUBLICATION).unwrap();
+    }
+
+    #[test]
+    fn an_incremental_pass_asks_what_changed_since_the_last_one_and_updates_it() {
+        use super::super::testserver::{Answer, Server};
+        let db = Database::open_in_memory().unwrap();
+        history_read(&db);
+        let mut known = Cve::new("CVE-2026-0001".into());
+        known.cvss_v3_score = Some(5.0);
+        db.upsert_cve(&known).unwrap();
+
+        let server = Server::start(|_| Answer::ok(page(2, &[("CVE-2026-0001", 9.8, "2026-11-30T10:00:00.000"), ("CVE-2026-0002", 7.5, "2026-11-30T11:00:00.000")])));
+        let last = Utc::now() - chrono::Duration::hours(6);
+        let before = Utc::now();
+        let result = NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(last))).unwrap();
+        // One request: the window of the modifications, from one hour before the last pass to now
+        let paths = server.paths();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].contains("resultsPerPage=2000&startIndex=0&lastModStartDate=") && !paths[0].contains("pubStartDate"));
+        let (from, until) = (asked_date(&paths[0], "lastModStartDate"), asked_date(&paths[0], "lastModEndDate"));
+        assert!((from - (last - chrono::Duration::hours(1))).num_seconds().abs() <= 1, "{from}");
+        assert!(until >= before - chrono::Duration::seconds(1) && until <= Utc::now() + chrono::Duration::seconds(1), "{until}");
+        // The known CVE is updated, the new one added
+        assert_eq!((result.added, result.updated, result.errors), (1, 1, 0));
+        assert_eq!(db.get_cve("CVE-2026-0001").unwrap().unwrap().cvss_v3_score, Some(9.8));
+        assert!(db.get_cve("CVE-2026-0002").unwrap().is_some());
+
+        // The next pass starts one hour before this one: nothing modified in between is left out
+        let next = Utc::now();
+        NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(next))).unwrap();
+        let second = server.paths().pop().unwrap();
+        assert!(asked_date(&second, "lastModStartDate") < until, "the second window starts before the end of the first");
+    }
+
+    #[test]
+    fn a_window_of_several_pages_is_read_to_its_end() {
+        use super::super::testserver::{Answer, Server};
+        let db = Database::open_in_memory().unwrap();
+        history_read(&db);
+        let server = Server::start(|asked| match parameter(&asked.path, "startIndex").as_deref() {
+            Some("0") => Answer::ok(page(4001, &[("CVE-2026-0001", 9.8, "2026-11-30T10:00:00.000")])),
+            Some("2000") => Answer::ok(page(4001, &[("CVE-2026-0002", 7.5, "2026-11-30T10:00:00.000")])),
+            _ => Answer::ok(page(4001, &[("CVE-2026-0003", 5.0, "2026-11-30T10:00:00.000")])),
+        });
+        let result = NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(Utc::now()))).unwrap();
+        let indexes: Vec<_> = server.paths().iter().map(|p| parameter(p, "startIndex").unwrap()).collect();
+        assert_eq!(indexes, ["0", "2000", "4000"]);
+        assert_eq!(result.added, 3);
+        // Every page asks the same window
+        let windows: std::collections::HashSet<_> = server.paths().iter().map(|p| (parameter(p, "lastModStartDate"), parameter(p, "lastModEndDate"))).collect();
+        assert_eq!(windows.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_request_is_tried_again_and_a_pass_that_cannot_be_read_fails() {
+        use super::super::testserver::{Answer, Server};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        for refusal in [403, 429, 503] {
+            let db = Database::open_in_memory().unwrap();
+            history_read(&db);
+            let count = Arc::new(AtomicU32::new(0));
+            let seen = count.clone();
+            // Refused twice, then answered
+            let server = Server::start(move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Answer::status(refusal),
+                _ => Answer::ok(page(1, &[("CVE-2026-0001", 9.8, "2026-11-30T10:00:00.000")])),
+            });
+            let result = NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(Utc::now()))).unwrap();
+            assert_eq!((result.added, server.paths().len()), (1, 3), "after {refusal}");
+            // The same request each time
+            assert_eq!(server.paths().iter().collect::<std::collections::HashSet<_>>().len(), 1);
+        }
+        // Refused every time: five attempts, then the pass fails and says which period
+        let db = Database::open_in_memory().unwrap();
+        history_read(&db);
+        let server = Server::start(|_| Answer::status(503));
+        let error = NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(Utc::now()))).unwrap_err().to_string();
+        assert_eq!(server.paths().len(), 5);
+        assert!(error.contains("could not be read from the NVD") && error.contains("503"), "{error}");
+        // A refusal that is not one of going too fast is not tried again
+        let server = Server::start(|_| Answer::status(404));
+        assert!(NvdSource::replayed_by(&server.url).sync(&db, &SyncOptions::new(0).with_last_sync(Some(Utc::now()))).is_err());
+        assert_eq!(server.paths().len(), 1);
+    }
+
+    #[test]
+    fn a_history_interrupted_goes_on_from_the_period_that_failed_then_reads_what_changed_meanwhile() {
+        use super::super::testserver::{Answer, Server};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let db = Database::open_in_memory().unwrap();
+        // Seven months of history: three periods of 100 days at most. The second one fails at first.
+        let failing = Arc::new(AtomicBool::new(true));
+        let fails = failing.clone();
+        let first_period_end = Arc::new(std::sync::Mutex::new(None::<String>));
+        let boundary = first_period_end.clone();
+        let server = Server::start(move |asked| {
+            let Some(start) = parameter(&asked.path, "pubStartDate") else {
+                return Answer::ok(page(1, &[("CVE-2026-0009", 9.8, "2026-11-30T10:00:00.000")]));
+            };
+            let mut boundary = boundary.lock().unwrap();
+            let first_end = boundary.get_or_insert_with(|| parameter(&asked.path, "pubEndDate").unwrap()[..19].to_string()).clone();
+            if start.starts_with(&first_end) && fails.load(Ordering::SeqCst) {
+                return Answer::status(404);
+            }
+            Answer::ok(page(1, &[(if start.starts_with(&first_end) { "CVE-2026-0002" } else { "CVE-2026-0001" }, 5.0, "2026-06-01T00:00:00.000")]))
+        });
+        let source = NvdSource::replayed_by(&server.url);
+        let first = source.sync(&db, &SyncOptions::new(7));
+        assert!(first.is_err());
+        // The first period was read and is remembered; the history is not said to be read
+        let reading = Backfill::load(&db).unwrap().expect("the reading is remembered");
+        assert!(db.get_cve("CVE-2026-0001").unwrap().is_some());
+        assert_eq!(db.get_metadata(KEY_HISTORY_FROM).unwrap(), None);
+        let asked_first = server.paths().len();
+        assert_eq!(asked_first, 2);
+
+        // The next pass (no successful one yet: no "last pass") goes on from the period that failed
+        failing.store(false, Ordering::SeqCst);
+        source.sync(&db, &SyncOptions::new(7)).unwrap();
+        let later: Vec<_> = server.paths()[asked_first..].to_vec();
+        let published: Vec<_> = later.iter().filter(|p| p.contains("pubStartDate")).collect();
+        assert!(!published.is_empty());
+        assert!((asked_date(published[0], "pubStartDate") - reading.done_until).num_seconds().abs() <= 1, "starts where the first reading stopped");
+        // Then what was modified since the first reading started, one hour of margin included
+        let modified = later.last().unwrap();
+        assert!((asked_date(modified, "lastModStartDate") - (reading.started - chrono::Duration::hours(1))).num_seconds().abs() <= 1);
+        assert!(db.get_cve("CVE-2026-0002").unwrap().is_some() && db.get_cve("CVE-2026-0009").unwrap().is_some());
+        // The history is read: remembered, and the reading in progress forgotten
+        assert!(db.get_metadata(KEY_HISTORY_FROM).unwrap().is_some());
+        assert_eq!(Backfill::load(&db).unwrap(), None);
+        // A pass after that only asks what changed
+        let asked = server.paths().len();
+        source.sync(&db, &SyncOptions::new(7).with_last_sync(Some(Utc::now()))).unwrap();
+        let last: Vec<_> = server.paths()[asked..].to_vec();
+        assert_eq!(last.len(), 1);
+        assert!(last[0].contains("lastModStartDate"));
     }
 }
