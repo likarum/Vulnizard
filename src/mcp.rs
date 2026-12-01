@@ -560,7 +560,7 @@ fn read_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "database_status",
-            "Version of the software and of the database schema, database statistics and the most recent synchronization runs per source.",
+            "Version of the software and of the database schema, the features still in beta (not tried against the real thing, each with a link that opens a filled issue), database statistics and the most recent synchronization runs per source.",
             json!({}),
             &[],
         ),
@@ -898,6 +898,8 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "schema_version": db.schema_version()?,
+                // Not tried against the real thing; `report` opens a filled issue
+                "beta": crate::beta::list(),
                 "total_cves": stats.total_cves,
                 "with_cvss": stats.with_cvss,
                 "with_epss": stats.with_epss,
@@ -1540,6 +1542,7 @@ mod tests {
         assert_eq!(apps[0]["source"], "manual");
         let status = run(&alice_mcp, "database_status", json!({})).unwrap();
         assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["beta"][0]["feature"], crate::beta::ALL[0].key);
         assert!(status["schema_version"].as_i64().unwrap() >= 24);
         let today = chrono::Utc::now().date_naive().to_string();
         let state = run(&as_user(bob, "bob"), "get_state_at", with(json!({ "date": today }))).unwrap();

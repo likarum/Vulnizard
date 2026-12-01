@@ -156,6 +156,18 @@ pub fn info(note: Markup) -> Markup {
     }
 }
 
+/// The mark of a feature that was not tried against the real thing (see
+/// `crate::beta`): the word and a small icon, which open a GitHub issue
+/// already filled with the feature and the version.
+pub fn beta(feature: &crate::beta::Feature) -> Markup {
+    let title = format!("Beta: {}. Report a problem (opens a GitHub issue, already filled)", feature.untested);
+    html! {
+        a.beta href=(feature.issue_url()) target="_blank" rel="noreferrer noopener" title=(title) aria-label=(title) {
+            "beta" (icon("report"))
+        }
+    }
+}
+
 /// "12 min ago" from a UTC `YYYY-MM-DD HH:MM:SS` timestamp
 pub fn time_ago(timestamp: &str) -> String {
     let Ok(then) = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S") else {
@@ -288,6 +300,7 @@ pub fn icon(name: &str) -> Markup {
         "account" => &["M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"],
         "logout" => &["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"],
         "menu" => &["M3 6h18", "M3 12h18", "M3 18h18"],
+        "report" => &["M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z", "M12 9v4", "M12 17h.01"],
         "save" => &["M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z", "M17 21v-8H7v8", "M7 3v5h8"],
         "trash" => &[
             "M3 6h18",

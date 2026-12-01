@@ -1,4 +1,5 @@
 mod auth;
+mod beta;
 mod changes;
 mod completions;
 mod config;

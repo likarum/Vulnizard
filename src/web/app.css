@@ -434,6 +434,16 @@ table.dense col.app { width: 14%; }
 table.dense col.project { width: 10%; }
 .scroll { overflow-x: auto; }
 
+/* A feature not tried against the real thing: the word and an icon, a link to a filled issue */
+.beta {
+  display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 7px;
+  border-radius: 999px; border: 1px solid var(--badge-medium); background: var(--badge-medium); color: var(--badge-medium-ink);
+  font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; text-decoration: none;
+  vertical-align: middle; white-space: nowrap;
+}
+.beta .icon { width: 12px; height: 12px; }
+.beta:hover, .beta:focus { filter: brightness(1.08); text-decoration: none; }
+
 /* A small "i" that shows a note in a bubble under the pointer, on keyboard focus and on touch */
 .info { position: relative; display: inline-block; margin-left: 6px; vertical-align: middle; }
 .info .i {

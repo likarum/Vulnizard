@@ -933,6 +933,7 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/organizations/{org}/projects/{project}", get(api::project))
         .route("/organizations/{org}/projects/{project}/watchlist", get(api::watchlist))
         .route("/organizations/{org}/projects/{project}/summary", get(api::project_summary))
+        .route("/beta", get(api::beta))
         .route("/summary", get(api::summary))
         .route("/summary/projects", get(api::summary_projects))
         .route("/organizations/{org}/projects/{project}/reports", get(api::reports))
@@ -1993,6 +1994,12 @@ mod tests {
 
         assert_eq!(app.api("/api/cve/CVE-1999-1", Some(&bearer)).await.status, StatusCode::NOT_FOUND);
         assert_eq!(app.api("/api/organizations/nope/projects", Some(&bearer)).await.status, StatusCode::NOT_FOUND);
+
+        // What is in beta is said, with the link that opens a filled issue
+        let beta: serde_json::Value = serde_json::from_str(&app.api("/api/beta", Some(&bearer)).await.body).unwrap();
+        assert_eq!(beta.as_array().unwrap().len(), crate::beta::ALL.len());
+        assert!(beta[0]["report"].as_str().unwrap().starts_with("https://github.com/likarum/Vulnizard/issues/new?"));
+        assert_eq!(app.api("/api/beta", None).await.status, StatusCode::UNAUTHORIZED);
 
         let basic = format!(
             "Basic {}",
@@ -6128,7 +6135,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 136;
+    const CLASSIFIED_ROUTES: usize = 137;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

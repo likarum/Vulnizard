@@ -149,6 +149,12 @@ fn summary_period(days: Option<&str>) -> Result<i64, AppError> {
     }
 }
 
+/// The features not tried against the real thing (`crate::beta`), each with
+/// the link that opens a filled issue
+pub async fn beta(ApiUser(_): ApiUser) -> ApiResult {
+    Ok(Json(crate::beta::list()))
+}
+
 /// The projects the caller may ask the figures of: every project it holds a
 /// role on, executive included. Names and role only.
 pub async fn summary_projects(State(st): St, ApiUser(user): ApiUser) -> ApiResult {

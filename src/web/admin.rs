@@ -317,6 +317,7 @@ pub async fn users(
                         " months (0: never)"
                     }
                     button.small.secondary type="submit" { "Save" }
+                    (views::beta(&crate::beta::INACTIVITY))
                     (views::info(html! {
                         "Used: a sign-in, a session still open, an API token used (API or MCP), or a change by an administrator. "
                         "Accounts of a sign-on provider or of provisioning are left to it, and the last administrator is never suspended. "
@@ -1457,6 +1458,10 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                 h1 { "Administration" }
                 (admin_tabs("sso"))
                 (sso_tabs(false))
+                p.muted {
+                    "Checked signature of the ID token, GitHub, sign-out at the provider, two factors required: "
+                    (views::beta(&crate::beta::SSO))
+                }
                 p.muted {
                     "Any OpenID Connect provider can be added: your own identity provider (Pocket-ID, Keycloak, Authentik, "
                     "Entra ID…) or a public one such as Google; GitHub, which is not OpenID Connect, has its own kind. A provider belongs to the whole instance, an organization or a "

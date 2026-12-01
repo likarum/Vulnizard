@@ -42,6 +42,7 @@ fn ask_page(sent: bool) -> maud::Markup {
                     "Its link works once, for " (RESET_TTL_SECS / 60) " minutes."
                 }
             }
+            p.muted { "Reset by e-mail " (views::beta(&crate::beta::PASSWORD_RESET)) }
             form.stack.card method="post" action="/forgot" {
                 label { "Username or e-mail address" input type="text" name="account" required autofocus autocomplete="username" maxlength="254"; }
                 button type="submit" { "Send me a link" }
