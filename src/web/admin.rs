@@ -19,6 +19,21 @@ pub(super) fn require_admin(user: &Account) -> Result<(), AppError> {
     }
 }
 
+/// Writes an act of administration in the security log (#4): who did it,
+/// about which account when it is about one, and what
+pub(super) fn trace(db: &crate::db::Database, by: &Account, about: Option<i64>, event: &str, detail: &str) -> Result<(), AppError> {
+    db.log_security_event(&crate::db::Actor::user(by.id, &by.username), about, event, Some(detail))?;
+    Ok(())
+}
+
+/// "organization acme", "project acme / infra" or "instance", for the log
+fn place(db: &crate::db::Database, scope: crate::db::Scope) -> String {
+    match scope {
+        crate::db::Scope::Instance => "instance".to_string(),
+        other => db.scope_name(other).unwrap_or_else(|_| "?".to_string()),
+    }
+}
+
 pub(super) fn admin_tabs(active: &str) -> maud::Markup {
     views::tabs(&[
         ("/admin", "Status", active == "status"),
@@ -174,7 +189,7 @@ fn scope_choices(db: &crate::db::Database) -> Result<Vec<(String, String)>, AppE
 
 /// Gives, changes or removes (`role` = None) a right at one of the three levels.
 /// `scope` is a value of [`scope_choices`].
-fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option<crate::rbac::Grant>) -> Result<(), AppError> {
+fn apply_right(db: &crate::db::Database, by: &Account, user_id: i64, scope: &str, role: Option<crate::rbac::Grant>) -> Result<(), AppError> {
     use crate::db::Scope;
     let bad = || AppError::Bad("Unknown organization or project.".into());
     // An account coming from a project or an organization never gets a right outside it
@@ -209,7 +224,11 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
     } else {
         return Err(bad());
     }
-    Ok(())
+    let given = match role {
+        Some(role) => crate::db::role_label(&db.role_names()?, &role.stored()),
+        None => "removed".to_string(),
+    };
+    trace(db, by, Some(user_id), "right_changed", &format!("{}: {given}", scope.replacen(':', " ", 1)))
 }
 
 fn scope_select(choices: &[(String, String)], with_none: bool) -> maud::Markup {
@@ -439,8 +458,9 @@ pub async fn user_create(State(st): St, User(user): User, Form(form): Form<NewUs
         let id = db
             .create_account(username, email, &hash, !form.admin.is_empty())
             .map_err(AppError::bad)?;
+        trace(&db, &user, Some(id), "account_created", if form.admin.is_empty() { "by an administrator" } else { "by an administrator, as an administrator" })?;
         if let Some((scope, role)) = right {
-            apply_right(&db, id, scope, Some(role))?;
+            apply_right(&db, &user, id, scope, Some(role))?;
         }
         Ok(redirect(format!("/admin/users/{id}")))
     })
@@ -465,8 +485,8 @@ fn account_action(db: &crate::db::Database, caller: &Account, id: i64, action: &
     let by = crate::db::Actor::user(caller.id, &caller.username);
     let log = |event: &str, detail: Option<&str>| db.log_security_event(&by, Some(id), event, detail);
     match action {
-        "grant_admin" => db.set_admin(id, true),
-        "revoke_admin" => db.set_admin(id, false),
+        "grant_admin" => db.set_admin(id, true).and_then(|_| log("administrator", Some("given"))),
+        "revoke_admin" => db.set_admin(id, false).and_then(|_| log("administrator", Some("removed"))),
         // Suspended, never deleted: the account and what it did stay
         "disable" => db.set_disabled(id, true).and_then(|_| log("account_suspended", None)),
         "enable" => db.set_disabled(id, false).and_then(|_| log("account_resumed", None)),
@@ -668,7 +688,7 @@ pub async fn users_bulk(
             for id in &ids {
                 // Unknown ids are ignored
                 if db.get_account(*id)?.is_some() {
-                    apply_right(&db, *id, scope, role)?;
+                    apply_right(&db, &user, *id, scope, role)?;
                     done += 1;
                 }
             }
@@ -834,7 +854,7 @@ pub async fn user_assign(
             "none" => None,
             name => Some(crate::rbac::Grant::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
         };
-        apply_right(&db, id, &form.scope, role)?;
+        apply_right(&db, &user, id, &form.scope, role)?;
         Ok(redirect(format!("/admin/users/{id}")))
     })
 }
@@ -1015,12 +1035,18 @@ pub async fn sources_settings(State(st): St, User(user): User, Form(form): Form<
             return Err(AppError::Bad("Invalid API key.".into()));
         }
         let db = st.db()?;
+        let before = settings::effective(&st.config, &db)?.web.sync_interval_minutes;
         settings::set_sync_interval(&db, form.interval)?;
-        let _ = &st;
+        if before != form.interval {
+            trace(&db, &user, None, "instance_setting", &format!("synchronization every {before} -> {} minutes", form.interval))?;
+        }
+        // The key itself is never written in the log
         if !form.clear_nvd_api_key.is_empty() {
             settings::set_nvd_api_key(&db, "")?;
+            trace(&db, &user, None, "instance_setting", "NVD API key removed")?;
         } else if !key.is_empty() {
             settings::set_nvd_api_key(&db, key)?;
+            trace(&db, &user, None, "instance_setting", "NVD API key set")?;
         }
         Ok(redirect("/admin/sources".into()))
     })
@@ -1039,8 +1065,14 @@ pub async fn source_action(
     blocking(|| {
         let db = st.db()?;
         match form.action.as_str() {
-            "enable" => settings::set_source_enabled(&st.config, &db, &source, true)?,
-            "disable" => settings::set_source_enabled(&st.config, &db, &source, false)?,
+            "enable" => {
+                settings::set_source_enabled(&st.config, &db, &source, true)?;
+                trace(&db, &user, None, "instance_setting", &format!("source {source} enabled"))?;
+            }
+            "disable" => {
+                settings::set_source_enabled(&st.config, &db, &source, false)?;
+                trace(&db, &user, None, "instance_setting", &format!("source {source} disabled"))?;
+            }
             "sync" => {
                 return Ok(match st.request_sync(&db, Some(source.clone()), user.id) {
                     Ok(_) => flash_redirect(&st, "/admin/sources", &format!("Synchronization of {source} requested.")),
@@ -1191,13 +1223,13 @@ pub struct McpForm {
 pub async fn mcp_save(State(st): St, User(user): User, Form(form): Form<McpForm>) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        settings::set_mcp(
-            &st.db()?,
-            settings::McpSettings {
-                http_enabled: !form.http_enabled.is_empty(),
-                allow_write: !form.allow_write.is_empty(),
-            },
-        )?;
+        let db = st.db()?;
+        let wanted = settings::McpSettings { http_enabled: !form.http_enabled.is_empty(), allow_write: !form.allow_write.is_empty() };
+        if settings::mcp(&db)? != wanted {
+            settings::set_mcp(&db, wanted)?;
+            let said = |on: bool| if on { "on" } else { "off" };
+            trace(&db, &user, None, "instance_setting", &format!("MCP over HTTP {}, writing {}", said(wanted.http_enabled), said(wanted.allow_write)))?;
+        }
         Ok(redirect("/admin/mcp".into()))
     })
 }
@@ -1661,6 +1693,7 @@ pub async fn scim_token_create(State(st): St, User(user): User, Form(form): Form
         let scope = parse_scope(&db, &form.scope)?;
         let (token, hash) = auth::new_token();
         db.create_scim_token(name, &hash, scope)?;
+        trace(&db, &user, None, "scim_token", &format!("created: {name} ({})", place(&db, scope)))?;
         scim_page(&st, &db, &user, Some(&token), false)
     })
 }
@@ -1668,7 +1701,9 @@ pub async fn scim_token_create(State(st): St, User(user): User, Form(form): Form
 pub async fn scim_token_delete(State(st): St, User(user): User, Path(id): Path<i64>) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        st.db()?.delete_scim_token(id)?;
+        let db = st.db()?;
+        db.delete_scim_token(id)?;
+        trace(&db, &user, None, "scim_token", &format!("removed: token {id}"))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1691,6 +1726,8 @@ pub async fn scim_group_role_set(
         let scope = parse_scope(&db, &form.scope)?;
         let role = crate::rbac::Grant::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
         db.set_group_role(group_id, scope, role).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        trace(&db, &user, None, "group_role", &format!("group {group_id}: {given} on {}", place(&db, scope)))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1702,9 +1739,11 @@ pub async fn scim_group_role_remove(
 ) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        if !st.db()?.remove_group_role(group_id, role_id)? {
+        let db = st.db()?;
+        if !db.remove_group_role(group_id, role_id)? {
             return Err(AppError::NotFound);
         }
+        trace(&db, &user, None, "group_role", &format!("group {group_id}: a role removed"))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1811,6 +1850,21 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             ));
         }
         db.save_sso_provider(&provider).map_err(AppError::bad)?;
+        // What a provider lets in is said; its secret never is
+        trace(
+            &db,
+            &user,
+            None,
+            "sso_provider",
+            &format!(
+                "saved: {} ({}, {}{}{})",
+                provider.slug,
+                provider.issuer,
+                place(&db, provider.scope),
+                if provider.auto_create { ", creates accounts" } else { "" },
+                if provider.require_mfa { ", two factors required" } else { "" }
+            ),
+        )?;
         Ok(redirect("/admin/sso".into()))
     })
 }
@@ -1883,6 +1937,7 @@ pub async fn sso_action(
         if !found {
             return Err(AppError::NotFound);
         }
+        trace(&db, &user, None, "sso_provider", &format!("{}d: {slug}", form.action))?;
         Ok(redirect("/admin/sso".into()))
     })
 }

@@ -847,7 +847,8 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
                 anyhow::bail!("Username: 3 to 32 letters, digits, '-', '_' or '.'");
             }
             let hash = auth::hash_password(&read_password(password_stdin, &username)?)?;
-            db.create_account(&username, email.as_deref(), &hash, admin)?;
+            let id = db.create_account(&username, email.as_deref(), &hash, admin)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "account_created", Some(if admin { "on the server, as an administrator" } else { "on the server" }))?;
             println!("Account '{}' created{}", username, if admin { " (admin)" } else { "" });
         }
         // Each command is one operation on the account, recorded under its own name

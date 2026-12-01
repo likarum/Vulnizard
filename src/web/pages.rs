@@ -1191,13 +1191,16 @@ pub async fn token_create(State(st): St, User(user): User, Form(form): Form<Toke
         }
         let (token, hash) = auth::new_token();
         db.create_api_token(user.id, name, &hash)?;
+        super::admin::trace(&db, &user, Some(user.id), "api_token", &format!("created: {name}"))?;
         settings_page(&db, &user, Some(&token), None)
     })
 }
 
 pub async fn token_delete(State(st): St, User(user): User, Path(id): Path<i64>) -> ActionResult {
     blocking(|| {
-        st.db()?.delete_api_token(user.id, id)?;
+        let db = st.db()?;
+        db.delete_api_token(user.id, id)?;
+        super::admin::trace(&db, &user, Some(user.id), "api_token", "removed")?;
         Ok(redirect("/settings".into()))
     })
 }
@@ -1321,7 +1324,9 @@ pub async fn org_create(State(st): St, User(user): User, Form(form): Form<NameFo
         if !auth::valid_slug(name, 1, 64) {
             return Err(AppError::Bad("Name: letters, digits, '-', '_' or '.' only.".into()));
         }
-        st.db()?.create_org(name, user.id).map_err(AppError::bad)?;
+        let db = st.db()?;
+        db.create_org(name, user.id).map_err(AppError::bad)?;
+        super::admin::trace(&db, &user, None, "organization", &format!("created: {name}"))?;
         Ok(redirect(format!("/orgs/{}", enc(name))))
     })
 }
@@ -1454,6 +1459,7 @@ pub async fn org_delete(
             return Err(AppError::Bad("Confirmation does not match the organization name.".into()));
         }
         db.delete_org(org.id)?;
+        super::admin::trace(&db, &user, None, "organization", &format!("deleted: {}", org.name))?;
         Ok(redirect("/orgs".into()))
     })
 }
@@ -1489,6 +1495,8 @@ pub async fn member_add(
         }
         super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         db.add_member(org.id, &member.username, &role.stored()).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        super::admin::trace(&db, &user, Some(member.user_id), "right_changed", &format!("organization {}: {given}", org.name))?;
         Ok(redirect(page))
     })
 }
@@ -1506,6 +1514,7 @@ pub async fn member_remove(
             super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         }
         db.remove_member(org.id, user_id).map_err(AppError::bad)?;
+        super::admin::trace(&db, &user, Some(user_id), "right_changed", &format!("organization {}: removed", org.name))?;
         Ok(redirect(format!("/orgs/{}", enc(&org.name))))
     })
 }

@@ -4244,7 +4244,7 @@ mod tests {
             trail,
             [
                 "instance_set_up", "totp_enabled", "recovery_codes_generated", "recovery_code_used", "second_step_locked",
-                "recovery_codes_generated", "recovery_code_used", "totp_removed"
+                "api_token", "recovery_codes_generated", "recovery_code_used", "totp_removed"
             ]
         );
         let activity = app.get("/settings/mfa", Some(&session)).await.body;
@@ -5819,6 +5819,72 @@ mod tests {
         assert_eq!(db.project_role(id_of(app, "chair"), project("globex", "shop")).unwrap(), Some(Role::Executive));
         assert_eq!(db.project_role(id_of(app, "mixed"), project("globex", "shop")).unwrap(), Some(Role::Viewer));
         Executives { owner, viewer, other, exec, board, chair, mixed }
+    }
+
+    /// #4: the acts of administration are written in the security log
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acts_of_administration_are_written_in_the_security_log() {
+        let app = app(open_registration());
+        let root = app.register("root").await;
+        let bob = app.register("bob").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let bob_id = id_of(&app, "bob");
+        let said = |event: &str| -> Vec<String> {
+            db.list_security_events(None, 200).unwrap().into_iter().filter(|e| e.event == event)
+                .map(|e| format!("{} about {}: {}", e.actor, e.username, e.detail.unwrap_or_default())).collect()
+        };
+        let ok = |reply: Reply| assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+
+        // Accounts and rights
+        ok(app.post("/admin/users", Some(&root), "username=carol&password=a-long-password&scope=instance&role=viewer").await);
+        assert_eq!(said("account_created"), ["root about carol: by an administrator"]);
+        ok(app.post("/orgs", Some(&bob), "name=acme").await);
+        ok(app.post("/projects", Some(&bob), "org=acme&name=infra").await);
+        api_token(&app, &bob).await;
+        assert_eq!(said("api_token"), ["bob about bob: created: t"]);
+        // (changing who administers closes the sessions of the account: bob is done here)
+        ok(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=grant_admin").await);
+        ok(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=revoke_admin").await);
+        assert_eq!(said("administrator"), ["root about bob: removed", "root about bob: given"]);
+        ok(app.post(&format!("/admin/users/{bob_id}/assign"), Some(&root), "scope=project%3Aacme%2Finfra&role=editor").await);
+        ok(app.post(&format!("/admin/users/{bob_id}/assign"), Some(&root), "scope=project%3Aacme%2Finfra&role=none").await);
+        assert_eq!(
+            said("right_changed"),
+            ["root about bob: project acme/infra: removed", "root about bob: project acme/infra: editor", "root about carol: instance: viewer"]
+        );
+        assert_eq!(said("organization"), ["bob about : created: acme"]);
+        assert_eq!(said("project"), ["bob about : created: acme/infra"]);
+
+        // Settings of the instance: what changed, never a secret
+        ok(app.post("/admin/sources", Some(&root), "interval=120&nvd_api_key=s3cr3t-key").await);
+        ok(app.post("/admin/sources/osv", Some(&root), "action=enable").await);
+        ok(app.post("/admin/mcp", Some(&root), "http_enabled=1").await);
+        ok(app.post("/admin/mcp", Some(&root), "http_enabled=1").await);
+        let settings = said("instance_setting");
+        assert_eq!(
+            settings,
+            [
+                "root about : MCP over HTTP on, writing off",
+                "root about : source osv enabled",
+                "root about : NVD API key set",
+                "root about : synchronization every 60 -> 120 minutes",
+            ]
+        );
+        assert!(!settings.concat().contains("s3cr3t"));
+
+        // Sign-on providers, provisioning tokens, API tokens
+        let provider = "name=Corp&slug=corp&issuer=https%3A%2F%2Fid.example.org&client_id=vz&client_secret=very-secret&scopes=openid";
+        ok(app.post("/admin/sso", Some(&root), provider).await);
+        ok(app.post("/admin/sso/corp", Some(&root), "action=disable").await);
+        ok(app.post("/admin/sso/corp", Some(&root), "action=delete").await);
+        let providers = said("sso_provider");
+        assert_eq!(providers, ["root about : deleted: corp", "root about : disabled: corp", "root about : saved: corp (https://id.example.org, instance)"]);
+        assert!(!providers.concat().contains("very-secret"));
+        assert_eq!(app.post("/admin/sso/scim/tokens", Some(&root), "name=idp&scope=instance").await.status, StatusCode::OK);
+        assert_eq!(said("scim_token"), ["root about : created: idp (instance)"]);
+
+        // The log still chains
+        assert!(db.check_security_log().unwrap().intact());
     }
 
     /// #5: roles composed of permissions, by the instance and by an organization

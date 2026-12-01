@@ -53,6 +53,12 @@ before 1.0, a minor version may change behaviour.
   sign-on provider. What an account holds through several roles adds up. Nobody composes or
   gives more than they hold, nor changes the role of someone who holds more; a role of an
   organization gives nothing elsewhere; a role still given cannot be removed.
+- **The acts of administration are in the security log** (#4): accounts created, the
+  administrator right given or removed, roles given, changed or removed at each level,
+  organizations and projects created or deleted, sign-on providers, provisioning tokens and
+  group roles, API tokens created or removed, and the settings of the instance (sources,
+  synchronization interval, NVD key set or removed, MCP). Who, about whom, what — never a
+  secret.
 - **Password reset by e-mail** (#40), on an instance with a mail server (`[smtp]`) and a
   public address (`web.base_url`): *Forgot your password?* on the sign-in page sends a link
   to the address of the account, good once and for 30 minutes. Asking answers the same

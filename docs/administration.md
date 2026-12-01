@@ -262,6 +262,14 @@ It can be **required**:
   removed, recovery codes generated or used, lock after too many wrong answers, reset, change of
   the requirement. Invitations are recorded there too: sent, accepted, declined, cancelled.
   Entries cannot be changed or removed.
+- The same log holds the **acts of administration**: accounts created (in the interface and on
+  the server), the administrator right given or removed, roles given, changed or removed at the
+  instance, on an organization or on a project, roles composed or removed, organizations and
+  projects created or deleted, sign-on providers saved, disabled or deleted, provisioning tokens
+  and the roles of provisioned groups, API tokens created or removed, password resets, accounts
+  suspended for not being used, and the settings of the instance (sources, synchronization
+  interval, NVD key set or removed, MCP, limits, deadlines, passwords refused). An entry says who
+  did it, about whom, and what changed; a key, a secret or a token is never written there.
 
 ## Logs that show tampering
 

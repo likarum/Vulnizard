@@ -866,6 +866,7 @@ pub async fn org_leave(State(st): St, User(user): User, Path(org): Path<String>)
         if !db.leave_org(&org, user.id)? {
             return Err(AppError::NotFound);
         }
+        super::admin::trace(&db, &user, Some(user.id), "right_changed", &format!("organization {org}: left"))?;
         Ok(redirect(if confined { "/settings" } else { "/orgs" }.into()))
     })
 }

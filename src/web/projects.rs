@@ -117,7 +117,7 @@ pub async fn projects(State(st): St, User(user): User) -> HtmlResult {
     })
 }
 
-fn create_project(db: &Database, user_id: i64, org: &Org, form: &NameForm) -> ActionResult {
+fn create_project(db: &Database, user: &crate::db::Account, org: &Org, form: &NameForm) -> ActionResult {
     require(org, Permission::ManageProjects)?;
     let name = form.name.trim();
     if !auth::valid_slug(name, 1, 64) {
@@ -127,8 +127,9 @@ fn create_project(db: &Database, user_id: i64, org: &Org, form: &NameForm) -> Ac
     if description.is_some_and(|d| d.chars().count() > 200) {
         return Err(AppError::Bad("Description: 200 characters at most.".into()));
     }
-    db.create_org_project(org.id, user_id, name, description)
+    db.create_org_project(org.id, user.id, name, description)
         .map_err(AppError::bad)?;
+    super::admin::trace(db, user, None, "project", &format!("created: {}/{name}", org.name))?;
     Ok(redirect(product_url(Some((&org.name, name)), "applications")))
 }
 
@@ -143,7 +144,7 @@ pub async fn project_create_any(State(st): St, User(user): User, Form(form): For
     blocking(|| {
         let db = st.db()?;
         let org = db.get_org(&form.org, user.id)?.ok_or(AppError::NotFound)?;
-        create_project(&db, user.id, &org, &form.project)
+        create_project(&db, &user, &org, &form.project)
     })
 }
 
@@ -156,7 +157,7 @@ pub async fn project_create(
     blocking(|| {
         let db = st.db()?;
         let org = db.get_org(&org, user.id)?.ok_or(AppError::NotFound)?;
-        create_project(&db, user.id, &org, &form)
+        create_project(&db, &user, &org, &form)
     })
 }
 
@@ -425,6 +426,7 @@ pub async fn project_delete(
             return Err(AppError::Bad("Confirmation does not match the project name.".into()));
         }
         db.delete_project_by_id(project.id, &Actor::user(user.id, &user.username))?;
+        super::admin::trace(&db, &user, None, "project", &format!("deleted: {}/{}", org.name, project.name))?;
         Ok(redirect("/projects".into()))
     })
 }
@@ -492,6 +494,8 @@ pub async fn project_member_set(
         }
         super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         db.set_project_member(project.id, member.user_id, role).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        super::admin::trace(&db, &user, Some(member.user_id), "right_changed", &format!("project {}/{}: {given}", org.name, project.name))?;
         Ok(redirect(page))
     })
 }
@@ -509,6 +513,7 @@ pub async fn project_member_remove(
             super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         }
         db.remove_project_member(project.id, user_id)?;
+        super::admin::trace(&db, &user, Some(user_id), "right_changed", &format!("project {}/{}: removed", org.name, project.name))?;
         Ok(redirect(product_url(Some((&org.name, &project.name)), "settings")))
     })
 }

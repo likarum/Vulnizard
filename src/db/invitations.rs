@@ -109,7 +109,7 @@ impl Database {
     }
 
     /// "organization acme" or "project acme / infra", for the trail
-    fn scope_name(&self, scope: Scope) -> Result<String> {
+    pub fn scope_name(&self, scope: Scope) -> Result<String> {
         let name: Option<String> = match scope {
             Scope::Organization(id) => self
                 .conn()

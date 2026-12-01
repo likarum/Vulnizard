@@ -12,7 +12,9 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::{Database, Org, OrgProject};
-use crate::rbac::{Grant, Role};
+use crate::rbac::Grant;
+#[cfg(test)]
+use crate::rbac::Role;
 
 const ROLES_SCHEMA: &str = r#"
 ALTER TABLE users ADD COLUMN instance_role TEXT CHECK(instance_role IN ('owner', 'editor', 'viewer'));
