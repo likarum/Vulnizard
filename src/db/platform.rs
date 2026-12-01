@@ -1179,8 +1179,29 @@ fn notification_matches(n: &Notification, change: &ChangeRow) -> bool {
 // Tags
 // ==========================================
 
+/// Tags an account may put on one CVE, and in all (#124): what one account
+/// stores is bounded
+pub const MAX_TAGS_PER_CVE: i64 = 20;
+pub const MAX_TAGS_PER_ACCOUNT: i64 = 5_000;
+
 impl Database {
     pub fn add_tag(&self, user_id: i64, cve_id: &str, tag: &str) -> Result<()> {
+        let (on_cve, in_all, already): (i64, i64, bool) = self.conn().query_row(
+            "SELECT (SELECT COUNT(*) FROM cve_tags WHERE user_id = ?1 AND cve_id = ?2),
+                    (SELECT COUNT(*) FROM cve_tags WHERE user_id = ?1),
+                    EXISTS (SELECT 1 FROM cve_tags WHERE user_id = ?1 AND cve_id = ?2 AND tag = ?3)",
+            params![user_id, cve_id, tag],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if already {
+            return Ok(());
+        }
+        if on_cve >= MAX_TAGS_PER_CVE {
+            return Err(anyhow!("A CVE holds at most {MAX_TAGS_PER_CVE} of your tags"));
+        }
+        if in_all >= MAX_TAGS_PER_ACCOUNT {
+            return Err(anyhow!("An account holds at most {MAX_TAGS_PER_ACCOUNT} tags: remove some first"));
+        }
         self.conn().execute(
             "INSERT OR IGNORE INTO cve_tags (user_id, cve_id, tag) VALUES (?1, ?2, ?3)",
             params![user_id, cve_id, tag],
@@ -1788,6 +1809,15 @@ mod tests {
         stub.epss_score = Some(0.1);
         db.upsert_cve(&stub).unwrap();
         db.add_tag(alice, "CVE-2023-0201", "todo").unwrap();
+        // #124: bounded per CVE; the same tag again is not one more
+        for n in 1..MAX_TAGS_PER_CVE {
+            db.add_tag(alice, "CVE-2023-0201", &format!("t{n}")).unwrap();
+        }
+        db.add_tag(alice, "CVE-2023-0201", "todo").unwrap();
+        assert!(db.add_tag(alice, "CVE-2023-0201", "one-too-many").unwrap_err().to_string().contains("at most 20"));
+        for n in 1..MAX_TAGS_PER_CVE {
+            db.remove_tag(alice, "CVE-2023-0201", &format!("t{n}")).unwrap();
+        }
         db.rebuild_catalog().unwrap();
 
 

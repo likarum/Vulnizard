@@ -365,7 +365,7 @@ pub async fn tag_add(
             return Err(AppError::Bad("Tags may only contain letters, digits, '-', '_' and '.'".into()));
         }
         db.get_cve(&id)?.ok_or(AppError::NotFound)?;
-        db.add_tag(user.id, &id, &tag)?;
+        db.add_tag(user.id, &id, &tag).map_err(AppError::bad)?;
         Ok(redirect(format!("/cve/{}", enc(&id))))
     })
 }

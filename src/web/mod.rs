@@ -716,8 +716,51 @@ async fn project_redirect(axum::extract::Path((org, project)): axum::extract::Pa
     Redirect::to(&views::product_url(Some((&org, &project)), "overview"))
 }
 
+/// A router that keeps the list of what it was given: the paths a test
+/// sweeps are the ones that are served, not what a reading of the source
+/// takes for them (#124).
+pub(crate) struct Routes<S> {
+    router: Router<S>,
+    paths: Vec<String>,
+}
+
+impl<S: Clone + Send + Sync + 'static> Routes<S> {
+    pub(crate) fn new() -> Self {
+        Self { router: Router::new(), paths: Vec::new() }
+    }
+
+    pub(crate) fn route(mut self, path: &str, handlers: axum::routing::MethodRouter<S>) -> Self {
+        self.paths.push(path.to_string());
+        self.router = self.router.route(path, handlers);
+        self
+    }
+
+    fn nest(mut self, prefix: &str, under: Routes<S>) -> Self {
+        self.paths.extend(under.paths.iter().map(|path| format!("{prefix}{path}")));
+        self.router = self.router.nest(prefix, under.router);
+        self
+    }
+
+    fn merge(mut self, other: Routes<S>) -> Self {
+        self.paths.extend(other.paths);
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    /// What is not a route: a fallback, a layer
+    fn with(mut self, change: impl FnOnce(Router<S>) -> Router<S>) -> Self {
+        self.router = change(self.router);
+        self
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
-    let ui = Router::new()
+    routes(state).0
+}
+
+/// The router, and every path it serves
+fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
+    let ui = Routes::new()
         // My products
         .route("/", get(|| async { Redirect::to("/product") }))
         .route("/product", get(product::product_all))
@@ -863,13 +906,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/static/logo.svg", get(pages::logo))
         .route("/static/logo.png", get(pages::logo_png))
         .route("/favicon.ico", get(pages::logo))
-        .fallback(|| async { AppError::NotFound })
-        .layer(middleware::from_fn_with_state(state.clone(), confined_gate))
-        .layer(middleware::from_fn_with_state(state.clone(), mfa::gate))
-        .layer(middleware::from_fn_with_state(state.clone(), page_context))
-        .layer(middleware::from_fn(csrf_guard));
+        .with(|router| {
+            router
+                .fallback(|| async { AppError::NotFound })
+                .layer(middleware::from_fn_with_state(state.clone(), confined_gate))
+                .layer(middleware::from_fn_with_state(state.clone(), mfa::gate))
+                .layer(middleware::from_fn_with_state(state.clone(), page_context))
+                .layer(middleware::from_fn(csrf_guard))
+        });
 
-    let api = Router::new()
+    let api = Routes::new()
         .route("/inventory", post(inventory::api_ingest))
         .route("/cve", get(api::cve_list))
         .route("/cve/{id}", get(api::cve_detail))
@@ -887,16 +933,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/summary/projects", get(api::summary_projects))
         .route("/organizations/{org}/projects/{project}/reports", get(api::reports))
         .route("/organizations/{org}/projects/{project}/reports/{day}", get(api::report))
-        .fallback(|| async { ApiError(AppError::NotFound) });
+        .with(|router| router.fallback(|| async { ApiError(AppError::NotFound) }));
 
-    Router::new()
+    let all = Routes::new()
         .nest("/api", api)
         .nest("/scim/v2", scim::router())
         .route("/mcp", post(mcp_http))
         .merge(ui)
-        .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(limit_in_flight))
-        .with_state(state)
+        .with(|router| router.layer(middleware::from_fn(security_headers)).layer(middleware::from_fn(limit_in_flight)));
+    (all.router.with_state(state), all.paths)
 }
 
 /// Runs the server until interrupted
@@ -1002,6 +1047,8 @@ mod tests {
     struct TestApp {
         state: Arc<AppState>,
         router: Router,
+        /// Every path the router serves
+        routes: Vec<String>,
         _dir: TempDir,
         db_path: PathBuf,
         sync_rx: std::sync::mpsc::Receiver<crate::scheduler::SyncOrder>,
@@ -1042,9 +1089,11 @@ mod tests {
             oidc_discovery: Mutex::new(Default::default()),
             oidc_retry_after: Mutex::new(Default::default()),
         });
+        let (router, routes) = routes(state.clone());
         TestApp {
-            state: state.clone(),
-            router: router(state),
+            state,
+            router,
+            routes,
             _dir: dir,
             db_path,
             sync_rx,
@@ -3949,31 +3998,11 @@ mod tests {
         assert!(trail.iter().any(|e| e.event == "invitation_accepted" && e.username == "bob" && e.detail.as_deref() == Some("project acme / infra as viewer, invited by root")));
     }
 
-    /// Every route declared in the routers, as (path, public). Read from the
-    /// source, so that a route added tomorrow is swept without anyone
-    /// remembering to list it here.
-    fn declared_routes() -> Vec<String> {
-        let marker = concat!(".rou", "te(");
-        let paths = |source: &str, prefix: &str| -> Vec<String> {
-            let source = source.split("#[cfg(test)]").next().unwrap();
-            source
-                .split(marker)
-                .skip(1)
-                .filter_map(|rest| {
-                    let start = rest.find('"')? + 1;
-                    let end = start + rest[start..].find('"')?;
-                    Some(format!("{prefix}{}", &rest[start..end]))
-                })
-                .collect()
-        };
-        let web = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
-        let (ui, rest) = web.split_once("let api = Router::new()").expect("the API router");
-        let (api, top) = rest.split_once(".nest(\"/api\", api)").expect("the top router");
-        let mut routes = paths(ui, "");
-        routes.extend(paths(api, "/api"));
-        routes.extend(paths(top, ""));
-        routes.extend(paths(include_str!("scim.rs"), "/scim/v2"));
-        routes
+    /// Every path the router serves, as the router itself recorded them while
+    /// it was built (`Routes`): a route added tomorrow is swept without
+    /// anyone remembering to list it here, however it is written.
+    fn declared_routes(app: &TestApp) -> Vec<String> {
+        app.routes.clone()
     }
 
     /// What answers without signing in: signing in itself, and static files
@@ -4006,7 +4035,7 @@ mod tests {
         assert_eq!(app.post("/admin/mcp", Some(&admin), "http_enabled=1").await.status, StatusCode::SEE_OTHER);
         let token = tokens_of(&app.post("/settings/tokens", Some(&admin), "name=t&password=a-long-password").await.body).remove(0);
 
-        let routes = declared_routes();
+        let routes = declared_routes(&app);
         assert!(routes.len() >= 110, "only {} routes found: the source is no longer read correctly", routes.len());
         for expected in ["/cve", "/admin/users", "/api/cve", "/api/security-log", "/mcp", "/scim/v2/Users", "/setup"] {
             assert!(routes.iter().any(|r| r == expected), "{expected} is not among the routes found");
@@ -6085,7 +6114,7 @@ mod tests {
         let viewer_token = api_token(&app, &world.viewer).await;
         let bearer = format!("Bearer {token}");
 
-        let routes = declared_routes();
+        let routes = declared_routes(&app);
         assert!(routes.len() >= 110, "only {} routes found: the source is no longer read correctly", routes.len());
         // Every route was looked at with an executive in mind. One more route: it is refused to an
         // executive unless it is added to CONFINED_ROUTES or CONFINED_API; decide, then count it here.
