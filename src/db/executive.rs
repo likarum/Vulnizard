@@ -217,7 +217,7 @@ impl Database {
              JOIN organizations o ON o.id = p.organization_id
              JOIN project_summary_access pa ON pa.project_id = p.id
              WHERE pa.user_id = ?1 ORDER BY o.name, p.name",
-            role = super::roles::role_of("pa.rank")
+            role = super::roles::role_of("pa.perms")
         ))?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -245,13 +245,13 @@ impl Database {
             .query_row(
                 &format!(
                     "SELECT o.id, o.name, {role}, p.id, p.name,
-                            CASE WHEN pa.rank >= 1 THEN p.description END,
-                            CASE WHEN pa.rank >= 1 THEN (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id) ELSE 0 END
+                            CASE WHEN pa.perms & 2 != 0 THEN p.description END,
+                            CASE WHEN pa.perms & 2 != 0 THEN (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id) ELSE 0 END
                      FROM projects p
                      JOIN organizations o ON o.id = p.organization_id
                      JOIN {view} pa ON pa.project_id = p.id AND pa.user_id = ?3
                      WHERE o.name = ?1 AND p.name = ?2",
-                    role = super::roles::role_of("pa.rank"),
+                    role = super::roles::role_of("pa.perms"),
                     view = reach.project_view(),
                 ),
                 params![org, project, user_id],
@@ -281,7 +281,7 @@ impl Database {
             .query_row(
                 &format!(
                     "SELECT {role} FROM org_summary_access a WHERE a.organization_id = ?1 AND a.user_id = ?2",
-                    role = super::roles::role_of("a.rank")
+                    role = super::roles::role_of("a.perms")
                 ),
                 params![org_id, user_id],
                 |r| r.get(0),
@@ -302,13 +302,19 @@ impl Database {
         let confined: Option<bool> = self
             .conn()
             .query_row(
-                "SELECT u.is_admin = 0 AND COUNT(r.role) > 0 AND COALESCE(SUM(r.role != 'executive'), 0) = 0
+                // A role that reads (bit 2) is above the figures; one that no longer exists counts for nothing
+                "SELECT u.is_admin = 0 AND COUNT(r.perms) > 0 AND COALESCE(SUM(r.perms & 2 != 0), 0) = 0
                  FROM users u LEFT JOIN (
-                     SELECT id AS user_id, instance_role AS role FROM users WHERE instance_role IS NOT NULL
-                     UNION ALL SELECT user_id, role FROM memberships
-                     UNION ALL SELECT user_id, role FROM project_memberships
-                     UNION ALL SELECT gm.user_id, gr.role FROM scim_group_members gm
-                               JOIN scim_group_roles gr ON gr.group_id = gm.group_id
+                     SELECT g.user_id,
+                            CASE g.role WHEN 'owner' THEN 127 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
+                                 ELSE (SELECT c.permissions FROM custom_roles c WHERE g.role = 'custom:' || c.id) END AS perms
+                     FROM (
+                         SELECT id AS user_id, instance_role AS role FROM users WHERE instance_role IS NOT NULL
+                         UNION ALL SELECT user_id, role FROM memberships
+                         UNION ALL SELECT user_id, role FROM project_memberships
+                         UNION ALL SELECT gm.user_id, gr.role FROM scim_group_members gm
+                                   JOIN scim_group_roles gr ON gr.group_id = gm.group_id
+                     ) g
                  ) r ON r.user_id = u.id
                  WHERE u.id = ?1 GROUP BY u.id",
                 params![user_id],

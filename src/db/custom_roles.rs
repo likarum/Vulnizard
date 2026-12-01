@@ -1,0 +1,336 @@
+//! Roles composed of permissions (#5, schema v40).
+//!
+//! The four built-in roles are four sets of permissions; an administrator
+//! composes others for the whole instance, and whoever manages the members
+//! of an organization composes others for that organization and its
+//! projects. A composed role is given wherever a built-in one is: to a
+//! member, by an invitation, by a provisioned group, as the default role of a
+//! sign-on provider. It is stored as `custom:<id>`.
+//!
+//! The access views no longer rank roles: they give the set of permissions
+//! an account holds on an organization or a project, the union of the sets
+//! of every role it holds there. A role of an organization given outside of
+//! it, or a role that no longer exists, gives nothing.
+
+use anyhow::{anyhow, bail, Result};
+use rusqlite::{params, OptionalExtension};
+
+use crate::db::{Actor, Database};
+use crate::rbac::{Grant, Permission, Role};
+
+/// Tables holding a role, with the column that holds it
+const ROLE_COLUMNS: [(&str, &str); 6] = [
+    ("users", "instance_role"),
+    ("memberships", "role"),
+    ("project_memberships", "role"),
+    ("oidc_providers", "default_role"),
+    ("scim_group_roles", "role"),
+    ("invitations", "role"),
+];
+const BUILTIN_ROLES: &str = "IN ('owner', 'editor', 'viewer', 'executive')";
+
+/// SQL: the permissions of the role held in `role`, given in the
+/// organization `org` (NULL for the instance). NULL for a role that is not
+/// one, or that belongs to another organization.
+fn perms_of(role: &str, org: &str) -> String {
+    format!(
+        "CASE {role} WHEN 'owner' THEN 127 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
+              ELSE (SELECT c.permissions FROM custom_roles c
+                    WHERE {role} = 'custom:' || c.id AND (c.organization_id IS NULL OR c.organization_id = {org})) END"
+    )
+}
+
+/// SQL: the union of the sets of a group of rows (there is no aggregate that
+/// ORs bits: each bit is taken on its own)
+const UNION_OF_PERMS: &str =
+    "MAX(perms & 1) | MAX(perms & 2) | MAX(perms & 4) | MAX(perms & 8) | MAX(perms & 16) | MAX(perms & 32) | MAX(perms & 64)";
+
+/// SQL: an organization that requires a second factor stays closed to an
+/// account with a password and no second factor
+const WITHOUT_SECOND_FACTOR: &str = "o.require_mfa = 1 AND u.password_hash IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM mfa_totp t WHERE t.user_id = u.id AND t.confirmed = 1)
+      AND NOT EXISTS (SELECT 1 FROM mfa_passkeys k WHERE k.user_id = u.id)";
+
+fn access_views() -> String {
+    format!(
+        r#"
+DROP VIEW IF EXISTS project_access;
+DROP VIEW IF EXISTS org_access;
+DROP VIEW IF EXISTS project_summary_access;
+DROP VIEW IF EXISTS org_summary_access;
+
+-- What an account holds on an organization: the union of its roles there
+CREATE VIEW org_summary_access AS
+SELECT a.user_id, a.organization_id, a.perms FROM (
+    SELECT user_id, organization_id, {union} AS perms FROM (
+        SELECT user_id, organization_id, {member} AS perms FROM memberships
+        UNION ALL
+        SELECT u.id, o.id, {instance}
+        FROM users u JOIN organizations o WHERE u.instance_role IS NOT NULL
+        UNION ALL
+        SELECT gm.user_id, o.id, {group}
+        FROM scim_group_members gm
+        JOIN scim_group_roles gr ON gr.group_id = gm.group_id
+        JOIN organizations o ON gr.level = 'instance' OR (gr.level = 'organization' AND gr.target_id = o.id)
+        WHERE gr.level IN ('instance', 'organization')
+    ) WHERE perms IS NOT NULL GROUP BY user_id, organization_id
+) a
+WHERE NOT EXISTS (
+    SELECT 1 FROM organizations o JOIN users u ON u.id = a.user_id
+    WHERE o.id = a.organization_id AND {closed}
+);
+
+-- May read the organization
+CREATE VIEW org_access AS
+SELECT user_id, organization_id, perms FROM org_summary_access WHERE perms & 2 != 0;
+
+-- What an account holds on a project: what it holds on its organization, and its roles on the project
+CREATE VIEW project_summary_access AS
+SELECT a.user_id, a.project_id, a.perms FROM (
+    SELECT user_id, project_id, {union} AS perms FROM (
+        SELECT a.user_id, p.id AS project_id, a.perms
+        FROM org_summary_access a JOIN projects p ON p.organization_id = a.organization_id
+        UNION ALL
+        SELECT pm.user_id, pm.project_id, {project_member}
+        FROM project_memberships pm JOIN projects p ON p.id = pm.project_id
+        UNION ALL
+        SELECT gm.user_id, gr.target_id, {project_group}
+        FROM scim_group_members gm JOIN scim_group_roles gr ON gr.group_id = gm.group_id
+        JOIN projects p ON p.id = gr.target_id
+        WHERE gr.level = 'project'
+    ) WHERE perms IS NOT NULL GROUP BY user_id, project_id
+) a
+WHERE NOT EXISTS (
+    SELECT 1 FROM projects p
+    JOIN organizations o ON o.id = p.organization_id
+    JOIN users u ON u.id = a.user_id
+    WHERE p.id = a.project_id AND {closed}
+);
+
+-- May read the project
+CREATE VIEW project_access AS
+SELECT user_id, project_id, perms FROM project_summary_access WHERE perms & 2 != 0;
+"#,
+        union = UNION_OF_PERMS,
+        member = perms_of("role", "organization_id"),
+        instance = perms_of("u.instance_role", "NULL"),
+        group = perms_of("gr.role", "CASE gr.level WHEN 'organization' THEN gr.target_id END"),
+        project_member = perms_of("pm.role", "p.organization_id"),
+        project_group = perms_of("gr.role", "p.organization_id"),
+        closed = WITHOUT_SECOND_FACTOR,
+    )
+}
+
+/// A role composed of permissions
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomRole {
+    pub id: i64,
+    /// The organization it belongs to; none for a role of the instance
+    pub org_id: Option<i64>,
+    pub org: Option<String>,
+    pub name: String,
+    pub role: Role,
+    /// How many times it is given (members, invitations, groups, providers)
+    pub in_use: i64,
+}
+
+impl CustomRole {
+    pub fn grant(&self) -> Grant {
+        Grant::Custom(self.id)
+    }
+}
+
+fn valid_role_name(name: &str) -> bool {
+    let reserved = ["owner", "editor", "viewer", "executive", "custom", "rights", "admin", "administrator", "none"];
+    (2..=40).contains(&name.chars().count())
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        && name.trim() == name
+        && !reserved.iter().any(|r| r.eq_ignore_ascii_case(name))
+}
+
+impl Database {
+    /// v40: roles composed of permissions. The tables holding a role accept
+    /// `custom:<id>`, and the access views give sets of permissions.
+    pub(super) fn migrate_custom_roles(&self) -> Result<()> {
+        self.conn().execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
+        let result = (|| -> Result<()> {
+            let tx = self.write_tx()?;
+            tx.execute_batch(
+                "DROP VIEW IF EXISTS project_access; DROP VIEW IF EXISTS org_access;
+                 DROP VIEW IF EXISTS project_summary_access; DROP VIEW IF EXISTS org_summary_access;
+                 CREATE TABLE IF NOT EXISTS custom_roles (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL COLLATE NOCASE,
+                     permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 127),
+                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_roles_name ON custom_roles(COALESCE(organization_id, 0), name);",
+            )?;
+            for (table, column) in ROLE_COLUMNS {
+                let before = format!("{column} {BUILTIN_ROLES})");
+                let after = format!("{column} {BUILTIN_ROLES} OR {column} GLOB 'custom:[1-9]*')");
+                let rebuilt = super::executive::rebuild_table(&tx, table, |sql| if sql.contains(&after) { sql.to_string() } else { sql.replace(&before, &after) })?;
+                let accepts: bool = tx.query_row(
+                    "SELECT instr(sql, ?2) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table, after],
+                    |r| r.get(0),
+                )?;
+                if !accepts {
+                    bail!("schema v40: the roles of {table} are not where they were expected (rebuilt: {rebuilt})");
+                }
+            }
+            tx.execute_batch(&access_views())?;
+            let broken: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if broken > 0 {
+                bail!("schema v40: {broken} broken references after rebuilding the role tables");
+            }
+            tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '40')", [])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        self.conn().execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")?;
+        result
+    }
+
+    fn custom_roles_where(&self, condition: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<CustomRole>> {
+        let uses: String = ROLE_COLUMNS
+            .iter()
+            .map(|(table, column)| format!("(SELECT COUNT(*) FROM {table} WHERE {column} = 'custom:' || c.id)"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT c.id, c.organization_id, o.name, c.name, c.permissions, {uses}
+             FROM custom_roles c LEFT JOIN organizations o ON o.id = c.organization_id
+             WHERE {condition} ORDER BY c.organization_id IS NOT NULL, c.name"
+        ))?;
+        let rows = stmt
+            .query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, u8>(4)?, r.get(5)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, org_id, org, name, bits, in_use)| Some(CustomRole { id, org_id, org, name, role: Role::from_bits(bits)?, in_use }))
+            .collect())
+    }
+
+    /// The roles composed for the instance (`None`) or for one organization
+    pub fn list_custom_roles(&self, org_id: Option<i64>) -> Result<Vec<CustomRole>> {
+        self.custom_roles_where("c.organization_id IS ?1", &[&org_id])
+    }
+
+    /// The composed roles that can be given in an organization (those of
+    /// the instance and its own), or at the instance (`None`: its own only)
+    pub fn available_custom_roles(&self, org_id: Option<i64>) -> Result<Vec<CustomRole>> {
+        self.custom_roles_where("c.organization_id IS NULL OR c.organization_id = ?1", &[&org_id])
+    }
+
+    pub fn get_custom_role(&self, id: i64) -> Result<Option<CustomRole>> {
+        Ok(self.custom_roles_where("c.id = ?1", &[&id])?.into_iter().next())
+    }
+
+    /// The permissions a grant gives in an organization (`None`: at the
+    /// instance). An error for a role that does not exist or belongs elsewhere.
+    pub fn resolve_grant(&self, grant: Grant, org_id: Option<i64>) -> Result<Role> {
+        match grant {
+            Grant::Builtin(role) if role.is_builtin() => Ok(role),
+            Grant::Builtin(_) => Err(anyhow!("Unknown role")),
+            Grant::Custom(id) => self
+                .get_custom_role(id)?
+                .filter(|custom| custom.org_id.is_none() || custom.org_id == org_id)
+                .map(|custom| custom.role)
+                .ok_or_else(|| anyhow!("Unknown role")),
+        }
+    }
+
+    /// The organization of a project: where its roles are looked up
+    pub(super) fn org_of_project(&self, project_id: i64) -> Result<Option<i64>> {
+        Ok(self.conn().query_row("SELECT organization_id FROM projects WHERE id = ?1", params![project_id], |r| r.get(0)).optional()?)
+    }
+
+    /// Creates a composed role (`id` none) or changes one. The name is unique
+    /// where the role belongs. Written in the security log.
+    pub fn save_custom_role(&self, id: Option<i64>, org_id: Option<i64>, name: &str, role: Role, actor: &Actor) -> Result<i64> {
+        let name = name.trim();
+        if !valid_role_name(name) {
+            bail!("Name of the role: 2 to 40 letters, digits, spaces, '-', '_' or '.', and not the name of a built-in role");
+        }
+        let taken: bool = self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM custom_roles WHERE organization_id IS ?1 AND name = ?2 AND id IS NOT ?3)",
+            params![org_id, name, id],
+            |r| r.get(0),
+        )?;
+        if taken {
+            bail!("A role with this name already exists here");
+        }
+        let said = |role: Role| role.permissions().iter().map(|p| p.key()).collect::<Vec<_>>().join(", ");
+        let place = match org_id {
+            Some(org) => self
+                .conn()
+                .query_row("SELECT 'organization ' || name FROM organizations WHERE id = ?1", params![org], |r| r.get::<_, String>(0))
+                .optional()?
+                .ok_or_else(|| anyhow!("Unknown organization"))?,
+            None => "instance".to_string(),
+        };
+        let id = match id {
+            Some(id) => {
+                let changed = self.conn().execute(
+                    "UPDATE custom_roles SET name = ?1, permissions = ?2 WHERE id = ?3 AND organization_id IS ?4",
+                    params![name, role.bits(), id, org_id],
+                )?;
+                if changed == 0 {
+                    bail!("Unknown role");
+                }
+                id
+            }
+            None => {
+                self.conn().execute(
+                    "INSERT INTO custom_roles (organization_id, name, permissions) VALUES (?1, ?2, ?3)",
+                    params![org_id, name, role.bits()],
+                )?;
+                self.conn().last_insert_rowid()
+            }
+        };
+        self.log_security_event(actor, None, "role_defined", Some(&format!("{place}: {name} ({})", said(role))))?;
+        Ok(id)
+    }
+
+    /// Removes a composed role nobody holds. One that is still given is kept:
+    /// removing it would silently take rights away.
+    pub fn delete_custom_role(&self, id: i64, org_id: Option<i64>, actor: &Actor) -> Result<()> {
+        let Some(custom) = self.get_custom_role(id)?.filter(|custom| custom.org_id == org_id) else {
+            bail!("Unknown role");
+        };
+        if custom.in_use > 0 {
+            bail!("This role is still given {} time(s): give another one first", custom.in_use);
+        }
+        self.conn().execute("DELETE FROM custom_roles WHERE id = ?1", params![id])?;
+        let place = custom.org.map(|org| format!("organization {org}")).unwrap_or_else(|| "instance".into());
+        self.log_security_event(actor, None, "role_removed", Some(&format!("{place}: {}", custom.name)))?;
+        Ok(())
+    }
+
+    /// Name of every composed role by what is stored where it is given
+    /// (`custom:<id>`): what a page shows instead
+    pub fn role_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn().prepare("SELECT 'custom:' || id, name FROM custom_roles")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// What a page shows for a role as it is stored or as the access views give it
+pub fn role_label(names: &std::collections::HashMap<String, String>, stored: &str) -> String {
+    if let Some(name) = names.get(stored) {
+        return name.clone();
+    }
+    match Role::parse(stored) {
+        Some(role) if role.is_builtin() => stored.to_string(),
+        // Several roles together, none of the built-in ones: say what they add up to
+        Some(role) => {
+            let held: Vec<&str> = role.permissions().into_iter().filter(|p| *p != Permission::Summary).map(|p| p.key()).collect();
+            format!("custom ({})", held.join(", ").replace('_', " "))
+        }
+        None if stored.starts_with("custom:") => "removed role".to_string(),
+        None => stored.to_string(),
+    }
+}

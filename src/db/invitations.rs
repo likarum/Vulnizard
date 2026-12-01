@@ -142,7 +142,7 @@ impl Database {
             .query_row(
                 &format!(
                     "SELECT {role} FROM users u JOIN {view} AND a.user_id = u.id WHERE u.id = ?1 AND u.disabled = 0",
-                    role = super::roles::role_of("a.rank")
+                    role = super::roles::role_of("a.perms")
                 ),
                 params![user_id, scope.id()],
                 |r| r.get(0),

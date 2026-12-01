@@ -49,11 +49,13 @@ SELECT user_id, project_id, MAX(rank) AS rank FROM (
 INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '12');
 "#;
 
-/// SQL expression turning a rank of the access views into a role name
-pub(super) const ROLE_OF_RANK: &str = "CASE {rank} WHEN 3 THEN 'owner' WHEN 2 THEN 'editor' WHEN 1 THEN 'viewer' ELSE 'executive' END";
+/// SQL expression turning a set of permissions of the access views into
+/// what `Role::parse` reads: the name of a built-in role, or `rights:<bits>`
+pub(super) const ROLE_OF_PERMS: &str =
+    "CASE {perms} WHEN 127 THEN 'owner' WHEN 15 THEN 'editor' WHEN 3 THEN 'viewer' WHEN 1 THEN 'executive' ELSE 'rights:' || {perms} END";
 
-pub(super) fn role_of(rank_column: &str) -> String {
-    ROLE_OF_RANK.replace("{rank}", rank_column)
+pub(super) fn role_of(perms_column: &str) -> String {
+    ROLE_OF_PERMS.replace("{perms}", perms_column)
 }
 
 /// One right of a user, at one of the three levels

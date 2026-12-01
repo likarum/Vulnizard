@@ -107,6 +107,8 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("password_sign_in", "Sign-in with a password allowed or refused"),
     ("inactivity_delay", "Delay before unused accounts are suspended changed"),
     ("project_limits", "Limits of a project changed"),
+    ("role_defined", "Role composed or changed"),
+    ("role_removed", "Composed role removed"),
 ];
 
 #[derive(Debug, Clone)]

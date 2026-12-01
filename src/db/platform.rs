@@ -688,7 +688,7 @@ impl Database {
             "SELECT o.id, o.name, {role} FROM organizations o
              JOIN org_access a ON a.organization_id = o.id
              WHERE a.user_id = ?1 ORDER BY o.name",
-            role = super::roles::role_of("a.rank")
+            role = super::roles::role_of("a.perms")
         ))?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -712,7 +712,7 @@ impl Database {
                     "SELECT o.id, o.name, {role} FROM organizations o
                      JOIN org_access a ON a.organization_id = o.id
                      WHERE o.name = ?1 AND a.user_id = ?2",
-                    role = super::roles::role_of("a.rank")
+                    role = super::roles::role_of("a.perms")
                 ),
                 params![name, user_id],
                 |r| {
@@ -894,7 +894,7 @@ impl Database {
             .query_row(
                 &format!(
                     "SELECT {role} FROM project_summary_access pa WHERE pa.project_id = ?1 AND pa.user_id = ?2",
-                    role = super::roles::role_of("pa.rank")
+                    role = super::roles::role_of("pa.perms")
                 ),
                 params![project_id, user_id],
                 |r| r.get(0),
