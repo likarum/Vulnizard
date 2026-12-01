@@ -31,6 +31,14 @@ before 1.0, a minor version may change behaviour.
   may hold (200), API tokens an account may hold (20).
 - **Changes of the remediation delays are listed on the page of the organization** (#124):
   when, what, by whom — its own and those of the instance, which apply to it too.
+- **Single sign-on** (#8, #20):
+  - the **signature of the ID token** is checked against the keys the provider publishes;
+  - **signing out** goes on to the provider when it publishes where a session is closed;
+  - **GitHub** and GitHub Enterprise Server sign in (OAuth 2.0, the identity read from the API);
+  - a provider can be **required to assert two factors** (`amr` holding `mfa`, an `acr` listed
+    for it, or two-factor authentication on at GitHub);
+  - **passwords can be refused** on the whole instance, by an administrator signed in through
+    a provider; `vulnizard user password-sign-in on` allows them again.
 - An invitation says when the organization **requires two-step sign-in** (#124).
 - An account confined to the figures (executive) can **leave** an organization, from its
   settings (#124).

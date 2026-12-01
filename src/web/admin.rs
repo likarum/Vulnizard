@@ -1265,6 +1265,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
             return scim_page(&st, &db, &user, None, q.new.is_some());
         }
         let providers = db.list_sso_providers()?;
+        let password_allowed = settings::password_sign_in(&db)?;
         let from_config = st.config.oidc.as_ref().map(Provider::from_config);
         let editing = q.edit.as_deref().and_then(|slug| providers.iter().find(|p| p.slug == slug));
         let preset = q.preset.as_deref().and_then(preset);
@@ -1350,6 +1351,24 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                 }
 
                 @if !show_form {
+                    h2 { "Sign-in with a password" }
+                    @if password_allowed {
+                        p.muted {
+                            "Accounts with a password sign in with it. Refused, the instance is entered through the providers above "
+                            "(and passkeys); nobody registers with a password, and the API takes tokens only. "
+                            "On the server, " code { "vulnizard user password-sign-in on" } " allows it again."
+                        }
+                        form.inline method="post" action="/admin/password-sign-in" {
+                            input type="hidden" name="allowed" value="0";
+                            button.small.danger type="submit" { "Refuse passwords" }
+                        }
+                    } @else {
+                        p { strong { "Refused: " } "the instance is entered through its providers." }
+                        form.inline method="post" action="/admin/password-sign-in" {
+                            input type="hidden" name="allowed" value="1";
+                            button.small type="submit" { "Allow passwords again" }
+                        }
+                    }
                     p { strong { "Add a provider: " } }
                     div.chips {
                         a href="/admin/sso?new=1" { "Generic OpenID Connect" }
@@ -1733,6 +1752,56 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             ));
         }
         db.save_sso_provider(&provider).map_err(AppError::bad)?;
+        Ok(redirect("/admin/sso".into()))
+    })
+}
+
+#[derive(Deserialize)]
+pub struct PasswordSignInForm {
+    #[serde(default)]
+    allowed: String,
+}
+
+/// Allows or refuses the sign-in with a password. It is only refused by an
+/// administrator who is signed in through a provider of the instance at that
+/// moment: one who could not come back that way would lock everybody out.
+pub async fn password_sign_in(
+    State(st): St,
+    User(user): User,
+    parts: axum::http::request::Parts,
+    Form(form): Form<PasswordSignInForm>,
+) -> ActionResult {
+    require_admin(&user)?;
+    blocking(|| {
+        let db = st.db()?;
+        let allowed = form.allowed == "1";
+        if !allowed {
+            let through = super::session_token(&parts)
+                .map(|token| db.session_provider(&auth::hash_token(&token)))
+                .transpose()?
+                .flatten()
+                .map(|(slug, _)| slug);
+            let of_instance = |slug: &str| {
+                super::oidc::enabled_providers(&st, &db)
+                    .map(|providers| providers.iter().any(|p| p.slug == slug && p.scope == crate::db::Scope::Instance))
+            };
+            if !through.as_deref().map(of_instance).transpose()?.unwrap_or(false) {
+                return Err(AppError::Bad(
+                    "Sign in through a single sign-on provider of the instance first: refusing passwords from a session \
+                     opened with one would leave you no way back."
+                        .into(),
+                ));
+            }
+        }
+        if settings::password_sign_in(&db)? != allowed {
+            settings::set_password_sign_in(&db, allowed)?;
+            db.log_security_event(
+                &crate::db::Actor::user(user.id, &user.username),
+                None,
+                "password_sign_in",
+                Some(if allowed { "allowed" } else { "refused" }),
+            )?;
+        }
         Ok(redirect("/admin/sso".into()))
     })
 }

@@ -107,6 +107,24 @@ configuration file and apply without restart.
     given at the first sign-in. Accounts coming from a scoped provider can only hold rights inside that
     scope and can never be administrators.
   - A provider can also be declared in the configuration file (`[oidc]`, see `config.example.toml`).
+  - **The signature of the ID token is checked** against the keys the provider publishes
+    (`jwks_uri`), on top of its issuer, audience, expiry and nonce. A provider that publishes no keys
+    is still accepted, for what its token endpoint answers over TLS, and the log says so.
+  - **Signing out** of a session opened by a provider goes on to the provider, when it publishes
+    where a session is closed (`end_session_endpoint`); the session is closed here in any case.
+  - **GitHub** (and GitHub Enterprise Server) is not OpenID Connect: add it with the kind *GitHub*.
+    The identity is read from its API: the account is bound to the numeric id (a renamed login stays
+    the same account), the address is the primary verified one, and the organizations the token may
+    list are its groups (scope `read:org`). `github.com` is a public provider: allowed email domains
+    are required to create accounts.
+  - **Two factors asserted by the provider** (optional, per provider): a sign-in is refused unless
+    the ID token carries `"mfa"` in `amr`, or an `acr` listed for the provider; with GitHub, unless the
+    account has two-factor authentication on. Off by default: many providers say nothing.
+  - **Refusing passwords**: in *Admin → Single sign-on*, an administrator signed in through a
+    provider of the instance can refuse the sign-in with a password on the whole instance. The
+    sign-in page then only shows the providers and the passkey, nobody registers with a password, and
+    the API takes tokens only. Sessions already open stay. `vulnizard user password-sign-in on`, on the
+    server, allows passwords again when the provider is lost.
 
 - **SCIM 2.0** (`<web.base_url>/scim/v2`): your identity provider creates, updates and deactivates
   accounts and groups (Users, Groups, PATCH, filters, pagination). Tokens are created in
@@ -193,7 +211,8 @@ It can be **required**:
 - Passkeys are bound to the host of `web.base_url`: browsers only allow them over HTTPS (or on
   `localhost`), never on a bare IP address. Otherwise only the authenticator app is offered.
 - Accounts that only sign in through SSO are not concerned: their second step belongs to the
-  identity provider.
+  identity provider. A provider can be set to refuse a sign-in it does not say was made with two
+  factors (see single sign-on above).
 - API tokens are not asked for a second step, but creating one asks for the password again.
   Signing in to the API with a password (HTTP Basic) is refused once a second factor is set or
   required by the instance.

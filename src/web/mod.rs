@@ -400,6 +400,9 @@ impl FromRequestParts<Arc<AppState>> for ApiUser {
                     .decode(encoded.trim())
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok());
+                if !crate::settings::password_sign_in(&db)? {
+                    return Ok(None);
+                }
                 if let Some((username, password)) = decoded.as_deref().and_then(|d| d.split_once(':')) {
                     // A password alone is not enough once a second factor is set or required: use a token
                     let from = pages::Attempt::Client(client_address(parts, &state.config.web.trusted_proxies));
@@ -842,6 +845,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(admin::scim_group_role_remove),
         )
         .route("/admin/sso/{slug}", post(admin::sso_action))
+        .route("/admin/password-sign-in", post(admin::password_sign_in))
         .route("/static/app.css", get(pages::stylesheet))
         .route("/static/logo.svg", get(pages::logo))
         .route("/static/logo.png", get(pages::logo_png))
@@ -3314,6 +3318,47 @@ mod tests {
         assert_eq!((out.status, out.location.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
     }
 
+    /// #8: passwords can be refused on the whole instance, by an administrator who came in by a provider
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passwords_can_be_refused_by_an_administrator_signed_in_through_a_provider() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.web.allow_registration = true;
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let local = app.register("root").await;
+        assert!(db.list_accounts().unwrap()[0].is_admin);
+
+        // From a session opened with a password there would be no way back
+        let refused = app.post("/admin/password-sign-in", Some(&local), "allowed=0").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(crate::settings::password_sign_in(&db).unwrap());
+
+        // The administrator of the provider (group "admins") may
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let sso = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await.cookie.unwrap();
+        assert!(app.get("/admin/sso", Some(&sso)).await.body.contains("Refuse passwords"));
+        assert_eq!(app.post("/admin/password-sign-in", Some(&sso), "allowed=0").await.status, StatusCode::SEE_OTHER);
+        assert!(!crate::settings::password_sign_in(&db).unwrap());
+        assert!(app.get("/admin/sso", Some(&sso)).await.body.contains("Allow passwords again"));
+
+        // The page no longer offers the form, and a password is refused wherever it is sent
+        let page = app.get("/login", None).await.body;
+        assert!(!page.contains(r#"name="password""#) && page.contains("Log in with Mock"), "{page}");
+        let attempt = app.post("/login", None, "username=root&password=correct-horse-battery-staple").await;
+        assert_eq!(attempt.status, StatusCode::FORBIDDEN);
+        assert!(attempt.cookie.is_none());
+        assert_eq!(app.get("/register", None).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/register", None, "username=newcomer&password=correct-horse-battery-staple").await.status, StatusCode::BAD_REQUEST);
+        // Sessions already open stay; it is written in the security log
+        assert_eq!(app.get("/admin/users", Some(&local)).await.status, StatusCode::OK);
+        assert!(db.list_security_events(None, 10).unwrap().iter().any(|e| e.event == "password_sign_in"));
+
+        // Allowed again (what the command line does too)
+        assert_eq!(app.post("/admin/password-sign-in", Some(&local), "allowed=1").await.status, StatusCode::SEE_OTHER);
+        assert!(app.get("/login", None).await.body.contains(r#"name="password""#));
+    }
+
     /// #8: GitHub is OAuth 2.0 without an ID token; the identity is read from its API
     #[tokio::test(flavor = "multi_thread")]
     async fn github_signs_in_without_an_id_token() {
@@ -5699,7 +5744,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 127;
+    const CLASSIFIED_ROUTES: usize = 128;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

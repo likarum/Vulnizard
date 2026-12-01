@@ -820,13 +820,31 @@ pub(super) fn auth_page(
     sso: &[(String, String)],
     passkeys: bool,
 ) -> Markup {
+    auth_page_with(title, error, register, show_register_link, sso, passkeys, true)
+}
+
+/// The sign-in page. Without `password`, the instance refuses passwords: the
+/// form is not shown, only the providers and the passkey.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn auth_page_with(
+    title: &str,
+    error: Option<&str>,
+    register: bool,
+    show_register_link: bool,
+    sso: &[(String, String)],
+    passkeys: bool,
+    password: bool,
+) -> Markup {
     page(
         title,
         None,
         html! {
             h1 { (title) }
             @if let Some(e) = error { p.error { (e) } }
-            form.stack.card method="post" action=(if register { "/register" } else { "/login" }) {
+            @if !password {
+                p.muted { "This instance does not sign in with a password." }
+            }
+            @if password { form.stack.card method="post" action=(if register { "/register" } else { "/login" }) {
                 label { "Username" input type="text" name="username" required autofocus autocomplete="username"; }
                 @if register {
                     label { "Email (optional)" input type="email" name="email" autocomplete="email"; }
@@ -840,7 +858,7 @@ pub(super) fn auth_page(
                     p.muted { (auth::PASSWORD_RULES) }
                 }
                 button type="submit" { (title) }
-            }
+            } }
             @if !register {
                 @if passkeys {
                     form.stack id="passkey-signin" {
@@ -891,7 +909,9 @@ pub async fn login_form(State(st): St) -> ActionResult {
         if sso.is_empty() && st.db()?.setup_is_open()? {
             return Ok(Redirect::to("/setup").into_response());
         }
-        Ok(auth_page("Log in", None, false, registration_open(&st), &sso, super::mfa::passkeys_available(&st)).into_response())
+        let password = crate::settings::password_sign_in(&st.db()?)?;
+        Ok(auth_page_with("Log in", None, false, password && registration_open(&st), &sso, super::mfa::passkeys_available(&st), password)
+            .into_response())
     })
 }
 
@@ -909,6 +929,21 @@ pub async fn login(
 ) -> ActionResult {
     blocking(|| {
         let db = st.db()?;
+        if !crate::settings::password_sign_in(&db)? {
+            return Ok((
+                axum::http::StatusCode::FORBIDDEN,
+                auth_page_with(
+                    "Log in",
+                    Some("Sign-in with a password is disabled on this instance."),
+                    false,
+                    false,
+                    &super::oidc::login_buttons(&st),
+                    super::mfa::passkeys_available(&st),
+                    false,
+                ),
+            )
+                .into_response());
+        }
         let username = form.username.trim();
         let from = match known_device(&db, &headers, username) {
             Some(mark) => Attempt::KnownDevice(mark),
@@ -936,7 +971,7 @@ pub async fn register_form(State(st): St) -> ActionResult {
         if st.db()?.setup_is_open()? {
             return Ok(Redirect::to("/setup").into_response());
         }
-        if !registration_open(&st) {
+        if !registration_open(&st) || !crate::settings::password_sign_in(&st.db()?)? {
             return Err(AppError::Bad("Registration is disabled on this instance.".into()));
         }
         Ok(auth_page("Register", None, true, false, &[], false).into_response())
@@ -954,7 +989,8 @@ pub struct RegisterForm {
 pub async fn register(State(st): St, Form(form): Form<RegisterForm>) -> ActionResult {
     blocking(|| {
         let db = st.db()?;
-        if !registration_open(&st) {
+        // An account registered here has a password and nothing else to sign in with
+        if !registration_open(&st) || !crate::settings::password_sign_in(&db)? {
             return Err(AppError::Bad("Registration is disabled on this instance.".into()));
         }
         // The first account is the administrator: it is not left to whoever registers

@@ -103,6 +103,7 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("invitation_cancelled", "Invitation cancelled"),
     ("remediation_delays", "Remediation deadlines changed"),
     ("account_limits", "Limits of accounts and organizations changed"),
+    ("password_sign_in", "Sign-in with a password allowed or refused"),
     ("project_limits", "Limits of a project changed"),
 ];
 
