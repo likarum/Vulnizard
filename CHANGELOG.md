@@ -3,7 +3,7 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
-## 0.4.0
+## 0.3.7
 
 ### Upgrade notes
 
@@ -25,7 +25,7 @@ before 1.0, a minor version may change behaviour.
 - **The audit events can no longer be changed or removed in the database** (triggers). A
   script that rewrote `watchlist_events` by hand is refused; deleting an organization still
   removes its history.
-- **Audit exports written by 0.4.0 are checked with 0.4.0**: an event may carry two new
+- **Audit exports written by 0.3.7 are checked with 0.3.7**: an event may carry two new
   fields, hashed in the chain where they are set. Events written before verify as they did,
   and so do earlier exports.
 - **SMTP on port 25 with a username and a password now requires TLS** (STARTTLS). A relay that

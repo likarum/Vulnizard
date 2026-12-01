@@ -254,6 +254,11 @@ It can be **required**:
   required by the instance.
 - Wrong passwords are counted per client address: someone failing on purpose locks themselves
   out, not the account's owner. Behind a reverse proxy, make it send `X-Forwarded-For`.
+  An account is also locked for ten minutes after 100 wrong passwords in ten minutes, whatever
+  the addresses they come from: this stops a guess spread over many addresses. A browser that
+  already signed in to the account still gets in; a client that never did (the API with a
+  password, a new browser) waits. This is a choice: the lock is short, and the alternative
+  leaves spread guessing unbounded.
 - Lost device and no recovery code: an administrator removes the authenticator or the passkeys
   from the page of the account, or `vulnizard user remove-authenticator <username>` /
   `remove-passkeys` on the server (`reset-mfa` removes both, closes the sessions and revokes the
