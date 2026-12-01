@@ -8,6 +8,7 @@ mod acceptance;
 mod access;
 mod admin_ops;
 mod append_only;
+mod bound;
 mod custom_roles;
 mod deadlines;
 mod destinations;
@@ -270,7 +271,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 41;
+pub const SCHEMA_VERSION: i64 = 42;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -310,15 +311,43 @@ impl Database {
     }
 }
 
+/// Where a sealed value is stored: what it is sealed with, so that it is
+/// refused anywhere else (`crate::secrets`). The seed of an authenticator
+/// names its account; the other values name their column: their row is not
+/// known yet when they are sealed.
+pub(crate) mod place {
+    pub const DESTINATION: &str = "destinations.config";
+    pub const INVENTORY_SOURCE: &str = "inventory_sources.config";
+    pub const CLIENT_SECRET: &str = "oidc_providers.client_secret";
+    pub const ID_TOKEN: &str = "sessions.sso_id_token";
+
+    pub fn totp(user_id: i64) -> String {
+        format!("mfa_totp.secret:{user_id}")
+    }
+
+    /// The place of a value of one of the sealed columns, from its row
+    pub fn of(table: &str, column: &str, row: i64) -> String {
+        match table {
+            "mfa_totp" => totp(row),
+            _ => format!("{table}.{column}"),
+        }
+    }
+}
+
+/// The place of a secret kept in the settings table
+pub(crate) fn metadata_place(key: &str) -> String {
+    format!("metadata.{key}")
+}
+
 impl Database {
     /// Encrypts a secret for storage
-    pub(crate) fn seal(&self, plain: &str) -> String {
-        crate::secrets::seal(&self.key, plain)
+    pub(crate) fn seal(&self, place: &str, plain: &str) -> String {
+        crate::secrets::seal(&self.key, place, plain)
     }
 
     /// Reads a stored secret back (values stored before encryption are returned as they are)
-    pub(crate) fn unseal(&self, stored: &str) -> Result<String> {
-        crate::secrets::open(&self.key, stored)
+    pub(crate) fn unseal(&self, place: &str, stored: &str) -> Result<String> {
+        crate::secrets::open(&self.key, place, stored)
     }
 
     /// Runs writes as one unit: a transaction taken for writing at once when
@@ -354,11 +383,11 @@ impl Database {
 
     /// A secret kept in the settings table
     pub fn get_secret(&self, key: &str) -> Result<Option<String>> {
-        self.get_metadata(key)?.map(|stored| self.unseal(&stored)).transpose()
+        self.get_metadata(key)?.map(|stored| self.unseal(&metadata_place(key), &stored)).transpose()
     }
 
     pub fn set_secret(&self, key: &str, value: &str) -> Result<()> {
-        self.set_metadata(key, &self.seal(value))
+        self.set_metadata(key, &self.seal(&metadata_place(key), value))
     }
 
     /// Ouvre ou crée la base de données
@@ -842,6 +871,13 @@ impl Database {
             self.migrate_append_only_audit()?;
         }
 
+        if schema_version < 42 {
+            tracing::info!("Upgrading database schema to v42 (sealed values are bound to where they are stored)");
+            let _step = UpgradeStep::begin(self, 42);
+            let bound = self.migrate_bound_secrets()?;
+            tracing::info!("{bound} stored secret(s) sealed again at their place");
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -1003,6 +1039,7 @@ impl Database {
         self.migrate_password_resets()?;
         self.migrate_custom_roles()?;
         self.migrate_append_only_audit()?;
+        self.migrate_bound_secrets()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

@@ -7,11 +7,12 @@ before 1.0, a minor version may change behaviour.
 
 ### Upgrade notes
 
-- **Schema v41, from v35.** v36 adds two columns and an index to the audit events (a moment on
+- **Schema v42, from v35.** v36 adds two columns and an index to the audit events (a moment on
   a large history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a
   table for single sign-on and password resets (immediate); v40 rebuilds the six small tables
   that hold a role and the access views, which now give sets of permissions instead of a
-  rank; v41 adds the triggers that keep the audit events as they were written. The log says
+  rank; v41 adds the triggers that keep the audit events as they were written; v42 seals the stored
+  secrets again, each at its place (immediate). The log says
   when each step ends and how long it took, and when the upgrade is over (#130). Going back
   is restoring the copy taken before.
 - **Single sign-on checks the signature of the ID token** against the keys the provider
@@ -29,10 +30,25 @@ before 1.0, a minor version may change behaviour.
   and so do earlier exports.
 - **SMTP on port 25 with a username and a password now requires TLS** (STARTTLS). A relay that
   does not offer it stops receiving until the port or the credentials are changed.
+- **Dependencies with a known advisory were updated** (33 reported by `cargo audit`), among
+  them the SQLite binding, the signature library of the log exports and the archive reader.
+  Exports signed by an earlier version verify with this one, and the other way round.
+- **A database upgraded to v42 is no longer read by an earlier version**: its secrets are
+  sealed with their place, which earlier versions do not know.
 - `list_watchlist` (MCP) answers short entries by default; `detail: full` gives the former ones.
 
 ### Added
 
+- **What was not tried against the real thing is marked beta.** Single sign-on (signature
+  check, GitHub, sign-out at the provider, two factors required), the password reset by
+  e-mail and the suspension of unused accounts passed their tests against doubles, not
+  against a real identity provider, a real mail server or months of use. Each carries a
+  "beta" badge in the web interface, whose link opens a GitHub issue filled with the feature
+  and the version; `GET /api/beta` and the `beta` field of the MCP tool `database_status`
+  list them with the same link.
+- **Sealed secrets are bound to where they are stored** (#124). A second-factor seed is sealed
+  with its account, the other secrets with their column: moved elsewhere by someone who
+  writes the database without the key, a value is refused instead of being read there.
 - **An entry found again keeps its deadline** (#124). When an application is removed — or
   left out of an inventory — and added again, a CVE that was still to review is not a new
   detection: the entry keeps the day it was first detected, so a late entry stays late. The

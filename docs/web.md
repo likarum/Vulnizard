@@ -157,5 +157,11 @@ starts from the default. Until the button is used, day or night follows the syst
 keeps following it; without JavaScript the page is Classic and follows the system setting too.
 Severity badges and marks keep the same colors in every theme.
 
+**Beta features.** A feature that passed its tests but was not tried against the real thing
+yet — a real identity provider, a real mail server, months of use — carries a **beta** badge.
+The badge is a link: it opens a new issue on GitHub, already filled with the feature and the
+version (nothing of the instance is put in it). The same list, with the same link, is given by
+`GET /api/beta` and by the `beta` field of the MCP tool `database_status`.
+
 ---
 [← Back to the README](../README.md)

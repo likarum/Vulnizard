@@ -294,7 +294,7 @@ impl Database {
             };
             for (row, value) in rows {
                 if !value.is_empty() && !crate::secrets::is_sealed(&value) {
-                    tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {id} = ?2"), params![self.seal(&value), row])?;
+                    tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {id} = ?2"), params![self.seal(&super::place::of(table, column, row), &value), row])?;
                     sealed += 1;
                 }
             }
@@ -302,7 +302,7 @@ impl Database {
         let key = "setting.nvd_api_key";
         let value: Option<String> = tx.query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
         if let Some(value) = value.filter(|v| !v.is_empty() && !crate::secrets::is_sealed(v)) {
-            tx.execute("UPDATE metadata SET value = ?1 WHERE key = ?2", params![self.seal(&value), key])?;
+            tx.execute("UPDATE metadata SET value = ?1 WHERE key = ?2", params![self.seal(&super::metadata_place(key), &value), key])?;
             sealed += 1;
         }
         tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '21')", [])?;
@@ -562,7 +562,7 @@ impl Database {
             "INSERT INTO mfa_totp (user_id, secret) VALUES (?1, ?2)
              ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, last_step = 0, created_at = datetime('now')
              WHERE mfa_totp.confirmed = 0",
-            params![user_id, self.seal(secret)],
+            params![user_id, self.seal(&super::place::totp(user_id), secret)],
         )?;
         Ok(changed > 0)
     }
@@ -624,7 +624,7 @@ impl Database {
             )
             .optional()?;
         stored
-            .map(|(secret, confirmed, last_step)| Ok((self.unseal(&secret)?, confirmed, last_step)))
+            .map(|(secret, confirmed, last_step)| Ok((self.unseal(&super::place::totp(user_id), &secret)?, confirmed, last_step)))
             .transpose()
     }
 

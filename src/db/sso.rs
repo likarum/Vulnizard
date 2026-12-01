@@ -145,7 +145,7 @@ fn provider_row(db: &Database, r: &rusqlite::Row) -> rusqlite::Result<Provider> 
         issuer: r.get(2)?,
         client_id: r.get(3)?,
         // Stored encrypted; unreadable, the provider has no secret and sign-in through it fails
-        client_secret: db.unseal(&r.get::<_, String>(4)?).unwrap_or_default(),
+        client_secret: db.unseal(super::place::CLIENT_SECRET, &r.get::<_, String>(4)?).unwrap_or_default(),
         scopes: r.get(5)?,
         auto_create: r.get::<_, i64>(6)? != 0,
         link_existing_accounts: r.get::<_, i64>(7)? != 0,
@@ -211,7 +211,7 @@ impl Database {
     pub fn set_session_provider(&self, token_hash: &str, provider: &str, id_token: Option<&str>) -> Result<()> {
         self.conn().execute(
             "UPDATE sessions SET sso_provider = ?2, sso_id_token = ?3 WHERE token_hash = ?1",
-            params![token_hash, provider, id_token.map(|token| self.seal(token))],
+            params![token_hash, provider, id_token.map(|token| self.seal(super::place::ID_TOKEN, token))],
         )?;
         Ok(())
     }
@@ -224,7 +224,7 @@ impl Database {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        Ok(found.and_then(|(provider, token)| provider.map(|slug| (slug, token.and_then(|sealed| self.unseal(&sealed).ok())))))
+        Ok(found.and_then(|(provider, token)| provider.map(|slug| (slug, token.and_then(|sealed| self.unseal(super::place::ID_TOKEN, &sealed).ok())))))
     }
 
     /// Providers declared from the UI (enabled or not)
@@ -263,7 +263,7 @@ impl Database {
             return Err(anyhow!("Enter the client secret again when the issuer changes"));
         }
         // An empty secret means "keep the stored one"
-        let sealed_secret = if p.client_secret.is_empty() { String::new() } else { self.seal(&p.client_secret) };
+        let sealed_secret = if p.client_secret.is_empty() { String::new() } else { self.seal(super::place::CLIENT_SECRET, &p.client_secret) };
         if exists {
             self.conn().execute(
                 "UPDATE oidc_providers SET name = ?2, issuer = ?3, client_id = ?4,

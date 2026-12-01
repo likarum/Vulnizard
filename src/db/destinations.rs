@@ -230,7 +230,7 @@ const COVERS_PROJECT: &str = "(d.scope = 'instance'
 /// secrets, and SMTP passwords). Unreadable settings leave the destination
 /// unusable rather than failing the whole listing.
 fn stored_config(db: &Database, stored: &str) -> Value {
-    match db.unseal(stored) {
+    match db.unseal(super::place::DESTINATION, stored) {
         Ok(json) => serde_json::from_str(&json).unwrap_or(Value::Null),
         Err(e) => {
             tracing::error!("a notification destination cannot be read: {e}");
@@ -381,7 +381,7 @@ impl Database {
                     scope_id,
                     name,
                     kind,
-                    self.seal(&config.to_string()),
+                    self.seal(super::place::DESTINATION, &config.to_string()),
                     (system_events && scope == "instance") as i32,
                     serde_json::to_string(&all_events())?
                 ],

@@ -11,7 +11,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 use std::collections::HashMap;
@@ -21,6 +21,8 @@ use std::sync::Mutex;
 pub type Key = [u8; 32];
 
 const PREFIX: &str = "enc:v1:";
+/// Sealed with the place it is stored at
+const BOUND: &str = "enc:v2:";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD_NO_PAD;
 /// Environment variable naming the key file (default: `<database>.key`)
 const KEY_FILE_ENV: &str = "VULNIZARD_KEY_FILE";
@@ -32,26 +34,34 @@ pub fn random_key() -> Key {
 }
 
 pub fn is_sealed(stored: &str) -> bool {
-    stored.starts_with(PREFIX)
+    stored.starts_with(PREFIX) || stored.starts_with(BOUND)
 }
 
-/// Encrypts a value for storage
-pub fn seal(key: &Key, plain: &str) -> String {
+/// Encrypts a value for storage at a place (`table.column`, with the row
+/// where it is known when the value is written). The place is authenticated
+/// with the value: moved to another column or row by someone who writes the
+/// database without holding the key, the value is refused instead of being
+/// read as what that place expects.
+pub fn seal(key: &Key, place: &str, plain: &str) -> String {
     let mut nonce = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut nonce);
     let cipher = XChaCha20Poly1305::new(key.into());
     // Encrypting in memory with a valid key and nonce cannot fail
-    let sealed = cipher.encrypt(XNonce::from_slice(&nonce), plain.as_bytes()).unwrap_or_default();
+    let sealed = cipher.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: place.as_bytes() }).unwrap_or_default();
     let mut bytes = nonce.to_vec();
     bytes.extend(sealed);
-    format!("{PREFIX}{}", B64.encode(bytes))
+    format!("{BOUND}{}", B64.encode(bytes))
 }
 
-/// Reads a stored value back. A value stored before encryption existed (no
-/// prefix) is returned as it is.
-pub fn open(key: &Key, stored: &str) -> Result<String> {
-    let Some(encoded) = stored.strip_prefix(PREFIX) else {
-        return Ok(stored.to_string());
+/// Reads a stored value back from its place. A value stored before
+/// encryption existed (no prefix) is returned as it is; one sealed before
+/// values were bound to their place (schema v42 seals them again) is read
+/// without the place.
+pub fn open(key: &Key, place: &str, stored: &str) -> Result<String> {
+    let (encoded, aad) = match (stored.strip_prefix(BOUND), stored.strip_prefix(PREFIX)) {
+        (Some(encoded), _) => (encoded, place.as_bytes()),
+        (None, Some(encoded)) => (encoded, &b""[..]),
+        (None, None) => return Ok(stored.to_string()),
     };
     let bytes = B64.decode(encoded).map_err(|_| anyhow!("stored secret is damaged"))?;
     if bytes.len() < 24 {
@@ -59,8 +69,8 @@ pub fn open(key: &Key, stored: &str) -> Result<String> {
     }
     let (nonce, sealed) = bytes.split_at(24);
     let plain = XChaCha20Poly1305::new(key.into())
-        .decrypt(XNonce::from_slice(nonce), sealed)
-        .map_err(|_| anyhow!("stored secret cannot be read with this key (is the key file the one of this database?)"))?;
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
+        .map_err(|_| anyhow!("stored secret cannot be read with this key at this place (is the key file the one of this database?)"))?;
     String::from_utf8(plain).map_err(|_| anyhow!("stored secret is damaged"))
 }
 
@@ -175,19 +185,21 @@ mod tests {
     #[test]
     fn a_sealed_value_reads_back_only_with_its_key() {
         let key = random_key();
-        let sealed = seal(&key, "s3cret value");
+        let sealed = seal(&key, "here", "s3cret value");
         assert!(is_sealed(&sealed) && !sealed.contains("s3cret"));
-        assert_ne!(sealed, seal(&key, "s3cret value")); // a fresh nonce each time
-        assert_eq!(open(&key, &sealed).unwrap(), "s3cret value");
-        assert!(open(&random_key(), &sealed).is_err());
+        assert_ne!(sealed, seal(&key, "here", "s3cret value")); // a fresh nonce each time
+        assert_eq!(open(&key, "here", &sealed).unwrap(), "s3cret value");
+        // Not at another place
+        assert!(open(&key, "there", &sealed).is_err());
+        assert!(open(&random_key(), "here", &sealed).is_err());
         // Tampering is detected
         let mut damaged = sealed.clone();
         damaged.pop();
         damaged.push(if sealed.ends_with('A') { 'B' } else { 'A' });
-        assert!(open(&key, &damaged).is_err());
+        assert!(open(&key, "here", &damaged).is_err());
         // What was stored before encryption is still readable
-        assert_eq!(open(&key, "plain old value").unwrap(), "plain old value");
-        assert_eq!(open(&key, &seal(&key, "")).unwrap(), "");
+        assert_eq!(open(&key, "here", "plain old value").unwrap(), "plain old value");
+        assert_eq!(open(&key, "here", &seal(&key, "here", "")).unwrap(), "");
     }
 
     #[test]

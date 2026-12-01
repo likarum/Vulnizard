@@ -61,7 +61,8 @@ day) for the entries that were to review then. The delays are those of the organ
 project (see *Administration*).
 `get_audit_log` lists every decision by default (`decision: accepted` keeps the accepted risks only); `event: detected`, `removed` or `all` adds the entries a
 scan brought in and those that left with their application. `database_status` gives the version of
-the software and of the database schema. In `list_applications`, `source` is `manual` for an
+the software and of the database schema, and under `beta` the features that were not tried
+against the real thing yet, each with a `report` link that opens a filled GitHub issue. In `list_applications`, `source` is `manual` for an
 application added by hand and `inventory` for one brought by an inventory source.
 `list_notifications` gives the destinations of the project with what each sends: `destination`,
 `kind`, `scope` (`project`), `events` (none = it sends nothing), `min_cvss`, `enabled`. Instance
