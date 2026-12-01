@@ -126,6 +126,12 @@ before 1.0, a minor version may change behaviour.
 - **Notifications of a batch are sent eight destinations at once** (#113): a destination that
   does not answer no longer makes every organization wait for its timeout. The messages of one
   destination still follow one another. Resolving the name of a destination has five seconds.
+  Once five sends of one organization have failed in a batch, its sends not made yet are left
+  out of that batch and the log says so: what one organization can cost the others is bounded.
+  Destinations of the instance are not held to this.
+- An account holds at most 20 tags on one CVE and 5,000 in all (#124).
+- The continuous integration reports the advisories known against the dependencies
+  (`cargo audit`), without blocking a change (#124).
 - The actions of the CI are pinned to a commit (#124).
 
 ## 0.3.6

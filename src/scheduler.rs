@@ -161,7 +161,7 @@ fn run_cycle(db_path: &Path, base: &Config, order: Option<SyncOrder>, queue: &Sy
     }
     match db.process_changes() {
         Ok(dispatches) => {
-            let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send(&config, d));
+            let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| owner_of(&d.notification, &d.org), |d| notify::send(&config, d));
             for (d, outcome) in dispatches.iter().zip(outcomes) {
                 match outcome {
                     Ok(()) => tracing::info!(
@@ -231,7 +231,7 @@ fn review_acceptances(db_path: &Path, base: &Config) {
         return;
     }
     let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
-    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send_acceptance(&config, d));
+    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| owner_of(&d.notification, &d.org), |d| notify::send_acceptance(&config, d));
     for (d, outcome) in dispatches.iter().zip(outcomes) {
         match outcome {
             Ok(()) => tracing::info!(
@@ -245,6 +245,12 @@ fn review_acceptances(db_path: &Path, base: &Config) {
             Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
         }
     }
+}
+
+/// The organization that answers for a destination in a batch of sends:
+/// none for a destination of the instance, which its administrators set up
+fn owner_of(destination: &crate::db::Notification, org: &str) -> Option<String> {
+    (destination.scope != "instance").then(|| org.to_string())
 }
 
 /// Suspends the accounts not used for the delay the instance sets (none by default)
@@ -282,7 +288,12 @@ fn send_overdue_digests(db_path: &Path, base: &Config, now: chrono::DateTime<chr
         return;
     }
     let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
-    let outcomes = notify::deliver_all(&digests, |d| d.notification.id, |d| notify::send_overdue(&config, d));
+    let outcomes = notify::deliver_all(
+        &digests,
+        |d| d.notification.id,
+        |d| d.projects.first().and_then(|p| owner_of(&d.notification, &p.organization)),
+        |d| notify::send_overdue(&config, d),
+    );
     for (d, outcome) in digests.iter().zip(outcomes) {
         match outcome {
             Ok(()) => {
@@ -314,7 +325,7 @@ fn notify_tracked(db: &Database, config: &Config, entry_ids: &[i64]) {
             return;
         }
     };
-    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send_tracked(config, d));
+    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| owner_of(&d.notification, &d.org), |d| notify::send_tracked(config, d));
     for (d, outcome) in dispatches.iter().zip(outcomes) {
         match outcome {
             Ok(()) => tracing::info!(
