@@ -39,6 +39,11 @@ before 1.0, a minor version may change behaviour.
     for it, or two-factor authentication on at GitHub);
   - **passwords can be refused** on the whole instance, by an administrator signed in through
     a provider; `vulnizard user password-sign-in on` allows them again.
+- **Unused accounts are suspended** (#89), after a number of months set in *Admin → Users* (0,
+  the default: never). Used means a sign-in, a session still open, an API token used (API or
+  MCP) or a change by an administrator. Accounts of a sign-on provider or of provisioning are
+  left to it; the last administrator is never suspended. A suspended account loses its API
+  tokens, and the security log says why it was suspended.
 - An invitation says when the organization **requires two-step sign-in** (#124).
 - An account confined to the figures (executive) can **leave** an organization, from its
   settings (#124).

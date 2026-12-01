@@ -261,6 +261,7 @@ pub async fn users(
         );
         let adding = q.new.is_some();
         let requires_mfa = db.instance_requires_mfa()?;
+        let inactivity_months = db.inactivity_months()?;
         Ok(layout(
             Nav::Admin,
             "Users",
@@ -276,6 +277,19 @@ pub async fn users(
                         " Require two-step sign-in from every account that signs in with a password"
                     }
                     button.small.secondary type="submit" { "Save" }
+                }
+                form.row method="post" action="/admin/inactivity" {
+                    label {
+                        "Suspend an account not used for "
+                        input type="number" name="months" value=(inactivity_months) min="0" max=(crate::db::MAX_INACTIVITY_MONTHS);
+                        " months (0: never)"
+                    }
+                    button.small.secondary type="submit" { "Save" }
+                    (views::info(html! {
+                        "Used: a sign-in, a session still open, an API token used (API or MCP), or a change by an administrator. "
+                        "Accounts of a sign-on provider or of provisioning are left to it, and the last administrator is never suspended. "
+                        "A suspended account loses its API tokens; resume it from its page."
+                    }))
                 }
 
                 @if adding {
@@ -476,6 +490,22 @@ pub async fn user_action(
 }
 
 /// Requires (or not) a second factor from every local account of the instance
+#[derive(Deserialize)]
+pub struct InactivityForm {
+    months: u32,
+}
+
+/// Months without use after which an account is suspended (0: never)
+pub async fn inactivity(State(st): St, User(user): User, Form(form): Form<InactivityForm>) -> ActionResult {
+    require_admin(&user)?;
+    blocking(|| {
+        st.db()?
+            .set_inactivity_months(form.months, &crate::db::Actor::user(user.id, &user.username))
+            .map_err(AppError::bad)?;
+        Ok(redirect("/admin/users".into()))
+    })
+}
+
 pub async fn mfa_requirement(
     State(st): St,
     User(user): User,

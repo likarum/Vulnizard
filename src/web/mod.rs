@@ -809,6 +809,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/orgs/{org}/mfa", post(mfa::org_requirement))
         .route("/orgs/{org}/leave", post(mfa::org_leave))
         .route("/admin/mfa", post(admin::mfa_requirement))
+        .route("/admin/inactivity", post(admin::inactivity))
         .route("/admin/security", get(admin::security_log))
         .route("/admin/security/export", get(admin::security_log_export))
         .route("/orgs/{org}/audit/export", get(pages::org_audit_export))
@@ -4189,6 +4190,12 @@ mod tests {
 
         // Only an administrator sets the requirement of the instance
         assert_eq!(app.post("/admin/mfa", Some(&bob), "required=1").await.status, StatusCode::FORBIDDEN);
+        // #89: the delay before unused accounts are suspended is the administrator's to set
+        assert_eq!(app.post("/admin/inactivity", Some(&bob), "months=6").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/inactivity", Some(&root), "months=6").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/admin/inactivity", Some(&root), "months=999").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(db.inactivity_months().unwrap(), 6);
+        assert!(app.get("/admin/users", Some(&root)).await.body.contains(r#"name="months" value="6""#));
         assert_eq!(app.post("/admin/mfa", Some(&root), "required=1").await.status, StatusCode::SEE_OTHER);
 
         // Everyone, the administrator included, is held to the enrolment
@@ -5744,7 +5751,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 128;
+    const CLASSIFIED_ROUTES: usize = 129;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

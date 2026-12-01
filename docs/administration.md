@@ -153,6 +153,13 @@ under its own name:
 
 After a compromise, "reset everything" is the one that puts out whoever held the account.
 
+**Unused accounts.** *Admin → Users* sets a number of months after which an account that was not
+used is suspended (0, the default: never). Used means a sign-in, a session still open, an API
+token used through the API or the MCP, or a change of the account by an administrator. Accounts of
+a sign-on provider or of provisioning are left to it, and the last administrator able to sign in is
+never suspended. The suspension removes the API tokens of the account and is written in the
+security log; resuming the account gives it the whole delay again. The review runs every hour.
+
 Behind a reverse proxy with HTTPS, set `web.secure_cookies = true` and
 `web.base_url`; the proxy must forward the original `Host` header.
 

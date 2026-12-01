@@ -61,11 +61,13 @@ pub fn spawn(db_path: PathBuf, base: Config, trigger: Receiver<SyncOrder>, queue
             // Accepted risks reach their end whether a synchronization runs or not
             review_acceptances(&db_path, &base);
             send_overdue_digests(&db_path, &base, chrono::Utc::now());
+            suspend_inactive_accounts(&db_path);
             let mut last_review = Instant::now();
             loop {
                 if last_review.elapsed() >= ACCEPTANCE_REVIEW {
                     review_acceptances(&db_path, &base);
                     send_overdue_digests(&db_path, &base, chrono::Utc::now());
+                    suspend_inactive_accounts(&db_path);
                     last_review = Instant::now();
                 }
                 match trigger.recv_timeout(TICK) {
@@ -242,6 +244,16 @@ fn review_acceptances(db_path: &Path, base: &Config) {
             ),
             Err(e) => tracing::warn!("notification '{}' ({}/{}) failed: {e:#}", d.notification.name, d.org, d.project),
         }
+    }
+}
+
+/// Suspends the accounts not used for the delay the instance sets (none by default)
+fn suspend_inactive_accounts(db_path: &Path) {
+    let suspended = Database::connect(db_path).and_then(|db| db.suspend_inactive(chrono::Utc::now()));
+    match suspended {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => tracing::info!("{} account(s) suspended, not used for the delay set: {}", names.len(), names.join(", ")),
+        Err(e) => tracing::error!("scheduler: review of the unused accounts failed: {e:#}"),
     }
 }
 
