@@ -36,7 +36,8 @@ configuration file and apply without restart.
   for the rights at once), disable/enable, reset passwords, act on several users at a time. A disabled
   account loses its sessions, API tokens and logins at once; the last enabled administrator cannot be removed.
 - **Rights exist at three levels** — the whole instance, an organization (all its projects) or a single
-  project — with the same four roles; the highest one applies:
+  project — with the same four built-in roles, and those you compose (below). What an account
+  holds through several roles adds up:
 
   | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory | Manage members, delete |
   |---|---|---|---|---|---|
@@ -55,7 +56,25 @@ configuration file and apply without restart.
   forms through an invitation, the default role of a sign-on provider, the role of a provisioned
   group), by who may give viewer there.
 
-  - An account **whose every role is executive** is confined to the Overview: it also loses the
+  **Composed roles.** A role is a set of permissions: the figures (every role has them), read,
+  decide on CVEs, manage projects and applications, delete a project, manage members, delete the
+  organization. Besides the four built-in sets, an administrator composes roles for the whole
+  instance in *Admin → Roles*, and whoever manages the members of an organization composes roles
+  for that organization and its projects on its page — a role that decides without managing, one
+  that manages members and nothing else, and so on. A composed role is given wherever a built-in
+  one is: in the member forms and their invitations, in *Admin → Users*, to a provisioned group,
+  as the default role of a sign-on provider.
+  - A role of an organization gives nothing outside of it; giving it elsewhere is refused.
+  - **Nobody composes or gives more than they hold**, and nobody changes or removes the role of
+    someone who holds more: managing members is not a way above one's own role. Administrators of
+    the instance are not held to this.
+  - Changing a composed role changes at once what its holders may do. A role still given cannot
+    be removed: give another one first. Both are written in the security log.
+  - An organization keeps at least one member with the built-in role *owner*.
+  - Where a page shows what you hold and it is none of the built-in roles, it says what it adds
+    up to: `custom (view, triage)`. The API answers the same text in `role`.
+
+  - An account **whose every role is executive** — or, composed, only sees the figures — is confined to the Overview: it also loses the
     *CVE database* (CVEs, vendors, weaknesses), cannot create an organization or a project, and
     keeps its own *Settings* (password, two-step sign-in, API tokens, invitations) and signing out.
     The header still says when the database was last synchronized. An administrator is never

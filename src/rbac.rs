@@ -196,7 +196,8 @@ impl Grant {
     pub fn parse(s: &str) -> Option<Grant> {
         match s.strip_prefix("custom:") {
             Some(id) => id.parse().ok().filter(|id: &i64| *id > 0).map(Grant::Custom),
-            None => Role::parse(s).filter(|role| role.is_builtin()).map(Grant::Builtin),
+            // By its name only: a set of permissions as the access views write it is not a role to give
+            None => Role::ALL.into_iter().find(|role| role.as_str() == s).map(Grant::Builtin),
         }
     }
 
@@ -266,7 +267,7 @@ mod tests {
         assert_eq!(Grant::parse("custom:12"), Some(Grant::Custom(12)));
         assert_eq!(Grant::Custom(12).stored(), "custom:12");
         assert_eq!(Grant::from(Role::Owner).stored(), "owner");
-        for refused in ["custom", "custom:", "custom:0", "custom:-1", "custom:x", "rights:7", "member", ""] {
+        for refused in ["custom", "custom:", "custom:0", "custom:-1", "custom:x", "rights:7", "rights:127", "member", ""] {
             assert_eq!(Grant::parse(refused), None, "{refused}");
         }
     }

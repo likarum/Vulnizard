@@ -63,7 +63,7 @@ DROP VIEW IF EXISTS org_summary_access;
 CREATE VIEW org_summary_access AS
 SELECT a.user_id, a.organization_id, a.perms FROM (
     SELECT user_id, organization_id, {union} AS perms FROM (
-        SELECT user_id, organization_id, {member} AS perms FROM memberships
+        SELECT m.user_id, m.organization_id, {member} AS perms FROM memberships m
         UNION ALL
         SELECT u.id, o.id, {instance}
         FROM users u JOIN organizations o WHERE u.instance_role IS NOT NULL
@@ -112,7 +112,8 @@ CREATE VIEW project_access AS
 SELECT user_id, project_id, perms FROM project_summary_access WHERE perms & 2 != 0;
 "#,
         union = UNION_OF_PERMS,
-        member = perms_of("role", "organization_id"),
+        // Qualified: inside the lookup of a composed role, a bare `organization_id` is its own
+        member = perms_of("m.role", "m.organization_id"),
         instance = perms_of("u.instance_role", "NULL"),
         group = perms_of("gr.role", "CASE gr.level WHEN 'organization' THEN gr.target_id END"),
         project_member = perms_of("pm.role", "p.organization_id"),
@@ -342,6 +343,12 @@ impl Database {
     }
 }
 
+/// Writes what an account holds somewhere as an answer of the API shows
+/// it: the name of a built-in role, or what several roles add up to
+pub(super) fn serialize_held<S: serde::Serializer>(role: &str, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&role_label(&Default::default(), role))
+}
+
 /// What a page shows for a role as it is stored or as the access views give it
 pub fn role_label(names: &std::collections::HashMap<String, String>, stored: &str) -> String {
     if let Some(name) = names.get(stored) {
@@ -356,5 +363,218 @@ pub fn role_label(names: &std::collections::HashMap<String, String>, stored: &st
         }
         None if stored.starts_with("custom:") => "removed role".to_string(),
         None => stored.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Scope;
+
+    struct World {
+        db: Database,
+        owner: i64,
+        acme: i64,
+        infra: i64,
+        web: i64,
+        globex: i64,
+        shop: i64,
+    }
+
+    fn world() -> World {
+        let db = Database::open_in_memory().unwrap();
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let acme = db.create_org("acme", owner).unwrap();
+        let infra = db.create_org_project(acme, owner, "infra", None).unwrap();
+        let web = db.create_org_project(acme, owner, "web", None).unwrap();
+        let globex = db.create_org("globex", owner).unwrap();
+        let shop = db.create_org_project(globex, owner, "shop", None).unwrap();
+        World { db, owner, acme, infra, web, globex, shop }
+    }
+
+    fn by() -> Actor {
+        Actor::system("cli")
+    }
+
+    #[test]
+    fn a_composed_role_gives_its_permissions_and_no_other() {
+        let w = world();
+        let db = &w.db;
+        let triager = Role::of(&[Permission::Triage]);
+        let id = db.save_custom_role(None, Some(w.acme), "Triager", triager, &by()).unwrap();
+        let dev = db.create_account("dev", None, "h", false).unwrap();
+
+        // On one project: that project only
+        db.set_project_member(w.infra, dev, Grant::Custom(id)).unwrap();
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), Some(triager));
+        assert_eq!(db.project_role(dev, w.web).unwrap(), None);
+        let (as_org, _) = db.get_project_for_user("acme", "infra", dev).unwrap().unwrap();
+        assert!(as_org.can(Permission::View) && as_org.can(Permission::Triage));
+        assert!(!as_org.can(Permission::ManageProjects) && !as_org.can(Permission::ManageMembers));
+        assert_eq!(as_org.role, format!("rights:{}", triager.bits()));
+        assert!(db.get_org("acme", dev).unwrap().is_none(), "a project role does not open the organization");
+
+        // On the organization: every project of it. With a built-in role on one project, the two add up
+        db.set_org_member(w.acme, dev, Grant::Custom(id)).unwrap();
+        assert_eq!(db.project_role(dev, w.web).unwrap(), Some(triager));
+        assert_eq!(db.org_role(dev, w.acme).unwrap(), Some(triager));
+        let members = Role::of(&[Permission::ManageMembers]);
+        let members_id = db.save_custom_role(None, Some(w.acme), "Member manager", members, &by()).unwrap();
+        db.set_project_member(w.web, dev, Grant::Custom(members_id)).unwrap();
+        let both = Role::of(&[Permission::Triage, Permission::ManageMembers]);
+        assert_eq!(db.project_role(dev, w.web).unwrap(), Some(both));
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), Some(triager));
+        db.set_project_member(w.web, dev, Role::Editor).unwrap();
+        assert_eq!(db.project_role(dev, w.web).unwrap(), Some(Role::Editor), "an editor already triages: the union is the editor");
+
+        // Changing the role changes at once what its holders may do
+        db.save_custom_role(Some(id), Some(w.acme), "Triager", Role::Viewer, &by()).unwrap();
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), Some(Role::Viewer));
+        assert_eq!(db.get_project_for_user("acme", "infra", dev).unwrap().unwrap().0.role, "viewer");
+    }
+
+    #[test]
+    fn a_role_of_an_organization_gives_nothing_elsewhere() {
+        let w = world();
+        let db = &w.db;
+        let of_acme = db.save_custom_role(None, Some(w.acme), "Triager", Role::of(&[Permission::Triage]), &by()).unwrap();
+        let of_instance = db.save_custom_role(None, None, "Auditor", Role::Viewer, &by()).unwrap();
+        let dev = db.create_account("dev", None, "h", false).unwrap();
+
+        // Refused where it does not belong, at every level it can be given
+        assert!(db.set_org_member(w.globex, dev, Grant::Custom(of_acme)).is_err());
+        assert!(db.set_project_member(w.shop, dev, Grant::Custom(of_acme)).is_err());
+        assert!(db.set_instance_grant(dev, Some(Grant::Custom(of_acme))).is_err());
+        assert!(db.add_member(w.globex, "dev", &Grant::Custom(of_acme).stored()).is_err());
+        assert!(db.invite(Scope::Organization(w.globex), "dev", Grant::Custom(of_acme), &Actor::user(w.owner, "owner")).is_err());
+        assert!(db.set_org_member(w.acme, dev, Grant::Custom(999)).is_err());
+        assert!(db.resolve_grant(Grant::Custom(of_acme), Some(w.globex)).is_err());
+        assert_eq!(db.resolve_grant(Grant::Custom(of_acme), Some(w.acme)).unwrap(), Role::of(&[Permission::Triage]));
+        assert_eq!(db.project_role(dev, w.shop).unwrap(), None);
+
+        // Written there all the same (a row of before, a restored backup): it gives nothing
+        db.conn().execute("INSERT INTO memberships (organization_id, user_id, role) VALUES (?1, ?2, ?3)", params![w.globex, dev, format!("custom:{of_acme}")]).unwrap();
+        db.conn().execute("UPDATE users SET instance_role = ?2 WHERE id = ?1", params![dev, format!("custom:{of_acme}")]).unwrap();
+        assert_eq!(db.project_role(dev, w.shop).unwrap(), None);
+        assert_eq!(db.org_role(dev, w.globex).unwrap(), None);
+        assert!(db.list_user_projects(dev).unwrap().is_empty());
+
+        // A role of the instance is given anywhere, the instance included
+        db.set_instance_grant(dev, Some(Grant::Custom(of_instance))).unwrap();
+        assert_eq!(db.project_role(dev, w.shop).unwrap(), Some(Role::Viewer));
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), Some(Role::Viewer));
+        db.set_instance_grant(dev, None).unwrap();
+        db.conn().execute("DELETE FROM memberships WHERE user_id = ?1", [dev]).unwrap();
+        db.set_org_member(w.globex, dev, Grant::Custom(of_instance)).unwrap();
+        assert_eq!(db.project_role(dev, w.shop).unwrap(), Some(Role::Viewer));
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), None);
+
+        // What can be given where
+        let names = |org: Option<i64>| db.available_custom_roles(org).unwrap().into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(None), ["Auditor"]);
+        assert_eq!(names(Some(w.acme)), ["Auditor", "Triager"]);
+        assert_eq!(names(Some(w.globex)), ["Auditor"]);
+        assert_eq!(db.all_custom_roles().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_role_is_named_once_where_it_belongs_and_kept_while_it_is_given() {
+        let w = world();
+        let db = &w.db;
+        let role = Role::of(&[Permission::Triage]);
+        let id = db.save_custom_role(None, Some(w.acme), "Triager", role, &by()).unwrap();
+        // The same name: refused in the same organization whatever the case, fine elsewhere
+        assert!(db.save_custom_role(None, Some(w.acme), "triager", role, &by()).is_err());
+        db.save_custom_role(None, Some(w.globex), "Triager", role, &by()).unwrap();
+        db.save_custom_role(None, None, "Triager", role, &by()).unwrap();
+        // Renaming it to itself is not a clash
+        db.save_custom_role(Some(id), Some(w.acme), "Triager", role, &by()).unwrap();
+        // It is changed where it belongs only
+        assert!(db.save_custom_role(Some(id), Some(w.globex), "Hijacked", Role::Owner, &by()).is_err());
+        assert!(db.save_custom_role(Some(id), None, "Hijacked", Role::Owner, &by()).is_err());
+        assert_eq!(db.get_custom_role(id).unwrap().unwrap().role, role);
+        for refused in ["owner", "Editor", "custom", "rights", "x", "", "semi;colon", &"a".repeat(41)] {
+            assert!(db.save_custom_role(None, Some(w.acme), refused, role, &by()).is_err(), "{refused:?}");
+        }
+
+        // Given to a member, by an invitation, to a group, by a provider: each counts, and keeps it
+        let dev = db.create_account("dev", None, "h", false).unwrap();
+        db.set_project_member(w.infra, dev, Grant::Custom(id)).unwrap();
+        db.invite(Scope::Organization(w.acme), "someone", Grant::Custom(id), &Actor::user(w.owner, "owner")).unwrap();
+        assert_eq!(db.get_custom_role(id).unwrap().unwrap().in_use, 2);
+        assert!(db.delete_custom_role(id, Some(w.acme), &by()).unwrap_err().to_string().contains("still given 2"));
+        assert!(db.delete_custom_role(id, Some(w.globex), &by()).is_err(), "not from another organization");
+        db.remove_project_member(w.infra, dev).unwrap();
+        db.conn().execute("DELETE FROM invitations", []).unwrap();
+        db.delete_custom_role(id, Some(w.acme), &by()).unwrap();
+        assert!(db.get_custom_role(id).unwrap().is_none());
+
+        // What is shown for what is stored
+        let names = db.role_names().unwrap();
+        assert_eq!(role_label(&names, "editor"), "editor");
+        assert_eq!(role_label(&names, &format!("custom:{id}")), "removed role");
+        assert_eq!(role_label(&names, &format!("rights:{}", role.bits())), "custom (view, triage)");
+        let kept = db.all_custom_roles().unwrap().remove(0);
+        assert_eq!(role_label(&names, &kept.grant().stored()), "Triager");
+        let events: Vec<String> = db.list_security_events(None, 20).unwrap().into_iter().map(|e| e.event).collect();
+        assert!(events.contains(&"role_defined".to_string()) && events.contains(&"role_removed".to_string()));
+
+        // Deleting the organization takes its roles with it
+        db.conn().execute("DELETE FROM organizations WHERE id = ?1", [w.globex]).unwrap();
+        assert!(db.available_custom_roles(Some(w.globex)).unwrap().iter().all(|c| c.org_id.is_none()));
+    }
+
+    #[test]
+    fn an_account_with_only_roles_that_do_not_read_is_confined_to_the_overview() {
+        let w = world();
+        let db = &w.db;
+        let figures = db.save_custom_role(None, None, "Board", Role::Executive, &by()).unwrap();
+        let reads = db.save_custom_role(None, None, "Reader", Role::Viewer, &by()).unwrap();
+        let board = db.create_account("board", None, "h", false).unwrap();
+        assert!(!db.summary_only(board).unwrap(), "no role at all: not confined");
+        db.set_org_member(w.acme, board, Grant::Custom(figures)).unwrap();
+        assert!(db.summary_only(board).unwrap());
+        assert_eq!(db.project_role(board, w.infra).unwrap(), Some(Role::Executive));
+        assert!(db.get_project_for_user("acme", "infra", board).unwrap().is_none());
+        assert!(db.get_project_for_summary("acme", "infra", board).unwrap().is_some());
+        db.set_project_member(w.shop, board, Grant::Custom(reads)).unwrap();
+        assert!(!db.summary_only(board).unwrap(), "one role that reads opens the rest");
+    }
+
+    #[test]
+    fn version_40_keeps_the_roles_given_and_runs_again() {
+        let w = world();
+        let db = &w.db;
+        let dev = db.create_account("dev", None, "h", false).unwrap();
+        db.set_project_member(w.infra, dev, Role::Editor).unwrap();
+        db.set_instance_role(dev, Some(Role::Executive)).unwrap();
+        let rows = |db: &Database| -> Vec<String> {
+            let mut out = Vec::new();
+            for (table, column) in ROLE_COLUMNS {
+                let mut stmt = db.conn().prepare(&format!("SELECT COALESCE({column}, '-') FROM {table} ORDER BY rowid")).unwrap();
+                let values: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+                out.push(format!("{table}: {}", values.join(",")));
+            }
+            out
+        };
+        let before = rows(db);
+        db.conn().execute("UPDATE metadata SET value = '39' WHERE key = 'schema_version'", []).unwrap();
+        db.migrate_custom_roles().unwrap();
+        db.migrate_custom_roles().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 40, "the version of this migration");
+        assert_eq!(rows(db), before);
+        assert_eq!(db.project_role(dev, w.infra).unwrap(), Some(Role::Editor));
+        assert_eq!(db.project_role(dev, w.shop).unwrap(), Some(Role::Executive));
+        // The columns take a composed role and still refuse anything else
+        for (table, column) in ROLE_COLUMNS {
+            let definition: String = db.conn().query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [table], |r| r.get(0)).unwrap();
+            assert_eq!(definition.matches("GLOB 'custom:[1-9]*'").count(), 1, "{table}.{column}: {definition}");
+        }
+        assert!(db.conn().execute("UPDATE memberships SET role = 'superuser'", []).is_err());
+        assert!(db.conn().execute("UPDATE memberships SET role = 'custom:0'", []).is_err());
+        assert!(db.conn().execute("UPDATE users SET instance_role = 'rights:127' WHERE id = ?1", [dev]).is_err());
+        assert!(db.conn().execute("UPDATE users SET instance_role = 'custom:7' WHERE id = ?1", [dev]).is_ok());
+        let broken: i64 = db.conn().query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(broken, 0);
     }
 }

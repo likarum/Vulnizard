@@ -5821,6 +5821,90 @@ mod tests {
         Executives { owner, viewer, other, exec, board, chair, mixed }
     }
 
+    /// #5: roles composed of permissions, by the instance and by an organization
+    #[tokio::test(flavor = "multi_thread")]
+    async fn roles_are_composed_and_given_without_exceeding_what_one_holds() {
+        let app = app(open_registration());
+        let (owner, viewer, stranger) = late_project(&app).await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let acme = db.list_all_orgs().unwrap().into_iter().find(|(_, name)| name == "acme").unwrap().0;
+        let infra = db.find_project("acme", "infra").unwrap().unwrap();
+        let entry = db.conn().query_row("SELECT id FROM watchlist_entries LIMIT 1", [], |r| r.get::<_, i64>(0)).unwrap();
+        let custom = |name: &str| db.all_custom_roles().unwrap().into_iter().find(|c| c.name == name).unwrap();
+
+        // The instance: the administrator only ("owner" registered first)
+        assert_eq!(app.get("/admin/roles", Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/roles", Some(&viewer), "name=Auditor&view=1").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=Auditor&view=1").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=auditor&view=1").await.status, StatusCode::BAD_REQUEST, "same name");
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=owner&view=1").await.status, StatusCode::BAD_REQUEST, "a built-in name");
+        let page = app.get("/admin/roles", Some(&owner)).await.body;
+        assert!(page.contains("Auditor") && page.contains("built-in"), "{page}");
+
+        // An organization: whoever manages its members; a reader does not, a stranger sees nothing
+        let triager_form = "name=Triager&view=1&triage=1";
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), triager_form).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&stranger), triager_form).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&owner), triager_form).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&owner), "name=Member+manager&manage_members=1").await.status, StatusCode::SEE_OTHER);
+        let triager = custom("Triager");
+        assert_eq!((triager.org_id, triager.role), (Some(acme), crate::rbac::Role::of(&[crate::rbac::Permission::Triage])));
+        let org_page = app.get("/orgs/acme", Some(&owner)).await.body;
+        assert!(org_page.contains("Triager") && org_page.contains(&format!(r#"value="custom:{}""#, triager.id)), "the selectors offer it");
+        assert!(!app.get("/orgs/acme", Some(&viewer)).await.body.contains("Compose a role"));
+
+        // Given like any role: the viewer becomes a triager
+        let give = |who: &str, role: String| format!("username={who}&role={}", role.replace(':', "%3A"));
+        let as_triager = give("viewer", triager.grant().stored());
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &as_triager).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.project_role(id_of(&app, "viewer"), infra).unwrap(), Some(triager.role));
+        assert!(app.get("/orgs/acme", Some(&viewer)).await.body.contains("Triager"), "its name is shown, not its identifier");
+        // It decides, and manages nothing
+        let decide = format!("/orgs/acme/projects/infra/watchlist/{entry}");
+        assert_eq!(app.post(&decide, Some(&viewer), "status=treated").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&viewer), "name=gizmo&version=1").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/orgs/acme/members", Some(&viewer), &give("stranger", "viewer".into())).await.status, StatusCode::FORBIDDEN);
+        assert!(app.get("/product/acme/infra", Some(&viewer)).await.body.contains("Your role: custom (view, triage)"));
+
+        // Who manages members without holding the rest gives and composes no more than they hold
+        let manager = custom("Member manager");
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("viewer", manager.grant().stored())).await.status, StatusCode::SEE_OTHER);
+        for too_much in ["owner".to_string(), "editor".to_string(), triager.grant().stored()] {
+            let refused = app.post("/orgs/acme/members", Some(&viewer), &give("stranger", too_much.clone())).await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{too_much}");
+            assert!(refused.body.contains("more than yours"), "{}", refused.body);
+            let on_project = app.post("/orgs/acme/projects/infra/members", Some(&viewer), &give("stranger", too_much)).await;
+            assert_eq!(on_project.status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(app.post("/orgs/acme/members", Some(&viewer), &give("stranger", "viewer".into())).await.status, StatusCode::SEE_OTHER);
+        // Nor does it demote or remove who holds more: the owner stays out of its reach
+        let demote = app.post("/orgs/acme/members", Some(&viewer), &give("owner", "viewer".into())).await;
+        assert_eq!(demote.status, StatusCode::BAD_REQUEST);
+        assert!(demote.body.contains("holds more than you"), "{}", demote.body);
+        assert_eq!(app.post(&format!("/orgs/acme/members/{}/delete", id_of(&app, "owner")), Some(&viewer), "").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(db.org_role(id_of(&app, "owner"), acme).unwrap(), Some(crate::rbac::Role::Owner));
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), "name=Everything&delete_organization=1").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), "name=Reader&view=1").await.status, StatusCode::SEE_OTHER);
+
+        // A role of another organization, or one that does not exist, is not a role here
+        app.post("/orgs", Some(&stranger), "name=globex").await;
+        assert_eq!(app.post("/orgs/globex/members", Some(&stranger), &give("owner", triager.grant().stored())).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("stranger", "custom:999".into())).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("stranger", "rights:127".into())).await.status, StatusCode::BAD_REQUEST);
+        // The role of the instance is given there too, by its owner
+        let auditor = custom("Auditor");
+        assert_eq!(app.post("/orgs/globex/members", Some(&stranger), &give("owner", auditor.grant().stored())).await.status, StatusCode::SEE_OTHER);
+
+        // A role still given is kept; removed once nobody holds it, and only from where it belongs
+        let delete = |role: &CustomRoleRef| format!("/orgs/acme/roles/{}/delete", role.0);
+        struct CustomRoleRef(i64);
+        assert_eq!(app.post(&delete(&CustomRoleRef(manager.id)), Some(&owner), "").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&delete(&CustomRoleRef(auditor.id)), Some(&owner), "").await.status, StatusCode::BAD_REQUEST, "not a role of acme");
+        assert_eq!(app.post(&delete(&CustomRoleRef(triager.id)), Some(&owner), "").await.status, StatusCode::SEE_OTHER);
+        assert!(db.all_custom_roles().unwrap().iter().all(|c| c.name != "Triager"));
+        assert_eq!(app.post(&format!("/admin/roles/{}/delete", manager.id), Some(&owner), "").await.status, StatusCode::BAD_REQUEST);
+    }
+
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there

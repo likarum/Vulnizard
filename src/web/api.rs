@@ -154,7 +154,7 @@ fn summary_period(days: Option<&str>) -> Result<i64, AppError> {
 pub async fn summary_projects(State(st): St, ApiUser(user): ApiUser) -> ApiResult {
     blocking(|| {
         let held = st.db()?.held_projects(user.id)?;
-        Ok(Json(json!(held.iter().map(|p| json!({ "org": p.org, "project": p.name, "role": p.role })).collect::<Vec<_>>())))
+        Ok(Json(json!(held.iter().map(|p| json!({ "org": p.org, "project": p.name, "role": crate::db::role_label(&Default::default(), &p.role) })).collect::<Vec<_>>())))
     })
 }
 

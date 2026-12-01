@@ -1487,6 +1487,7 @@ pub async fn member_add(
         if !db.may_hold_right(member.user_id, crate::db::Scope::Organization(org.id))? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
+        super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         db.add_member(org.id, &member.username, &role.stored()).map_err(AppError::bad)?;
         Ok(redirect(page))
     })
@@ -1501,6 +1502,9 @@ pub async fn member_remove(
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         require(&org, Permission::ManageMembers)?;
+        if let Some(member) = db.list_members(org.id)?.into_iter().find(|m| m.user_id == user_id) {
+            super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        }
         db.remove_member(org.id, user_id).map_err(AppError::bad)?;
         Ok(redirect(format!("/orgs/{}", enc(&org.name))))
     })

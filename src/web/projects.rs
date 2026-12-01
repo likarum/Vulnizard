@@ -490,6 +490,7 @@ pub async fn project_member_set(
         if !db.may_hold_right(member.user_id, scope)? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
+        super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
         db.set_project_member(project.id, member.user_id, role).map_err(AppError::bad)?;
         Ok(redirect(page))
     })
@@ -504,6 +505,9 @@ pub async fn project_member_remove(
         let db = st.db()?;
         let (org, project) = load_project(&db, &user, &org, &project)?;
         require(&org, Permission::ManageMembers)?;
+        if let Some(member) = db.list_project_members(project.id)?.into_iter().find(|m| m.level == "project" && m.user_id == user_id) {
+            super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        }
         db.remove_project_member(project.id, user_id)?;
         Ok(redirect(product_url(Some((&org.name, &project.name)), "settings")))
     })

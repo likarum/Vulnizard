@@ -38,6 +38,19 @@ pub(super) fn granted(db: &Database, raw: &str, org_id: Option<i64>, giver: Opti
     Ok(grant)
 }
 
+/// Refuses to change or remove the role of someone who holds more than the
+/// one who asks: managing members is not a way above one's own role. `stored`
+/// is the role as the member holds it now.
+pub(super) fn may_change(db: &Database, stored: &str, org_id: i64, giver: Option<Role>) -> Result<(), AppError> {
+    let Some(held) = giver else { return Ok(()) };
+    // A role that no longer gives anything is anyone's to replace
+    let current = Grant::parse(stored).and_then(|grant| db.resolve_grant(grant, Some(org_id)).ok());
+    if current.is_some_and(|current| !held.covers(current)) {
+        return Err(AppError::Bad("This member holds more than you do: you cannot change or remove their role.".into()));
+    }
+    Ok(())
+}
+
 /// The options of a role selector: the built-in roles, then those composed
 /// for the instance and for this organization
 pub(super) fn options(db: &Database, org_id: Option<i64>, selected: &str) -> Result<Markup, AppError> {

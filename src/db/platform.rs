@@ -144,6 +144,8 @@ pub struct Account {
 pub struct Org {
     pub id: i64,
     pub name: String,
+    /// What the account holds there, as the access views give it (`Role::parse` reads it)
+    #[serde(serialize_with = "super::custom_roles::serialize_held")]
     pub role: String,
 }
 

@@ -91,6 +91,7 @@ pub struct ProjectSummary {
     pub org: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(serialize_with = "super::custom_roles::serialize_held")]
     pub role: String,
     pub applications: i64,
     pub subscriptions: i64,

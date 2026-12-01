@@ -7,9 +7,13 @@ before 1.0, a minor version may change behaviour.
 
 ### Upgrade notes
 
-- **Schema v39.** v36 adds two columns and an index to the audit events (a moment on a large
+- **Schema v40.** v36 adds two columns and an index to the audit events (a moment on a large
   history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a table for
-  single sign-on and password resets (immediate). The log now says when each step ends and
+  single sign-on and password resets (immediate); v40 rebuilds the six small tables that hold
+  a role and the access views, which now give sets of permissions instead of a rank.
+- **The `role` of an API or MCP answer** is still `owner`, `editor`, `viewer` or `executive`
+  for those; for an account whose roles add up to something else it is a text such as
+  `custom (view, triage)`. The log now says when each step ends and
   how long it took, and when the upgrade is over (#130).
 - **Audit exports written by 0.3.7 are checked with 0.3.7**: an event may carry two new
   fields, hashed in the chain where they are set. Events written before verify as they did,
@@ -40,6 +44,15 @@ before 1.0, a minor version may change behaviour.
     for it, or two-factor authentication on at GitHub);
   - **passwords can be refused** on the whole instance, by an administrator signed in through
     a provider; `vulnizard user password-sign-in on` allows them again.
+- **Roles composed of permissions** (#5). A role is a set of permissions — read, decide on
+  CVEs, manage projects, delete a project, manage members, delete the organization, on top of
+  the figures every role sees. The four built-in roles are four such sets; an administrator
+  composes others for the instance (*Admin → Roles*), and whoever manages the members of an
+  organization composes others for it, on its page. A composed role is given wherever a role
+  is: members and invitations, *Admin → Users*, provisioned groups, the default role of a
+  sign-on provider. What an account holds through several roles adds up. Nobody composes or
+  gives more than they hold, nor changes the role of someone who holds more; a role of an
+  organization gives nothing elsewhere; a role still given cannot be removed.
 - **Password reset by e-mail** (#40), on an instance with a mail server (`[smtp]`) and a
   public address (`web.base_url`): *Forgot your password?* on the sign-in page sends a link
   to the address of the account, good once and for 30 minutes. Asking answers the same
