@@ -1050,6 +1050,19 @@ fn applications(
                             (app.untreated)
                             @if app.known_cves == Some(0) {
                                 " " span.tag.warn title="No source holds a CVE under this name: nothing can be matched. Check the product name and vendor against the CVE database, or give the package ecosystem." { "unknown to the sources" }
+                                // The advisories of the package ecosystems may know it: one click attaches it
+                                @if manage && app.group.is_empty() && app.ecosystem.is_none() {
+                                    @for candidate in db.package_candidates(&app.name)? {
+                                        form.inline.candidate method="post" action={ (base) "/ecosystem" } {
+                                            input type="hidden" name="back" value=(back);
+                                            input type="hidden" name="ecosystem" value=(candidate.ecosystem);
+                                            button.small.secondary type="submit"
+                                                title={ "Follow the advisories of the " (candidate.ecosystem) " package " (candidate.package) " (" (candidate.cves) " CVE" @if candidate.cves != 1 { "s" } " known). Check that it is the software you run." } {
+                                                "follow " (candidate.ecosystem) " · " (candidate.package)
+                                            }
+                                        }
+                                    }
+                                }
                             } @else if let (0, Some(known)) = (app.untreated, app.known_cves) {
                                 " " span.muted title="CVEs the sources hold under this name, whatever the version" { "of " (known) " known" }
                             }

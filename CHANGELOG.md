@@ -66,6 +66,11 @@ before 1.0, a minor version may change behaviour.
 - **Slow request headers are cut** (#21): a client that does not finish the headers of a
   request within 15 seconds is closed by the server itself, without relying on the reverse
   proxy in front.
+- **An application the sources do not know is offered the package that bears its name** (#7):
+  in *Applications*, next to *unknown to the sources*, a button per package the advisories of
+  the ecosystems (Go, npm, PyPI, crates.io, Maven) know under that name — the package itself
+  or the last part of its path, `gatus` for `github.com/TwiN/gatus`. One click attaches the
+  application to that ecosystem and scans it again. Nothing is attached without that click.
 - **Password reset by e-mail** (#40), on an instance with a mail server (`[smtp]`) and a
   public address (`web.base_url`): *Forgot your password?* on the sign-in page sends a link
   to the address of the account, good once and for 30 minutes. Asking answers the same

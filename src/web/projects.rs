@@ -392,6 +392,37 @@ pub async fn application_versions(
     })
 }
 
+#[derive(Deserialize)]
+pub struct EcosystemForm {
+    #[serde(default)]
+    ecosystem: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// Attaches an application added by hand to a package ecosystem (#7): the
+/// advisories of the package of its name are matched from then on. Empty, it
+/// is detached.
+pub async fn application_ecosystem(
+    State(st): St,
+    User(user): User,
+    Path((org, project, app_id)): Path<(String, String, i64)>,
+    Form(form): Form<EcosystemForm>,
+) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::ManageProjects)?;
+        let app = project_application(&db, &project, app_id)?;
+        if !app.group.is_empty() {
+            return Err(AppError::Bad("This application is reported by an inventory source, which says what it is.".into()));
+        }
+        let ecosystem = Some(form.ecosystem.trim()).filter(|e| !e.is_empty());
+        db.set_application_ecosystem(app_id, ecosystem).map_err(AppError::bad)?;
+        Ok(redirect(back_or(&form.back, product_url(Some((&org.name, &project.name)), "applications"))))
+    })
+}
+
 pub async fn application_delete(
     State(st): St,
     User(user): User,

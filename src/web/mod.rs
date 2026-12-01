@@ -794,6 +794,10 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
             post(projects::application_versions),
         )
         .route(
+            "/orgs/{org}/projects/{project}/applications/{app_id}/ecosystem",
+            post(projects::application_ecosystem),
+        )
+        .route(
             "/orgs/{org}/projects/{project}/applications/{app_id}/delete",
             post(projects::application_delete),
         )
@@ -5926,6 +5930,37 @@ mod tests {
         assert!(!String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 303"));
     }
 
+    /// #7: an application the sources do not know is offered the package that bears its name
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_application_is_offered_the_package_of_its_name() {
+        let app = app(open_registration());
+        let (owner, viewer, _) = late_project(&app).await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let known = crate::db::OsvStatement {
+            cve_id: "CVE-2024-5001".into(),
+            name: "github.com/TwiN/gatus".into(),
+            vulnerable_range: Some(">=0 <6.0.0".into()),
+            fixed_version: None,
+        };
+        db.osv_replace_advisories("Go", &[("GO-2024-0001".to_string(), vec![known])]).unwrap();
+        assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&owner), "name=gatus&version=5.2.0").await.status, StatusCode::SEE_OTHER);
+        let gatus = db.list_applications(db.find_project("acme", "infra").unwrap().unwrap()).unwrap().into_iter().find(|a| a.name == "gatus").unwrap();
+        assert_eq!((gatus.ecosystem.as_deref(), gatus.known_cves), (None, Some(0)));
+
+        // Offered to who manages the project; a reader sees the tag only
+        let page = app.get("/product/acme/infra?view=applications", Some(&owner)).await.body;
+        assert!(page.contains("follow Go · github.com/twin/gatus"), "{page}");
+        assert!(!app.get("/product/acme/infra?view=applications", Some(&viewer)).await.body.contains("follow Go"));
+        let attach = format!("/orgs/acme/projects/infra/applications/{}/ecosystem", gatus.id.unwrap());
+        assert_eq!(app.post(&attach, Some(&viewer), "ecosystem=Go").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&attach, Some(&owner), "ecosystem=Homebrew").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&attach, Some(&owner), "ecosystem=Go").await.status, StatusCode::SEE_OTHER);
+        let attached = db.get_application(gatus.id.unwrap()).unwrap().unwrap();
+        assert_eq!((attached.ecosystem.as_deref(), attached.known_cves), (Some("Go"), Some(1)));
+        let page = app.get("/product/acme/infra?view=applications", Some(&owner)).await.body;
+        assert!(!page.contains("follow Go"), "attached: nothing left to offer");
+    }
+
     /// #4: the acts of administration are written in the security log
     #[tokio::test(flavor = "multi_thread")]
     async fn acts_of_administration_are_written_in_the_security_log() {
@@ -6079,7 +6114,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 135;
+    const CLASSIFIED_ROUTES: usize = 136;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

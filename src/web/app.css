@@ -239,6 +239,9 @@ table.list button.icon:hover { color: var(--accent); border-color: var(--accent)
 table.list button.icon.danger { color: var(--danger); }
 table.list button.icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 table.list td.icons { white-space: nowrap; }
+/* A package the advisories know under the name of an application */
+form.inline.candidate { display: block; margin-top: 4px; }
+form.inline.candidate button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 table.list td.icons form.inline { display: inline; margin-left: 4px; }
 header.top a.icon:hover, header.top button.icon:hover, label.menu-btn:hover { background: var(--bg); color: var(--accent); border-color: var(--accent); }
 header.top a.icon.active { color: var(--accent); border-color: var(--accent); }

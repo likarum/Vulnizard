@@ -72,7 +72,13 @@ database behind the three-line button, which unrolls them as a menu over the pag
     no source gives any version matches every version (better a false alert than a missed one)
     and is marked *version not given* in the list to review: read it before deciding.
     An application marked *unknown to the sources* has no CVE recorded under its name at any
-    version, which is not the same as having none at its version. Then the **inventory sources** of the project and the checklist of
+    version, which is not the same as having none at its version. When the advisories of a
+    package ecosystem know a package of that name — the package itself or the last part of its
+    path, `gatus` for `github.com/TwiN/gatus` — a button next to the mark offers to follow them:
+    it attaches the application to that ecosystem and scans it again. Check that the package is
+    the software you run before you click; nothing is attached otherwise. The *Version* field of
+    each line is saved by the disk at its end; the disk at the head of the column, or Enter in a
+    field, saves every version that was changed. Then the **inventory sources** of the project and the checklist of
     what they discovered (see *Collecting what is deployed*)
   - *Subscriptions*: vendors or products whose every CVE change you follow, without a version:
     the changes go into the daily reports and the notifications. An application, with its

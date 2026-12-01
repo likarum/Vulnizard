@@ -840,6 +840,16 @@ pub fn is_refusal(e: &anyhow::Error) -> bool {
     e.is::<TooGeneric>() || e.is::<UserFacing>()
 }
 
+/// A package the advisories know under the name of an application
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageCandidate {
+    pub ecosystem: &'static str,
+    /// The package as its ecosystem names it (a module path for Go)
+    pub package: String,
+    /// CVEs its advisories speak of, whatever the version
+    pub cves: i64,
+}
+
 /// Package ecosystems whose advisories are read (OSV)
 pub const PACKAGE_ECOSYSTEMS: [&str; 5] = ["Go", "npm", "PyPI", "crates.io", "Maven"];
 
@@ -1071,6 +1081,69 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    /// Packages the advisories of the ecosystems know under the name of an
+    /// application (#7): where software the NVD does not describe can be
+    /// followed. The name is matched as `package_verdicts` matches it: the
+    /// package itself, or the last part of its path. Each is given with the
+    /// number of CVEs its advisories speak of, the most spoken of first.
+    pub fn package_candidates(&self, name: &str) -> Result<Vec<PackageCandidate>> {
+        let wanted = name.trim().to_lowercase();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn().prepare(
+            "SELECT ecosystem, name, COUNT(DISTINCT cve_id) FROM affected_packages
+             WHERE LOWER(name) LIKE ?1 ESCAPE '\\' GROUP BY ecosystem, name",
+        )?;
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map(params![like_contains(&wanted)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut found: Vec<PackageCandidate> = Vec::new();
+        for (ecosystem, package, cves) in rows {
+            let Some(ecosystem) = PACKAGE_ECOSYSTEMS.iter().find(|known| known.eq_ignore_ascii_case(&ecosystem)) else {
+                continue;
+            };
+            let lower = package.to_lowercase();
+            let (path, _) = split_go_major(&lower, ecosystem.eq_ignore_ascii_case("go"));
+            if path != wanted && path.rsplit('/').next() != Some(wanted.as_str()) {
+                continue;
+            }
+            // The lines of a Go module (/v2, /v3) are one package
+            match found.iter_mut().find(|c| c.ecosystem == *ecosystem && c.package == path) {
+                Some(candidate) => candidate.cves += cves,
+                None => found.push(PackageCandidate { ecosystem, package: path.to_string(), cves }),
+            }
+        }
+        found.sort_by(|a, b| b.cves.cmp(&a.cves).then_with(|| a.package.cmp(&b.package)));
+        found.truncate(5);
+        Ok(found)
+    }
+
+    /// Attaches an application to a package ecosystem (or detaches it, with
+    /// none) and scans it again: the advisories of the package of its name
+    /// are matched from then on.
+    pub fn set_application_ecosystem(&self, app_id: i64, ecosystem: Option<&str>) -> Result<(i64, i64)> {
+        let ecosystem = match ecosystem {
+            Some(wanted) => Some(
+                *PACKAGE_ECOSYSTEMS
+                    .iter()
+                    .find(|known| known.eq_ignore_ascii_case(wanted))
+                    .ok_or_else(|| anyhow!("Unknown package ecosystem"))?,
+            ),
+            None => None,
+        };
+        let _slot = scan_slot()?;
+        let changed = self.conn().execute(
+            "UPDATE applications SET ecosystem = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![ecosystem, app_id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("Unknown application"));
+        }
+        let app = self.get_application(app_id)?.ok_or_else(|| anyhow!("Unknown application"))?;
+        self.scan_app_for_cves(&app)
     }
 
     /// CVEs of the package advisories (`affected_packages`) for a package of
@@ -1779,6 +1852,46 @@ mod tests {
         // Nothing moves when nothing changed
         db.rescan_all_applications().unwrap();
         assert_eq!(entry("CVE-2025-0001").1, "untreated");
+    }
+
+    /// #7: software the NVD does not describe is found among the packages, and attached
+    #[test]
+    fn an_application_unknown_to_the_nvd_is_found_among_the_packages() {
+        let db = Database::open_in_memory().unwrap();
+        let project = project(&db);
+        package(&db, "CVE-2025-0201", "Go", "github.com/TwiN/gatus", Some(">=0 <5.0.0"));
+        package(&db, "CVE-2025-0202", "Go", "github.com/TwiN/gatus/v5", Some(">=5.0.0 <5.9.0"));
+        package(&db, "CVE-2025-0203", "npm", "gatus", Some(">=0 <1.0.0"));
+        package(&db, "CVE-2025-0204", "npm", "gatus-plugin", None);
+        package(&db, "CVE-2025-0205", "Go", "github.com/other/notgatus", None);
+
+        let found = db.package_candidates(" Gatus ").unwrap();
+        assert_eq!(
+            found,
+            [
+                // The lines of the Go module are one package; a name that only contains it is another software
+                PackageCandidate { ecosystem: "Go", package: "github.com/twin/gatus".into(), cves: 2 },
+                PackageCandidate { ecosystem: "npm", package: "gatus".into(), cves: 1 },
+            ]
+        );
+        assert!(db.package_candidates("nothing-like-it").unwrap().is_empty());
+        assert!(db.package_candidates("").unwrap().is_empty());
+        assert!(db.package_candidates("%").unwrap().is_empty(), "a wildcard is a character");
+
+        // Not attached: nothing is matched. Attached to its ecosystem: its advisories are
+        let mut app = Application::new(project, "gatus".into());
+        app.version = Some("5.2.0".into());
+        assert_eq!(db.add_application_scanned(&mut app).unwrap(), 0);
+        let app_id = app.id.unwrap();
+        assert_eq!(db.get_application(app_id).unwrap().unwrap().known_cves, Some(0));
+        assert_eq!(db.set_application_ecosystem(app_id, Some("go")).unwrap().0, 1);
+        let attached = db.get_application(app_id).unwrap().unwrap();
+        assert_eq!((attached.ecosystem.as_deref(), attached.known_cves), (Some("Go"), Some(2)));
+        assert!(db.set_application_ecosystem(app_id, Some("Homebrew")).is_err());
+        assert!(db.set_application_ecosystem(999_999, Some("Go")).is_err());
+        // Detached again
+        db.set_application_ecosystem(app_id, None).unwrap();
+        assert_eq!(db.get_application(app_id).unwrap().unwrap().ecosystem, None);
     }
 
     #[test]
