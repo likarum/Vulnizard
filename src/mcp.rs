@@ -1654,6 +1654,7 @@ mod tests {
         db.scan_app_for_cves(&app).unwrap();
         // Detected ten days ago: the critical one was due after 7 days
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-10 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
         let today = chrono::Utc::now().date_naive();
         let day = |from_detection: i64| (today + chrono::Duration::days(from_detection - 10)).to_string();
@@ -1732,6 +1733,7 @@ mod tests {
         db.scan_app_for_cves(&app).unwrap();
         // Detected ten days ago: the critical one was due after 7 days
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-10 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
 
         let as_user = |id: i64, name: &str| Mcp {

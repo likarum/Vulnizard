@@ -910,6 +910,7 @@ mod tests {
     }
 
     fn set_day(db: &Database, event_id: i64, day: &str) {
+        db.rewriting_history();
         db.conn()
             .execute(
                 "UPDATE watchlist_events SET at = ?1 || ' 12:00:00' WHERE id = ?2",

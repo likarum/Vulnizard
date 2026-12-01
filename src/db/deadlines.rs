@@ -296,6 +296,7 @@ mod tests {
     /// Makes everything recorded so far ten days old
     fn ten_days_ago(db: &Database) {
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-10 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
     }
 
@@ -518,6 +519,7 @@ mod tests {
         }
         // Detected 20 days ago: the two critical ones are 13 days late, the exploited high one 6
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-20 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-20 days')", []).unwrap();
 
         let all = db.figures(Some(alice), None, None, 90).unwrap();
@@ -580,6 +582,7 @@ mod tests {
         assert_eq!((removed.open.total, removed.overdue.total, removed.overdue_days), (0, 0, Lateness::default()));
         assert_eq!((removed.resolved, removed.resolved_avg_days), (decided.resolved, decided.resolved_avg_days));
         // Out of the period, a decision is not counted: an average of nothing is not a zero
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime(at, '-40 days')", []).unwrap();
         let month = db.figures(Some(alice), Some(elsewhere), None, 30).unwrap();
         assert_eq!((month.resolved.total, month.resolved_avg_days.total, month.resolved_avg_days.critical), (0, None, None));
@@ -594,6 +597,7 @@ mod tests {
         again.id = Some(db.create_application(&again).unwrap());
         db.scan_app_for_cves(&again).unwrap();
         db.set_watchlist_status(infra, entry(infra, "CVE-2024-8002"), CveStatus::Treated, &actor, None).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime(at, '-3 days') WHERE kind = 'detected'", []).unwrap();
         let today = chrono::Utc::now().date_naive();
         let mut compared = 0;

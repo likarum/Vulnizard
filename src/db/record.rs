@@ -78,6 +78,7 @@ mod tests {
         // Detected 20 days ago: the critical one (7 days to decide) is 13 days late. The other is decided.
         let then = crate::db::days_ago(20);
         db.conn().execute("UPDATE watchlist_entries SET created_at = ?1", [&then]).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = ?1, chain = NULL", [&then]).unwrap();
         db.seal_audit_events().unwrap();
         let decided = db.project_entries_for_cve(infra, "CVE-2024-0002").unwrap()[0].0;
@@ -112,6 +113,7 @@ mod tests {
         assert_eq!((created("CVE-2024-0001"), overdue(&db)), (then, 1));
         // The chain holds with the new field, and breaks if it is rewritten
         assert!(db.check_audit_log(acme).unwrap().intact());
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET since = '2020-01-01 00:00:00' WHERE since IS NOT NULL", []).unwrap();
         assert!(!db.check_audit_log(acme).unwrap().intact());
     }
@@ -138,6 +140,7 @@ mod tests {
         assert!(db.check_audit_log(acme).unwrap().intact());
         let export = db.export_audit_log(acme, "acme").unwrap();
         assert!(serde_json::to_string(&export).unwrap().contains(&format!("\"until\":\"{day}\"")));
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET until = '2099-01-01' WHERE until IS NOT NULL", []).unwrap();
         assert!(!db.check_audit_log(acme).unwrap().intact());
     }
@@ -164,10 +167,12 @@ mod tests {
         assert_eq!((check.entries, check.intact(), next.as_ref().map(|t| t.entries)), (4, true, Some(4)));
         assert_eq!(check, db.check_audit_log(acme).unwrap());
         // One of the new ones rewritten: found from the tip, at its place in the whole log
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET comment = 'rewritten' WHERE id = (SELECT MAX(id) FROM watchlist_events)", []).unwrap();
         let (broken, none) = db.check_audit_log_from(acme, Some(&tip)).unwrap();
         assert_eq!((broken.broken_at.map(|(position, _)| position), none), (Some(4), None));
         // An export written as text is the signed export, and verifies
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET comment = NULL WHERE comment = 'rewritten'", []).unwrap();
         let text = db.export_audit_text(acme, "acme", crate::trail::ExportFormat::Json).unwrap().text;
         let export: crate::trail::Export = serde_json::from_str(&text).unwrap();
@@ -181,6 +186,8 @@ mod tests {
     #[test]
     fn version_36_adds_the_fields_once() {
         let db = Database::open_in_memory().unwrap();
+        // Back to v35: the triggers of v41, which name these columns, are not there yet
+        db.rewriting_history();
         db.conn()
             .execute_batch(
                 "DROP INDEX idx_wevents_cve;

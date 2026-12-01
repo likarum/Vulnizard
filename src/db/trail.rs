@@ -400,6 +400,7 @@ mod tests {
         assert!(export.entries.iter().all(|e| e["organization_id"] == acme));
 
         // Rewriting who decided is detected, in that organization only
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET actor = 'someone-else' WHERE kind = 'status'", []).unwrap();
         assert_eq!(db.check_audit_log(acme).unwrap().broken_at.map(|(position, _)| position), Some(2));
         assert!(db.check_audit_log(other).unwrap().intact());

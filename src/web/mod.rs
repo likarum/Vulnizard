@@ -5220,6 +5220,7 @@ mod tests {
         let everything = app.get("/product", Some(&root)).await.body;
         assert!(by_severity(&everything, "critical") && by_severity(&everything, "medium"));
         // So is what is overdue: the critical one is late once detected ten days ago, the medium one is not
+        Database::connect(&app.db_path).unwrap().rewriting_history();
         Database::connect(&app.db_path).unwrap().conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
         let late = "<a href=\"/product?view=vulnerabilities&amp;show=overdue\">1</a></div><div class=\"label\">overdue on their remediation deadline</div>";
         assert!(app.get("/product", Some(&acme)).await.body.contains(late) && app.get("/product", Some(&root)).await.body.contains(late));
@@ -5375,6 +5376,7 @@ mod tests {
         for form in ["name=widget&version=1.0&vendor=acme", "name=gadget&version=2.0&vendor=acme"] {
             assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&owner), form).await.status, StatusCode::SEE_OTHER);
         }
+        db.rewriting_history();
         db.conn()
             .execute_batch(
                 "UPDATE watchlist_entries SET created_at = datetime('now', '-20 days');
@@ -5497,6 +5499,7 @@ mod tests {
         assert!(then.contains("aria-label=\"to review: 5\"") && then.contains("<title>widget · to review: 5</title>") && !then.contains("<title>gadget"), "{then}");
 
         // A decision older than the period no longer counts in it: a dash, never a zero
+        db.rewriting_history();
         db.conn()
             .execute_batch(
                 "UPDATE watchlist_events SET at = datetime('now', '-65 days') WHERE cve_id = 'CVE-2024-5002' AND kind = 'detected';

@@ -7,6 +7,7 @@ use std::path::Path;
 mod acceptance;
 mod access;
 mod admin_ops;
+mod append_only;
 mod custom_roles;
 mod deadlines;
 mod destinations;
@@ -269,7 +270,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -835,6 +836,12 @@ impl Database {
             self.migrate_custom_roles()?;
         }
 
+        if schema_version < 41 {
+            tracing::info!("Upgrading database schema to v41 (the audit of decisions refuses changes)");
+            let _step = UpgradeStep::begin(self, 41);
+            self.migrate_append_only_audit()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -995,6 +1002,7 @@ impl Database {
         self.migrate_sso_kinds()?;
         self.migrate_password_resets()?;
         self.migrate_custom_roles()?;
+        self.migrate_append_only_audit()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
