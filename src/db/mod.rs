@@ -261,6 +261,10 @@ fn elapsed(since: std::time::Instant) -> String {
     }
 }
 
+/// The version of the schema this build brings a database to
+#[cfg(test)]
+pub const SCHEMA_VERSION: i64 = 38;
+
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
 /// nothing here; its error does.
@@ -807,6 +811,12 @@ impl Database {
             self.migrate_recovery_codes()?;
         }
 
+        if schema_version < 38 {
+            tracing::info!("Upgrading database schema to v38 (kinds of sign-on providers, session provider)");
+            let _step = UpgradeStep::begin(self, 38);
+            self.migrate_sso_kinds()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -964,6 +974,7 @@ impl Database {
         self.migrate_overdue_digest()?;
         self.migrate_record_fields()?;
         self.migrate_recovery_codes()?;
+        self.migrate_sso_kinds()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1924,7 +1935,7 @@ mod tests {
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "37");
+        assert_eq!(version, SCHEMA_VERSION.to_string());
     }
 
     #[test]

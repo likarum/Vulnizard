@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn version_33_destinations_sending_new_cves_are_told_of_expiring_acceptances() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 37);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
         let hook = json!({ "url": "https://example.org/h" });
         let with = |name: &str, events: &[&str]| {
             let id = db.create_destination("instance", None, name, "webhook", &hook, false).unwrap();

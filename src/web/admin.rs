@@ -1185,6 +1185,8 @@ fn preset(key: &str) -> Option<(&'static str, &'static str, &'static str, &'stat
             "openid email profile",
         )),
         "gitlab" => Some(("GitLab", "gitlab", "https://gitlab.com", "openid email profile")),
+        // Not OpenID Connect: OAuth 2.0, the identity is read from the API
+        "github" => Some(("GitHub", "github", "https://github.com", "read:user user:email read:org")),
         _ => None,
     }
 }
@@ -1196,7 +1198,7 @@ pub(super) fn is_public_issuer(issuer: &str) -> bool {
         return false;
     };
     match url.host_str() {
-        Some("accounts.google.com") | Some("gitlab.com") => true,
+        Some("accounts.google.com") | Some("gitlab.com") | Some("github.com") => true,
         Some("login.microsoftonline.com") => ["/common", "/consumers", "/organizations"]
             .iter()
             .any(|shared| url.path().starts_with(shared)),
@@ -1268,6 +1270,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
         let preset = q.preset.as_deref().and_then(preset);
         // The form only shows when a provider is being added or edited
         let show_form = editing.is_some() || preset.is_some() || q.new.is_some();
+        let github_form = editing.is_some_and(|p| p.kind == crate::db::ProviderKind::GitHub) || q.preset.as_deref() == Some("github");
         let (name, slug, issuer, scopes) = match (editing, preset) {
             (Some(p), _) => (p.name.as_str(), p.slug.as_str(), p.issuer.as_str(), p.scopes.as_str()),
             (None, Some((name, slug, issuer, scopes))) => (name, slug, issuer, scopes),
@@ -1295,7 +1298,11 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                         @if p.link_existing_accounts { ", links local accounts" }
                         @if let Some(group) = &p.admin_group { ", admins: " code { (group) } }
                     }
-                    td { @if p.enabled { "enabled" } @else { span.muted { "disabled" } } }
+                    td {
+                        @if p.enabled { "enabled" } @else { span.muted { "disabled" } }
+                        @if p.kind == crate::db::ProviderKind::GitHub { div.muted { "GitHub (OAuth 2.0)" } }
+                        @if p.require_mfa { div.muted { "two factors required" } }
+                    }
                     td.right.actions {
                         @if p.from_config {
                             span.muted { "configuration file" }
@@ -1325,7 +1332,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                 (sso_tabs(false))
                 p.muted {
                     "Any OpenID Connect provider can be added: your own identity provider (Pocket-ID, Keycloak, Authentik, "
-                    "Entra ID…) or a public one such as Google. A provider belongs to the whole instance, an organization or a "
+                    "Entra ID…) or a public one such as Google; GitHub, which is not OpenID Connect, has its own kind. A provider belongs to the whole instance, an organization or a "
                     "single project: the accounts it creates only exist there, and only instance accounts can hold instance rights."
                 }
                 div.scroll {
@@ -1346,13 +1353,20 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                     p { strong { "Add a provider: " } }
                     div.chips {
                         a href="/admin/sso?new=1" { "Generic OpenID Connect" }
-                        @for (key, label) in [("google", "Google"), ("microsoft", "Microsoft Entra ID"), ("gitlab", "GitLab")] {
+                        @for (key, label) in [("google", "Google"), ("microsoft", "Microsoft Entra ID"), ("gitlab", "GitLab"), ("github", "GitHub")] {
                             a href={ "/admin/sso?preset=" (key) } { (label) }
                         }
                     }
                 } @else {
                     h2 { @if let Some(p) = editing { "Edit " (p.name) } @else { "Add a provider" } }
                     form.stack.card method="post" action="/admin/sso" {
+                        label {
+                            "Kind"
+                            select name="kind" {
+                                option value="oidc" selected[!github_form] { "OpenID Connect" }
+                                option value="github" selected[github_form] { "GitHub or GitHub Enterprise Server (OAuth 2.0)" }
+                            }
+                        }
                         label { "Button label" input type="text" name="name" value=(name) maxlength="40" required; }
                         label {
                             "Identifier (used in the redirect URI)"
@@ -1399,8 +1413,21 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                             " Link to the local account with the same username (trusted providers only)"
                         }
                         label {
-                            "Administrators group (optional, from the “groups” claim; instance providers only)"
+                            "Administrators group (optional, from the “groups” claim, or a GitHub organization; instance providers only)"
                             input type="text" name="admin_group" value=[editing.and_then(|p| p.admin_group.as_deref())];
+                        }
+                        label.check {
+                            input type="checkbox" name="require_mfa" value="1" checked[editing.is_some_and(|p| p.require_mfa)];
+                            " Refuse a sign-in the provider does not say was made with two factors"
+                        }
+                        label {
+                            "Authentication contexts that count as two factors (optional " code { "acr" } " values, comma-separated)"
+                            input type="text" name="mfa_acr" value=[editing.map(|p| p.mfa_acr.join(", "))];
+                        }
+                        p.muted {
+                            "Two factors are recognized when the ID token carries " code { "\"mfa\"" } " in its " code { "amr" }
+                            " claim, or one of the " code { "acr" } " values above; with GitHub, when the account has two-factor "
+                            "authentication on. Many providers say nothing: check with one account before requiring it."
                         }
                         div.row {
                             button type="submit" { @if editing.is_some() { "Save" } @else { "Add provider" } }
@@ -1629,6 +1656,12 @@ pub struct ProviderForm {
     scope: String,
     #[serde(default)]
     default_role: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    require_mfa: String,
+    #[serde(default)]
+    mfa_acr: String,
 }
 
 pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<ProviderForm>) -> ActionResult {
@@ -1662,7 +1695,14 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             scope,
             scope_label: String::new(),
             default_role,
+            kind: crate::db::ProviderKind::parse(&form.kind).ok_or_else(|| bad("Unknown kind of provider."))?,
+            require_mfa: !form.require_mfa.is_empty(),
+            mfa_acr: crate::db::normalize_acr(&form.mfa_acr),
         };
+        let github = provider.kind == crate::db::ProviderKind::GitHub;
+        if provider.mfa_acr.len() > 20 || provider.mfa_acr.iter().any(|acr| acr.len() > 200) {
+            return Err(bad("Invalid authentication context value."));
+        }
         if !auth::valid_slug(&provider.slug, 1, 32) || provider.slug == CONFIG_PROVIDER {
             return Err(bad("Identifier: letters, digits, '-', '_' or '.' (\"config\" is reserved)."));
         }
@@ -1673,7 +1713,10 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             return Err(bad("Invalid client ID or secret."));
         }
         super::oidc::check_issuer(&provider.issuer).map_err(|_| bad("The issuer must be an https URL."))?;
-        if !provider.scopes.split(' ').any(|s| s == "openid") || provider.scopes.len() > 300 {
+        if provider.scopes.len() > 300 {
+            return Err(bad("Too many scopes."));
+        }
+        if !github && !provider.scopes.split(' ').any(|s| s == "openid") {
             return Err(bad("Scopes must include \"openid\"."));
         }
         if provider.allowed_domains.iter().any(|d| !d.contains('.') || d.len() > 100) || provider.allowed_domains.len() > 50 {

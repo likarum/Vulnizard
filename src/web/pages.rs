@@ -790,6 +790,22 @@ pub(super) fn start_session_for(st: &AppState, db: &Database, user_id: i64, ttl_
         .into_response())
 }
 
+/// A session opened through a sign-on provider: it remembers which, to be
+/// closed there too at sign-out
+pub(super) fn start_session_from(
+    st: &AppState,
+    db: &Database,
+    user_id: i64,
+    ttl_secs: i64,
+    provider: &str,
+    id_token: Option<&str>,
+) -> ActionResult {
+    let (token, hash) = auth::new_token();
+    db.create_session(user_id, &hash, ttl_secs)?;
+    db.set_session_provider(&hash, provider, id_token)?;
+    Ok(([(header::SET_COOKIE, session_cookie(st, &token, ttl_secs))], Redirect::to("/")).into_response())
+}
+
 /// Self-registration is opt-in (`web.allow_registration`); otherwise accounts
 /// are created with `vulnizard user create`.
 fn registration_open(st: &AppState) -> bool {
@@ -976,16 +992,37 @@ pub async fn register(State(st): St, Form(form): Form<RegisterForm>) -> ActionRe
 }
 
 pub async fn logout(State(st): St, parts: axum::http::request::Parts) -> ActionResult {
-    blocking(|| {
-        if let Some(token) = super::session_token(&parts) {
-            st.db()?.delete_session(&auth::hash_token(&token))?;
-        }
-        Ok((
-            [(header::SET_COOKIE, session_cookie(&st, "", 0))],
-            Redirect::to("/login"),
-        )
-            .into_response())
-    })
+    // The session is closed here first, whatever its provider answers later
+    let opened_by = blocking(|| -> Result<Option<(String, Option<String>)>, AppError> {
+        let Some(token) = super::session_token(&parts) else { return Ok(None) };
+        let db = st.db()?;
+        let hash = auth::hash_token(&token);
+        let opened_by = db.session_provider(&hash)?;
+        db.delete_session(&hash)?;
+        Ok(opened_by)
+    })?;
+    let clear = [(header::SET_COOKIE, session_cookie(&st, "", 0))];
+    let at_provider = match &opened_by {
+        Some((slug, id_token)) => super::oidc::end_session_url(&st, slug, id_token.as_deref()).await,
+        None => None,
+    };
+    let Some(url) = at_provider else {
+        return Ok((clear, Redirect::to("/login")).into_response());
+    };
+    // Not a redirect: the page forbids its forms to end on another site
+    // (`form-action 'self'`), and a browser applies it to where a form is sent on to
+    Ok((
+        clear,
+        views::auth_notice(
+            "Signed out",
+            html! {
+                p { "You are signed out of Vulnizard. Your session at the identity provider is being closed too." }
+                p { a.btn href=(url) { "Continue" } " " a href="/login" { "Stay here" } }
+            },
+            Some(&url),
+        ),
+    )
+        .into_response())
 }
 
 // ==========================================

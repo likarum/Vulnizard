@@ -322,6 +322,17 @@ pub fn layout(nav: Nav, title: &str, user: Option<&Account>, body: Markup) -> Ma
 /// Layout of a page that reloads itself every `refresh` seconds (used while
 /// something is in progress; the page stops asking once it is over).
 pub fn layout_refreshing(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<u32>, body: Markup) -> Markup {
+    layout_with(nav, title, user, refresh.map(|seconds| seconds.to_string()), body)
+}
+
+/// A page shown to nobody in particular that says something and, with
+/// `go_to`, takes the browser there at once (the link in the body is for a
+/// browser that does not)
+pub fn auth_notice(title: &str, body: Markup, go_to: Option<&str>) -> Markup {
+    layout_with(Nav::None, title, None, go_to.map(|url| format!("0; url={url}")), html! { h1 { (title) } (body) })
+}
+
+fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<String>, body: Markup) -> Markup {
     let ctx = PAGE.try_with(|c| c.clone()).unwrap_or_default();
     let (scope, view) = match nav {
         Nav::Product { scope, view } => (scope, view),
@@ -337,7 +348,7 @@ pub fn layout_refreshing(nav: Nav, title: &str, user: Option<&Account>, refresh:
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                @if let Some(seconds) = refresh { meta http-equiv="refresh" content=(seconds); }
+                @if let Some(refresh) = &refresh { meta http-equiv="refresh" content=(refresh); }
                 title { (title) " · Vulnizard" }
                 link rel="stylesheet" href="/static/app.css";
                 link rel="icon" type="image/svg+xml" href="/static/logo.svg";

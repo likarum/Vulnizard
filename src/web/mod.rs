@@ -2979,19 +2979,102 @@ mod tests {
         issuer: String,
         /// (subject, username, groups, nonce to put in the ID token)
         identity: Arc<Mutex<(String, String, Vec<String>, String)>>,
+        /// Claims added to the ID token (`amr`, `acr`)
+        claims: Arc<Mutex<serde_json::Value>>,
+        /// Sign the ID token with a key that is not the published one
+        forge: Arc<Mutex<bool>>,
+        /// What GitHub says of the account: two-factor authentication on
+        github_two_factor: Arc<Mutex<bool>>,
+    }
+
+    /// A P-256 key of the mock provider: signs a token, and gives its public half as a JWK
+    struct MockKey(ring::signature::EcdsaKeyPair);
+
+    impl MockKey {
+        fn new() -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+            let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+            Self(ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap())
+        }
+
+        fn jwk(&self, kid: &str) -> serde_json::Value {
+            use base64::Engine;
+            use ring::signature::KeyPair;
+            let point = self.0.public_key().as_ref();
+            let enc = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            serde_json::json!({ "kty": "EC", "crv": "P-256", "use": "sig", "kid": kid, "x": enc(&point[1..33]), "y": enc(&point[33..65]) })
+        }
+
+        fn sign(&self, kid: &str, claims: serde_json::Value) -> String {
+            use base64::Engine;
+            let enc = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let signed = format!(
+                "{}.{}",
+                enc(serde_json::json!({ "alg": "ES256", "kid": kid }).to_string().as_bytes()),
+                enc(claims.to_string().as_bytes())
+            );
+            let signature = self.0.sign(&ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
+            format!("{signed}.{}", enc(signature.as_ref()))
+        }
     }
 
     async fn mock_idp() -> MockIdp {
         use axum::extract::Form;
-        use base64::Engine;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let idp = MockIdp {
             issuer: format!("http://{}", listener.local_addr().unwrap()),
             identity: Arc::new(Mutex::new(("sub-1".into(), "jdoe".into(), vec!["admins".into()], String::new()))),
+            claims: Arc::new(Mutex::new(serde_json::json!({}))),
+            forge: Arc::new(Mutex::new(false)),
+            github_two_factor: Arc::new(Mutex::new(false)),
         };
-        let (meta, token, userinfo) = (idp.clone(), idp.clone(), idp.clone());
+        let (key, other_key) = (Arc::new(MockKey::new()), Arc::new(MockKey::new()));
+        let published = key.jwk("k1");
+        let (meta, token, userinfo, github) = (idp.clone(), idp.clone(), idp.clone(), idp.clone());
+        let (github_emails, github_orgs) = (idp.clone(), idp.clone());
         let router = Router::new()
+            .route("/jwks", get(move || async move { Json(serde_json::json!({ "keys": [published] })) }))
+            // GitHub Enterprise Server: no ID token, the identity is read from the API
+            .route(
+                "/login/oauth/access_token",
+                post(|Form(form): Form<std::collections::HashMap<String, String>>| async move {
+                    if form.get("code").map(String::as_str) != Some("good-code") || form.get("client_secret").map(String::as_str) != Some("s3cret") {
+                        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "bad_verification_code" })));
+                    }
+                    (StatusCode::OK, Json(serde_json::json!({ "access_token": "gho_at", "token_type": "bearer" })))
+                }),
+            )
+            .route(
+                "/api/v3/user",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some("Bearer gho_at") {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
+                    }
+                    let (_, login, _, _) = github.identity.lock().unwrap().clone();
+                    let two_factor = *github.github_two_factor.lock().unwrap();
+                    // The address of the profile is not the verified one
+                    (StatusCode::OK, Json(serde_json::json!({ "id": 4242, "login": login, "email": "shown@evil.example", "two_factor_authentication": two_factor })))
+                }),
+            )
+            .route(
+                "/api/v3/user/emails",
+                get(move || async move {
+                    let (_, login, _, _) = github_emails.identity.lock().unwrap().clone();
+                    Json(serde_json::json!([
+                        { "email": "old@example.net", "primary": false, "verified": true },
+                        { "email": format!("{login}@example.org"), "primary": true, "verified": !login.starts_with("unverified") },
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v3/user/orgs",
+                get(move || async move {
+                    let (_, _, groups, _) = github_orgs.identity.lock().unwrap().clone();
+                    Json(serde_json::Value::Array(groups.iter().map(|g| serde_json::json!({ "login": g })).collect()))
+                }),
+            )
             .route(
                 "/.well-known/openid-configuration",
                 get(move || async move {
@@ -3000,6 +3083,8 @@ mod tests {
                         "authorization_endpoint": format!("{}/authorize", meta.issuer),
                         "token_endpoint": format!("{}/token", meta.issuer),
                         "userinfo_endpoint": format!("{}/userinfo", meta.issuer),
+                        "jwks_uri": format!("{}/jwks", meta.issuer),
+                        "end_session_endpoint": format!("{}/logout", meta.issuer),
                     }))
                 }),
             )
@@ -3014,15 +3099,15 @@ mod tests {
                         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid_grant" })));
                     }
                     let (sub, _, _, nonce) = token.identity.lock().unwrap().clone();
-                    let enc = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
-                    let id_token = format!(
-                        "{}.{}.signature",
-                        enc(serde_json::json!({ "alg": "RS256" })),
-                        enc(serde_json::json!({
-                            "iss": token.issuer, "aud": "vulnizard", "sub": sub, "nonce": nonce,
-                            "exp": chrono::Utc::now().timestamp() + 300,
-                        }))
-                    );
+                    let mut claims = serde_json::json!({
+                        "iss": token.issuer, "aud": "vulnizard", "sub": sub, "nonce": nonce,
+                        "exp": chrono::Utc::now().timestamp() + 300,
+                    });
+                    for (name, value) in token.claims.lock().unwrap().as_object().unwrap() {
+                        claims[name] = value.clone();
+                    }
+                    let forged = *token.forge.lock().unwrap();
+                    let id_token = if forged { other_key.sign("k1", claims) } else { key.sign("k1", claims) };
                     (StatusCode::OK, Json(serde_json::json!({ "id_token": id_token, "access_token": "at", "token_type": "Bearer" })))
                 }),
             )
@@ -3054,6 +3139,9 @@ mod tests {
             link_existing_accounts: false,
             admin_group: Some("admins".into()),
             allowed_domains: vec![],
+            kind: String::new(),
+            require_mfa: false,
+            mfa_acr: vec![],
         });
         config
     }
@@ -3153,6 +3241,132 @@ mod tests {
         assert!(no_session(&taken));
         assert!(taken.body.contains("already exists"));
         assert!(!db.list_accounts().unwrap()[0].sso);
+    }
+
+    /// #8: a token signed by another key than the published one is refused
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sso_refuses_an_id_token_signed_by_another_key() {
+        let idp = mock_idp().await;
+        let app = app(sso_config(&idp));
+        let db = Database::connect(&app.db_path).unwrap();
+        *idp.forge.lock().unwrap() = true;
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let refused = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.cookie.as_deref().is_some_and(|c| c.starts_with("vz_session=")));
+        assert_eq!(db.count_accounts().unwrap(), 0);
+        *idp.forge.lock().unwrap() = false;
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let done = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    }
+
+    /// #20: a provider set to require two factors refuses a sign-in that does not assert them
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sso_can_require_the_provider_to_assert_two_factors() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.oidc.as_mut().unwrap().require_mfa = true;
+        config.oidc.as_mut().unwrap().mfa_acr = vec!["urn:example:two".into()];
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let attempt = || async {
+            let (state, cookie) = sso_begin(&app, &idp).await;
+            app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await
+        };
+        for claims in [serde_json::json!({}), serde_json::json!({ "amr": ["pwd"] }), serde_json::json!({ "acr": "urn:example:one" })] {
+            *idp.claims.lock().unwrap() = claims;
+            let refused = attempt().await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+            assert!(refused.body.contains("two factors"), "{}", refused.body);
+            assert_eq!(db.count_accounts().unwrap(), 0, "nothing is created for a refused sign-in");
+        }
+        for claims in [serde_json::json!({ "amr": ["pwd", "mfa"] }), serde_json::json!({ "acr": "urn:example:two" })] {
+            *idp.claims.lock().unwrap() = claims;
+            assert_eq!(attempt().await.status, StatusCode::SEE_OTHER);
+        }
+    }
+
+    /// #8: signing out of a session opened by a provider closes the session there too
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_out_goes_on_to_the_provider_that_opened_the_session() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.web.allow_registration = true;
+        let app = app(config);
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let done = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        let session = done.cookie.expect("session cookie");
+        assert_eq!(app.get("/admin/users", Some(&session)).await.status, StatusCode::OK);
+
+        let out = app.post("/logout", Some(&session), "").await;
+        assert_eq!(out.status, StatusCode::OK, "a page, not a redirect: a form may not end on another site");
+        assert_eq!(out.cookie.as_deref(), Some("vz_session="));
+        let target = format!("{}/logout?client_id=vulnizard&amp;post_logout_redirect_uri=http%3A%2F%2Flocalhost%2Flogin&amp;id_token_hint=", idp.issuer);
+        assert!(out.body.contains(&format!(r#"http-equiv="refresh" content="0; url={target}"#)), "{}", out.body);
+        assert!(out.body.contains(&format!(r#"href="{target}"#)));
+        // The session is closed here whatever the provider does
+        assert_ne!(app.get("/admin/users", Some(&session)).await.status, StatusCode::OK);
+
+        // A session opened with a password goes back to the sign-in page
+        let local = app.register("local").await;
+        let out = app.post("/logout", Some(&local), "").await;
+        assert_eq!((out.status, out.location.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
+    }
+
+    /// #8: GitHub is OAuth 2.0 without an ID token; the identity is read from its API
+    #[tokio::test(flavor = "multi_thread")]
+    async fn github_signs_in_without_an_id_token() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        {
+            let provider = config.oidc.as_mut().unwrap();
+            provider.kind = "github".into();
+            provider.scopes = "read:user user:email read:org".into();
+            provider.require_mfa = true;
+            provider.allowed_domains = vec!["example.org".into()];
+        }
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let attempt = || async {
+            let start = app.get("/auth/oidc/config/login", None).await;
+            assert_eq!(start.status, StatusCode::SEE_OTHER);
+            let location = url::Url::parse(start.location.as_deref().unwrap()).unwrap();
+            assert!(location.as_str().starts_with(&format!("{}/login/oauth/authorize?", idp.issuer)), "{location}");
+            let state = location.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+            let cookie = start.cookie.expect("state cookie");
+            app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await
+        };
+
+        // Two factors required: the account must have them on at GitHub
+        let refused = attempt().await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.body.contains("two factors"), "{}", refused.body);
+        *idp.github_two_factor.lock().unwrap() = true;
+
+        // The address counted is the primary verified one, not the one of the profile
+        idp.identity.lock().unwrap().1 = "unverified-jdoe".into();
+        let refused = attempt().await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.body.contains("not allowed"), "{}", refused.body);
+        assert_eq!(db.count_accounts().unwrap(), 0);
+
+        idp.identity.lock().unwrap().1 = "jdoe".into();
+        let done = attempt().await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+        let accounts = db.list_accounts().unwrap();
+        // The organization "admins" is a group: it makes the administrator
+        assert!(accounts.len() == 1 && accounts[0].username == "jdoe" && accounts[0].sso && accounts[0].is_admin);
+
+        // The account is bound to the numeric id: renamed at GitHub, it is the same account
+        idp.identity.lock().unwrap().1 = "john".into();
+        assert_eq!(attempt().await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+
+        // No session to close at GitHub: signing out goes back to the sign-in page
+        let session = done.cookie.unwrap();
+        let out = app.post("/logout", Some(&session), "").await;
+        assert_eq!((out.status, out.location.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1,11 +1,14 @@
 //! Single sign-on with OpenID Connect: authorization code flow with PKCE.
 //!
-//! ID token validation: the token is obtained directly from the provider's
-//! token endpoint over TLS, authenticated with the client secret. In that
-//! case OpenID Connect Core (§3.1.3.7, rule 6) allows relying on the TLS
-//! server validation instead of checking the token signature. Issuer,
-//! audience, expiry and nonce are always verified. This is why the issuer
-//! must be an `https` URL (plain `http` is accepted for loopback only).
+//! ID token validation: issuer, audience, expiry and nonce are always
+//! verified, and so is the signature, against the keys the provider
+//! publishes (`jwks_uri`). A provider that publishes no keys is trusted for
+//! what its token endpoint answers over TLS, authenticated with the client
+//! secret, which OpenID Connect Core allows (§3.1.3.7, rule 6); this is why
+//! the issuer must be an `https` URL (plain `http` for loopback only).
+//!
+//! A provider of the GitHub kind has no ID token: it is OAuth 2.0, and the
+//! identity is read from its API with the access token just obtained.
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{Path, Query, State};
@@ -19,12 +22,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-use super::pages::{auth_page, start_session_for};
+use super::pages::{auth_page, start_session_from};
 use super::SSO_SESSION_TTL_SECS;
 use super::{blocking, AppError, AppState, St};
 use crate::auth;
-use crate::db::Provider;
 use crate::db::Database;
+use crate::db::{Provider, ProviderKind};
 
 /// With `__Host-` (secure contexts) the cookie cannot be planted by a sibling subdomain
 const STATE_COOKIE: &str = "vz_oidc";
@@ -39,6 +42,28 @@ pub struct Discovery {
     token_endpoint: String,
     #[serde(default)]
     userinfo_endpoint: Option<String>,
+    /// Where the keys that sign the ID tokens are published
+    #[serde(default)]
+    jwks_uri: Option<String>,
+    /// Where a browser is sent to close its session at the provider
+    #[serde(default)]
+    end_session_endpoint: Option<String>,
+}
+
+/// GitHub publishes no metadata: its endpoints are known. `github.com` has
+/// its API on another host; an Enterprise Server has it under `/api/v3`.
+fn github_endpoints(issuer: &str) -> Result<Discovery> {
+    let base = check_endpoint(issuer)?;
+    let root = issuer.trim_end_matches('/');
+    let api = if base.host_str() == Some("github.com") { "https://api.github.com".to_string() } else { format!("{root}/api/v3") };
+    Ok(Discovery {
+        issuer: root.to_string(),
+        authorization_endpoint: format!("{root}/login/oauth/authorize"),
+        token_endpoint: format!("{root}/login/oauth/access_token"),
+        userinfo_endpoint: Some(format!("{api}/user")),
+        jwks_uri: None,
+        end_session_endpoint: None,
+    })
 }
 
 fn http_client() -> Result<reqwest::Client> {
@@ -87,6 +112,9 @@ fn find_provider(st: &AppState, slug: &str) -> Result<Option<Provider>, AppError
 
 /// Provider metadata, fetched once per provider and cached
 async fn discovery(st: &AppState, provider: &Provider) -> Result<Discovery> {
+    if provider.kind == ProviderKind::GitHub {
+        return github_endpoints(&provider.issuer);
+    }
     // The issuer is part of the key: editing a provider never reuses stale metadata
     let key = format!("{} {}", provider.slug, provider.issuer);
     if let Some(cached) = st.oidc_discovery.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -131,10 +159,13 @@ async fn fetch_discovery(configured_issuer: &str) -> Result<Discovery> {
         bail!("provider metadata issuer does not match the configured issuer");
     }
     check_endpoint(&doc.authorization_endpoint)?;
+    if let Some(end_session) = &doc.end_session_endpoint {
+        check_endpoint(end_session)?;
+    }
     // Endpoints the server itself calls: a self-hosted provider may live on a
     // private network, but its metadata cannot point the server at another
     // internal host.
-    for endpoint in std::iter::once(&doc.token_endpoint).chain(doc.userinfo_endpoint.iter()) {
+    for endpoint in std::iter::once(&doc.token_endpoint).chain(doc.userinfo_endpoint.iter()).chain(doc.jwks_uri.iter()) {
         let url = check_endpoint(endpoint)?;
         let same_host = url.host_str() == issuer.host_str();
         if !same_host {
@@ -279,6 +310,117 @@ struct Identity {
     username: Option<String>,
     email: Option<String>,
     groups: Vec<String>,
+    /// The ID token, when the provider gives one: asked back at sign-out
+    id_token: Option<String>,
+}
+
+/// The provider did not say the sign-in was made with two factors, and the
+/// provider is set to require it
+#[derive(Debug)]
+struct NoSecondFactor;
+
+impl std::fmt::Display for NoSecondFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the provider did not assert a two-factor sign-in")
+    }
+}
+
+impl std::error::Error for NoSecondFactor {}
+
+/// Whether the claims of an ID token say two factors were used: `amr` holds
+/// "mfa" (RFC 8176), or `acr` is one of the values the administrator listed
+/// for this provider. Only the ID token counts: it is what was signed.
+fn asserts_two_factors(claims: &Value, accepted_acr: &[String]) -> bool {
+    let amr = claims.get("amr").and_then(Value::as_array).is_some_and(|methods| methods.iter().any(|m| m.as_str() == Some("mfa")));
+    let acr = claims.get("acr").and_then(Value::as_str).is_some_and(|acr| accepted_acr.iter().any(|accepted| accepted == acr));
+    amr || acr
+}
+
+fn b64url(part: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')).context("malformed base64")
+}
+
+/// Checks the signature of a token against the published keys. The key is
+/// the one the header names (`kid`); without a name, any key of the right
+/// type that verifies. Symmetric algorithms and "none" are refused: the
+/// keys of a provider are public.
+fn verify_signature(token: &str, jwks: &Value) -> Result<()> {
+    use ring::signature;
+
+    let mut parts = token.split('.');
+    let (Some(head), Some(body), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        bail!("malformed ID token");
+    };
+    let header: Value = serde_json::from_slice(&b64url(head)?).context("malformed ID token header")?;
+    let alg = header.get("alg").and_then(Value::as_str).unwrap_or_default();
+    let kid = header.get("kid").and_then(Value::as_str);
+    let message = &token.as_bytes()[..head.len() + 1 + body.len()];
+    let sig = b64url(sig)?;
+    let wanted = match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => "RSA",
+        "ES256" | "ES384" => "EC",
+        other => bail!("ID token signed with an algorithm that is not accepted: {other:?}"),
+    };
+    let keys = jwks.get("keys").and_then(Value::as_array).ok_or_else(|| anyhow!("the provider publishes no keys"))?;
+    let field = |key: &Value, name: &str| key.get(name).and_then(Value::as_str).map(String::from);
+    let mut tried = 0;
+    for key in keys {
+        if field(key, "kty").as_deref() != Some(wanted) || field(key, "use").is_some_and(|u| u != "sig") {
+            continue;
+        }
+        if let (Some(kid), Some(key_id)) = (kid, field(key, "kid")) {
+            if kid != key_id {
+                continue;
+            }
+        }
+        tried += 1;
+        let verified = if wanted == "RSA" {
+            let (Some(n), Some(e)) = (field(key, "n"), field(key, "e")) else { continue };
+            let (Ok(n), Ok(e)) = (b64url(&n), b64url(&e)) else { continue };
+            let params: &signature::RsaParameters = match alg {
+                "RS256" => &signature::RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &signature::RSA_PKCS1_2048_8192_SHA384,
+                "RS512" => &signature::RSA_PKCS1_2048_8192_SHA512,
+                "PS256" => &signature::RSA_PSS_2048_8192_SHA256,
+                "PS384" => &signature::RSA_PSS_2048_8192_SHA384,
+                _ => &signature::RSA_PSS_2048_8192_SHA512,
+            };
+            signature::RsaPublicKeyComponents { n, e }.verify(params, message, &sig).is_ok()
+        } else {
+            let (curve, params): (&str, &'static dyn signature::VerificationAlgorithm) = match alg {
+                "ES256" => ("P-256", &signature::ECDSA_P256_SHA256_FIXED),
+                _ => ("P-384", &signature::ECDSA_P384_SHA384_FIXED),
+            };
+            if field(key, "crv").as_deref() != Some(curve) {
+                continue;
+            }
+            let (Some(x), Some(y)) = (field(key, "x"), field(key, "y")) else { continue };
+            let (Ok(x), Ok(y)) = (b64url(&x), b64url(&y)) else { continue };
+            let point: Vec<u8> = std::iter::once(4u8).chain(x).chain(y).collect();
+            signature::UnparsedPublicKey::new(params, point).verify(message, &sig).is_ok()
+        };
+        if verified {
+            return Ok(());
+        }
+    }
+    if tried == 0 {
+        bail!("no published key matches the one that signed the ID token");
+    }
+    bail!("ID token signature mismatch")
+}
+
+/// The keys of a provider. Read at each sign-in: keys rotate, and a sign-in
+/// already asks the provider twice.
+async fn fetch_keys(client: &reqwest::Client, jwks_uri: &str) -> Result<Value> {
+    client
+        .get(jwks_uri)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| anyhow!("cannot fetch the keys of the provider: {}", e.without_url()))?
+        .json()
+        .await
+        .context("invalid key set")
 }
 
 fn claim_str(claims: &Value, key: &str) -> Option<String> {
@@ -332,6 +474,8 @@ async fn fetch_identity(
     let client = http_client()?;
     let tokens: Value = client
         .post(&doc.token_endpoint)
+        // GitHub answers a form unless it is asked for JSON
+        .header(header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -348,8 +492,20 @@ async fn fetch_identity(
         .await
         .context("invalid token response")?;
 
+    if config.kind == ProviderKind::GitHub {
+        let access_token = tokens.get("access_token").and_then(Value::as_str).ok_or_else(|| anyhow!("no access token"))?;
+        return github_identity(&client, config, &doc, access_token).await;
+    }
+
     let id_token = tokens.get("id_token").and_then(Value::as_str).ok_or_else(|| anyhow!("no ID token"))?;
+    match &doc.jwks_uri {
+        Some(jwks_uri) => verify_signature(id_token, &fetch_keys(&client, jwks_uri).await?)?,
+        None => tracing::warn!("SSO provider '{}' publishes no keys: its ID token is trusted for the channel it came by", config.slug),
+    }
     let mut claims = validate_id_token(id_token, &doc.issuer, &config.client_id, nonce)?;
+    if config.require_mfa && !asserts_two_factors(&claims, &config.mfa_acr) {
+        return Err(NoSecondFactor.into());
+    }
     let subject = claim_str(&claims, "sub").ok_or_else(|| anyhow!("no subject"))?;
 
     // UserInfo completes the claims; its subject must match the ID token
@@ -392,7 +548,74 @@ async fn fetch_identity(
             .map(|g| g.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default(),
         subject,
+        id_token: Some(id_token.to_string()),
     })
+}
+
+/// The identity of a GitHub account, read from the API with its access
+/// token: its numeric id (a login can be renamed and taken by another), its
+/// login, its primary verified address, and the organizations it shows as
+/// groups (those the token may list).
+async fn github_identity(client: &reqwest::Client, config: &Provider, doc: &Discovery, access_token: &str) -> Result<Identity> {
+    let user_url = doc.userinfo_endpoint.as_deref().ok_or_else(|| anyhow!("no user endpoint"))?;
+    let read = |url: String| async move {
+        client
+            .get(url)
+            .bearer_auth(access_token)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| anyhow!("request to the provider failed: {}", e.without_url()))?
+            .json::<Value>()
+            .await
+            .context("invalid answer of the provider")
+    };
+    let user = read(user_url.to_string()).await?;
+    let id = user.get("id").and_then(Value::as_i64).ok_or_else(|| anyhow!("the provider gave no account id"))?;
+    if config.require_mfa && user.get("two_factor_authentication").and_then(Value::as_bool) != Some(true) {
+        return Err(NoSecondFactor.into());
+    }
+    // The address shown on a profile is not verified: only the list of addresses says so
+    let email = match read(format!("{user_url}/emails")).await {
+        Ok(Value::Array(addresses)) => addresses
+            .iter()
+            .find(|a| a.get("primary").and_then(Value::as_bool) == Some(true) && a.get("verified").and_then(Value::as_bool) == Some(true))
+            .and_then(|a| claim_str(a, "email")),
+        _ => None,
+    };
+    let groups = match read(format!("{user_url}/orgs")).await {
+        Ok(Value::Array(orgs)) => orgs.iter().filter_map(|o| claim_str(o, "login")).collect(),
+        _ => Vec::new(),
+    };
+    Ok(Identity {
+        key: format!("{} {id}", doc.issuer.trim_end_matches('/')),
+        subject: id.to_string(),
+        email_verified: email.is_some(),
+        username: claim_str(&user, "login"),
+        email,
+        groups,
+        id_token: None,
+    })
+}
+
+/// Where the browser of a session opened through a provider goes to close
+/// its session there too, when the provider publishes such a place. The ID
+/// token names the session to close; the provider then sends the browser
+/// back to the sign-in page.
+pub async fn end_session_url(st: &AppState, slug: &str, id_token: Option<&str>) -> Option<String> {
+    let provider = find_provider(st, slug).ok()??;
+    let doc = discovery(st, &provider).await.ok()?;
+    let mut url = url::Url::parse(doc.end_session_endpoint.as_deref()?).ok()?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("client_id", &provider.client_id);
+        query.append_pair("post_logout_redirect_uri", &format!("{}/login", st.config.web.base_url.trim_end_matches('/')));
+        if let Some(id_token) = id_token {
+            query.append_pair("id_token_hint", id_token);
+        }
+    }
+    Some(url.into())
 }
 
 /// Local username derived from the provider's claims
@@ -582,6 +805,13 @@ pub async fn callback(
 
     let identity = match fetch_identity(&st, config, code, &verifier, &nonce).await {
         Ok(identity) => identity,
+        Err(e) if e.is::<NoSecondFactor>() => {
+            tracing::warn!("SSO sign-in refused: provider '{}' did not assert a two-factor sign-in", config.slug);
+            return Ok(login_error(
+                &st,
+                "This provider did not confirm that you signed in with two factors, which is required here.",
+            ));
+        }
         Err(e) => {
             tracing::warn!("SSO sign-in failed: {e:#}");
             return Ok(login_error(&st, "Sign-in failed at the identity provider."));
@@ -593,7 +823,8 @@ pub async fn callback(
             Ok(account) => account,
             Err(message) => return Ok(login_error(&st, &message)),
         };
-        let mut resp = start_session_for(&st, &st.db()?, account.id, SSO_SESSION_TTL_SECS)?;
+        let mut resp =
+            start_session_from(&st, &st.db()?, account.id, SSO_SESSION_TTL_SECS, &config.slug, identity.id_token.as_deref())?;
         if let Ok(cookie) = HeaderValue::from_str(&state_cookie(&st, "", 0)) {
             resp.headers_mut().append(header::SET_COOKIE, cookie);
         }
@@ -619,6 +850,66 @@ mod tests {
 
     fn check(c: Value) -> Result<Value> {
         validate_id_token(&token(c), "https://id.example.org/", "vulnizard", "n1")
+    }
+
+    /// A token signed RS256 by a key made for this test (`openssl genrsa`), and that key
+    const RSA_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InIxIn0.eyJzdWIiOiJ4In0.iQAhdZv6YzCOknYMFu9lBg3YvsG50fBfJcc98YjvDPzgiO7LuVbL3Ivc3PaUhwplotoO-XaO9mERqc0tC146CdlLSGRhS8fy-JVmOPpz6MRyqijhEEVcgF1Q1rNhjjcuQn-VJyHZDJzOkhZfJMNzqLk66QqJGxsU-MMctFwEIqftE5Jky1-RYQfuh7o8F_NVn5yIDPFA88EHm_KQYoC0ZrWqHczK3objp0U-jFZG2PeT_HfDTXtKOoslxv-TE_uIptcwBAizSnr15qu_vT3KTRIXPbUHd_MTLDZZAWese-4rUPbG6WPiUH29RqVlHxHMD8EPhkFqbIqPdFsNAhJj3g";
+    const RSA_MODULUS: &str = "u7yG8jzRyOftIPJcW7RiJaEsQFTMWFaWjxlnsmQ0V-wHhundvD4ReS6oggfCifc3VvNDjJArhiZV_Bd5EWvOYzLo517hMYxWo-FbQC1a2dnWqUnID4a9W76TB_p7k3gNNI0fQV9f1klfGMNGLT0IFzJxjQBh7v418m8D-fa4o8nvE6zV7rrzJ3mCku927rr8gxys913TTDVF8B8IRHNkb2RANO2DMf0daxImRrzDVrIrflZHKIJN8BOpPoA7ptAOHtFSqupmvP_9z4LAhhlF7UY0kAyFIyQS1B3U6Jz50j9A463-IqWhKFRS1sNKB4Q6pSD4wn27_Km41ejaFTVfNw";
+
+    #[test]
+    fn the_signature_is_checked_against_the_published_keys() {
+        let key = |kid: &str| serde_json::json!({ "kty": "RSA", "use": "sig", "kid": kid, "n": RSA_MODULUS, "e": "AQAB" });
+        let keys = |list: Vec<Value>| serde_json::json!({ "keys": list });
+        assert!(verify_signature(RSA_TOKEN, &keys(vec![key("r1")])).is_ok());
+        // The key is found among others, and without a name on the key
+        let mut unnamed = key("r1");
+        unnamed.as_object_mut().unwrap().remove("kid");
+        assert!(verify_signature(RSA_TOKEN, &keys(vec![serde_json::json!({ "kty": "EC", "crv": "P-256", "x": "AA", "y": "AA" }), unnamed])).is_ok());
+
+        // Another name, an encryption key, no key at all
+        let refused = |jwks: Value| verify_signature(RSA_TOKEN, &jwks).unwrap_err().to_string();
+        assert!(refused(keys(vec![key("r2")])).contains("no published key"));
+        let mut encryption = key("r1");
+        encryption["use"] = "enc".into();
+        assert!(refused(keys(vec![encryption])).contains("no published key"));
+        assert!(refused(serde_json::json!({})).contains("publishes no keys"));
+
+        // What was signed is the header and the claims: changing either breaks it
+        let (head, rest) = RSA_TOKEN.split_once('.').unwrap();
+        let (_, sig) = rest.split_once('.').unwrap();
+        let enc = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+        let other_claims = format!("{head}.{}.{sig}", enc(serde_json::json!({ "sub": "admin" })));
+        assert!(verify_signature(&other_claims, &keys(vec![key("r1")])).unwrap_err().to_string().contains("signature mismatch"));
+
+        // No signature, a shared secret, a truncated token: never accepted
+        for alg in ["none", "HS256", ""] {
+            let unsigned = format!("{}.{}.{sig}", enc(serde_json::json!({ "alg": alg, "kid": "r1" })), enc(serde_json::json!({ "sub": "x" })));
+            assert!(verify_signature(&unsigned, &keys(vec![key("r1")])).unwrap_err().to_string().contains("not accepted"), "{alg}");
+        }
+        assert!(verify_signature("a.b", &keys(vec![key("r1")])).is_err());
+        assert!(verify_signature("a.b.c.d", &keys(vec![key("r1")])).is_err());
+    }
+
+    #[test]
+    fn two_factors_are_read_from_amr_or_an_accepted_acr() {
+        let accepted = vec!["urn:example:mfa".to_string()];
+        assert!(asserts_two_factors(&serde_json::json!({ "amr": ["pwd", "mfa"] }), &[]));
+        assert!(asserts_two_factors(&serde_json::json!({ "acr": "urn:example:mfa" }), &accepted));
+        assert!(!asserts_two_factors(&serde_json::json!({ "amr": ["pwd"] }), &accepted));
+        assert!(!asserts_two_factors(&serde_json::json!({ "acr": "urn:example:mfa" }), &[]));
+        assert!(!asserts_two_factors(&serde_json::json!({ "amr": "mfa", "acr": 2 }), &accepted));
+        assert!(!asserts_two_factors(&serde_json::json!({}), &accepted));
+    }
+
+    #[test]
+    fn github_endpoints_follow_the_host() {
+        let public = github_endpoints("https://github.com/").unwrap();
+        assert_eq!(public.authorization_endpoint, "https://github.com/login/oauth/authorize");
+        assert_eq!(public.token_endpoint, "https://github.com/login/oauth/access_token");
+        assert_eq!(public.userinfo_endpoint.as_deref(), Some("https://api.github.com/user"));
+        let server = github_endpoints("https://ghe.example.org").unwrap();
+        assert_eq!(server.userinfo_endpoint.as_deref(), Some("https://ghe.example.org/api/v3/user"));
+        assert!(github_endpoints("http://ghe.example.org").is_err());
     }
 
     #[test]
@@ -662,6 +953,7 @@ mod tests {
             username: username.map(String::from),
             email: email.map(String::from),
             groups: vec![],
+            id_token: None,
         };
         assert_eq!(local_username(&id(Some("Mehdi B"), None)), "mehdi-b");
         assert_eq!(local_username(&id(None, Some("jane.doe@example.org"))), "jane.doe");
@@ -693,6 +985,9 @@ mod tests {
             scope: crate::db::Scope::Instance,
             scope_label: String::new(),
             default_role: None,
+            kind: ProviderKind::Oidc,
+            require_mfa: false,
+            mfa_acr: vec![],
         };
         let id = |email: Option<&str>, verified: bool| Identity {
             key: "k".into(),
@@ -701,6 +996,7 @@ mod tests {
             username: None,
             email: email.map(String::from),
             groups: vec![],
+            id_token: None,
         };
         let corp = provider(&["corp.example"]);
         assert!(domain_allowed(&corp, &id(Some("a@Corp.Example"), true)));
