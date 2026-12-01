@@ -150,6 +150,8 @@ before 1.0, a minor version may change behaviour.
 - An account holds at most 20 tags on one CVE and 5,000 in all (#124).
 - The continuous integration reports the advisories known against the dependencies
   (`cargo audit`), without blocking a change (#124).
+- The base images of the container file are pinned by digest (#124); the file says how to
+  refresh them.
 - The actions of the CI are pinned to a commit (#124).
 
 ## 0.3.6

@@ -4,7 +4,10 @@
 #   docker run -d --name vulnizard -p 127.0.0.1:8000:8000 -v vulnizard-data:/data vulnizard
 #   (published on this machine only: put a reverse proxy with HTTPS in front to serve others)
 #   docker exec -it vulnizard vulnizard user create admin --admin
-FROM rust:1-bookworm AS build
+# The base images are pinned to what their tag named on 2026-12-01: a tag can be moved, a
+# digest cannot. Refresh both now and then to take their fixes:
+#   docker buildx imagetools inspect rust:1-bookworm      (then debian:bookworm-slim)
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
@@ -14,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --bins \
     && install -Dt /out target/release/vulnizard target/release/vulnizard-collector
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin vulnizard \
     && install -d -o vulnizard -g vulnizard /data /keys
