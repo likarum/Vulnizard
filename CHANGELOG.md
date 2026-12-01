@@ -73,6 +73,9 @@ before 1.0, a minor version may change behaviour.
   affected products looked at every row of it and of the CVEs at each start, several seconds
   during which the server did not listen, and which the log of an upgrade counted in its total
   without naming them. It now stops at the first row.
+- **Notifications of a batch are sent eight destinations at once** (#113): a destination that
+  does not answer no longer makes every organization wait for its timeout. The messages of one
+  destination still follow one another. Resolving the name of a destination has five seconds.
 - The actions of the CI are pinned to a commit (#124).
 
 ## 0.3.6

@@ -159,8 +159,9 @@ fn run_cycle(db_path: &Path, base: &Config, order: Option<SyncOrder>, queue: &Sy
     }
     match db.process_changes() {
         Ok(dispatches) => {
-            for d in &dispatches {
-                match notify::deliver(d.notification.id, || notify::send(&config, d)) {
+            let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send(&config, d));
+            for (d, outcome) in dispatches.iter().zip(outcomes) {
+                match outcome {
                     Ok(()) => tracing::info!(
                         "notification '{}' sent ({}/{}, {} changes)",
                         d.notification.name,
@@ -228,8 +229,9 @@ fn review_acceptances(db_path: &Path, base: &Config) {
         return;
     }
     let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
-    for d in &dispatches {
-        match notify::deliver(d.notification.id, || notify::send_acceptance(&config, d)) {
+    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send_acceptance(&config, d));
+    for (d, outcome) in dispatches.iter().zip(outcomes) {
+        match outcome {
             Ok(()) => tracing::info!(
                 "notification '{}' sent ({}/{}, {} acceptances expired, {} ending soon)",
                 d.notification.name,
@@ -268,8 +270,9 @@ fn send_overdue_digests(db_path: &Path, base: &Config, now: chrono::DateTime<chr
         return;
     }
     let config = settings::effective(base, &db).unwrap_or_else(|_| base.clone());
-    for d in &digests {
-        match notify::deliver(d.notification.id, || notify::send_overdue(&config, d)) {
+    let outcomes = notify::deliver_all(&digests, |d| d.notification.id, |d| notify::send_overdue(&config, d));
+    for (d, outcome) in digests.iter().zip(outcomes) {
+        match outcome {
             Ok(()) => {
                 tracing::info!(
                     "notification '{}' sent (digest of the deadlines: {} overdue, {} due soon, {} project(s))",
@@ -299,8 +302,9 @@ fn notify_tracked(db: &Database, config: &Config, entry_ids: &[i64]) {
             return;
         }
     };
-    for d in &dispatches {
-        match notify::deliver(d.notification.id, || notify::send_tracked(config, d)) {
+    let outcomes = notify::deliver_all(&dispatches, |d| d.notification.id, |d| notify::send_tracked(config, d));
+    for (d, outcome) in dispatches.iter().zip(outcomes) {
+        match outcome {
             Ok(()) => tracing::info!(
                 "notification '{}' sent ({}/{}, {} new CVEs on tracked applications)",
                 d.notification.name,

@@ -447,10 +447,7 @@ pub fn check_webhook_url(config: &Config, target: &str) -> Result<Target> {
             None
         }
         Some(url::Host::Domain(host)) => {
-            let addrs: Vec<SocketAddr> = (host, port)
-                .to_socket_addrs()
-                .map_err(|_| anyhow!(NOT_ALLOWED))?
-                .collect();
+            let addrs = resolve(host, port).map_err(|_| anyhow!(NOT_ALLOWED))?;
             if addrs.is_empty() || (!allow_private && addrs.iter().any(|a| is_internal(a.ip()))) {
                 bail!(NOT_ALLOWED);
             }
@@ -479,10 +476,27 @@ fn is_internal_v4(v4: Ipv4Addr) -> bool {
 }
 
 /// True if the host resolves (or fails to resolve) to an internal address
+/// How long a name may take to resolve
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The addresses of a host name, within a deadline of its own: the system
+/// resolver has none that the server controls, and a name server that never
+/// answers would hold a send for as long as it likes. The lookup runs aside
+/// and is abandoned past the deadline.
+fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let (answer, waiting) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::Builder::new().name("resolve".into()).spawn(move || {
+        let _ = answer.send((name.as_str(), port).to_socket_addrs().map(|found| found.collect::<Vec<_>>()));
+    })?;
+    waiting
+        .recv_timeout(RESOLVE_DEADLINE)
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the name took too long to resolve")))
+}
+
 pub fn resolves_to_internal(host: &str, port: u16) -> bool {
-    match (host, port).to_socket_addrs() {
+    match resolve(host, port) {
         Ok(addrs) => {
-            let addrs: Vec<SocketAddr> = addrs.collect();
             addrs.is_empty() || addrs.iter().any(|a| is_internal(a.ip()))
         }
         Err(_) => true,
@@ -628,9 +642,9 @@ fn pinned_smtp_address(config: &Config, host: &str, port: u16) -> Result<Option<
     if config.web.allow_private_webhooks {
         return Ok(None);
     }
-    let addresses: Vec<IpAddr> = (host.trim_matches(|c| c == '[' || c == ']'), port)
-        .to_socket_addrs()
+    let addresses: Vec<IpAddr> = resolve(host.trim_matches(|c| c == '[' || c == ']'), port)
         .map_err(|_| anyhow!("this SMTP server cannot be resolved"))?
+        .into_iter()
         .map(|a| a.ip())
         .collect();
     if addresses.is_empty() || addresses.iter().any(|ip| is_internal(*ip)) {
@@ -768,6 +782,50 @@ fn deliver_at(destination_id: i64, now: std::time::Instant, send: impl FnOnce() 
         }
     }
     sent
+}
+
+/// Sends the scheduler makes at once
+const SENDS_AT_ONCE: usize = 8;
+
+/// Sends a batch on behalf of the scheduler, a few at once, and gives the
+/// outcome of each in the order of the batch. One after the other, every
+/// destination that does not answer cost its whole timeout to all the
+/// organizations behind it. The messages of one destination still follow one
+/// another, in the order of the batch: a service that limits how fast it is
+/// written to is not written to faster than before. Each send goes through
+/// [`deliver`].
+pub fn deliver_all<T: Sync>(
+    batch: &[T],
+    destination: impl Fn(&T) -> i64 + Sync,
+    send: impl Fn(&T) -> Result<()> + Sync,
+) -> Vec<Result<()>> {
+    let mut queues: Vec<(i64, Vec<usize>)> = Vec::new();
+    for (at, item) in batch.iter().enumerate() {
+        let id = destination(item);
+        match queues.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, queue)) => queue.push(at),
+            None => queues.push((id, vec![at])),
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes: std::sync::Mutex<Vec<Option<Result<()>>>> = std::sync::Mutex::new(batch.iter().map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..SENDS_AT_ONCE.min(queues.len()) {
+            scope.spawn(|| loop {
+                let Some((id, queue)) = queues.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                for &at in queue {
+                    let outcome = deliver(*id, || send(&batch[at]));
+                    outcomes.lock().unwrap_or_else(|e| e.into_inner())[at] = Some(outcome);
+                }
+            });
+        }
+    });
+    outcomes
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or_else(|| Err(anyhow!("not sent"))))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1023,5 +1081,46 @@ mod tests {
         config.web.allow_private_webhooks = true;
         assert!(check_webhook_url(&config, "http://127.0.0.1:9000/hook").is_ok());
         assert!(check_webhook_url(&config, "ftp://127.0.0.1/").is_err());
+    }
+
+    /// #113: the sends of a batch do not wait for one another
+    #[test]
+    fn a_batch_is_sent_a_few_at_once_and_reports_in_order() {
+        let batch: Vec<i64> = (9_000..9_016).collect();
+        let started = std::time::Instant::now();
+        let outcomes = deliver_all(&batch, |id| *id, |id| {
+            std::thread::sleep(Duration::from_millis(100));
+            if id % 2 == 0 { Ok(()) } else { bail!("refused {id}") }
+        });
+        assert!(started.elapsed() < Duration::from_millis(1_000), "sixteen sends of 0.1 s took {:?}", started.elapsed());
+        assert_eq!(outcomes.len(), 16);
+        for (id, outcome) in batch.iter().zip(&outcomes) {
+            match outcome {
+                Ok(()) => assert_eq!(id % 2, 0),
+                Err(e) => assert_eq!(e.to_string(), format!("refused {id}")),
+            }
+        }
+        assert!(deliver_all(&[] as &[i64], |id| *id, |_| Ok(())).is_empty());
+    }
+
+    #[test]
+    fn the_messages_of_one_destination_follow_one_another() {
+        let busy = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::Mutex::new(Vec::new());
+        let batch: Vec<u32> = (0..6).collect();
+        let outcomes = deliver_all(&batch, |_| 9_100, |n| {
+            assert!(!busy.swap(true, std::sync::atomic::Ordering::SeqCst), "two messages to one destination at once");
+            std::thread::sleep(Duration::from_millis(10));
+            order.lock().unwrap().push(*n);
+            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert_eq!(*order.lock().unwrap(), batch);
+    }
+
+    #[test]
+    fn a_literal_address_resolves_without_a_name_server() {
+        assert_eq!(resolve("127.0.0.1", 25).unwrap(), vec!["127.0.0.1:25".parse::<SocketAddr>().unwrap()]);
     }
 }
