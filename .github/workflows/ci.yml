@@ -32,6 +32,23 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  audit:
+    name: Dependencies (advisories)
+    runs-on: ubuntu-latest
+    # Reports, does not block: an advisory published overnight says something
+    # about the dependencies, not about the change under review
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/bin
+          key: cargo-audit-${{ runner.os }}
+      - name: Install cargo-audit
+        run: command -v cargo-audit || cargo install cargo-audit --locked
+      - name: Known advisories against Cargo.lock
+        run: cargo audit
+
   image:
     name: Container image
     runs-on: ubuntu-latest
