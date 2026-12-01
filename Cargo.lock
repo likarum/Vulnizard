@@ -3966,6 +3966,8 @@ dependencies = [
  "glob",
  "hex",
  "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
  "indicatif",
  "lettre",
  "maud",

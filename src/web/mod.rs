@@ -938,13 +938,57 @@ pub fn serve(db_path: PathBuf, config: Config) -> Result<()> {
                  and set web.base_url to its https URL (session cookies are sent in clear otherwise)"
             );
         }
-        axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+        serve_connections(listener, router(state), HEADER_READ_TIMEOUT).await;
         Ok(())
     })
+}
+
+/// How long a client has to send the headers of a request
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Serves the connections of a listener until the process is interrupted.
+///
+/// What `axum::serve` does, with one thing it does not: a client that opens
+/// a connection and sends its request headers a byte at a time is closed
+/// after `header_timeout` (#21). Without it each such connection is held
+/// for as long as the client likes, which only a reverse proxy in front
+/// prevented.
+async fn serve_connections(listener: tokio::net::TcpListener, app: Router, header_timeout: std::time::Duration) {
+    use tower::ServiceExt;
+
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut interrupted => return,
+        };
+        let (stream, peer) = match accepted {
+            Ok(connection) => connection,
+            Err(e) => {
+                // Out of file descriptors, say: wait instead of spinning on the error
+                tracing::warn!("connection not accepted: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        // The address of the peer is what `client_address` starts from
+        let app = app.clone().layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                app.clone().oneshot(request.map(axum::body::Body::new))
+            });
+            let served = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+            if let Err(e) = served {
+                tracing::debug!("connection from {peer} ended: {e}");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -5822,6 +5866,35 @@ mod tests {
         assert_eq!(db.project_role(id_of(app, "chair"), project("globex", "shop")).unwrap(), Some(Role::Executive));
         assert_eq!(db.project_role(id_of(app, "mixed"), project("globex", "shop")).unwrap(), Some(Role::Viewer));
         Executives { owner, viewer, other, exec, board, chair, mixed }
+    }
+
+    /// #21: a client that does not finish its request headers is closed; the others are served
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_sends_its_headers_too_slowly_is_closed() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = app(open_registration());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve_connections(listener, app.router.clone(), Duration::from_millis(300)));
+
+        // A whole request is answered, and the server knows where it comes from
+        let mut whole = tokio::net::TcpStream::connect(address).await.unwrap();
+        whole.write_all(b"GET /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        whole.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 303") && answer.contains("location: /setup"), "{answer}");
+
+        // Half a request, then nothing: closed after the delay instead of being held
+        let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+        slow.write_all(b"GET /login HTTP/1.1\r\nHost: loc").await.unwrap();
+        let started = std::time::Instant::now();
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "the connection was still open after five seconds");
+        assert!(started.elapsed() >= Duration::from_millis(250), "closed before the delay: {:?}", started.elapsed());
+        assert!(!String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 303"));
     }
 
     /// #4: the acts of administration are written in the security log

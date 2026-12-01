@@ -7,10 +7,11 @@ before 1.0, a minor version may change behaviour.
 
 ### Upgrade notes
 
-- **Schema v40.** v36 adds two columns and an index to the audit events (a moment on a large
+- **Schema v41.** v36 adds two columns and an index to the audit events (a moment on a large
   history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a table for
   single sign-on and password resets (immediate); v40 rebuilds the six small tables that hold
-  a role and the access views, which now give sets of permissions instead of a rank.
+  a role and the access views, which now give sets of permissions instead of a rank; v41 adds
+  the triggers that keep the audit events as they were written.
 - **The `role` of an API or MCP answer** is still `owner`, `editor`, `viewer` or `executive`
   for those; for an account whose roles add up to something else it is a text such as
   `custom (view, triage)`. The log now says when each step ends and
@@ -59,6 +60,12 @@ before 1.0, a minor version may change behaviour.
   group roles, API tokens created or removed, and the settings of the instance (sources,
   synchronization interval, NVD key set or removed, MCP). Who, about whom, what — never a
   secret.
+- **The audit of decisions refuses changes in the database** (#21): once written and linked,
+  an event cannot be changed, and it is only removed with its whole organization. A change
+  already showed (chain, signed exports); it is now refused, as in the security log.
+- **Slow request headers are cut** (#21): a client that does not finish the headers of a
+  request within 15 seconds is closed by the server itself, without relying on the reverse
+  proxy in front.
 - **Password reset by e-mail** (#40), on an instance with a mail server (`[smtp]`) and a
   public address (`web.base_url`): *Forgot your password?* on the sign-in page sends a link
   to the address of the account, good once and for 30 minutes. Asking answers the same
