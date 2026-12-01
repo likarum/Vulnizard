@@ -337,6 +337,60 @@ pub async fn application_version(
     })
 }
 
+/// The versions typed in the list of applications, saved by one request:
+/// the fields are named `v<id>`. With `only`, the one application whose
+/// button was pressed; without, every application whose version changed.
+/// Everything is checked before anything is written.
+pub async fn application_versions(
+    State(st): St,
+    User(user): User,
+    Path((org, project)): Path<(String, String)>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::ManageProjects)?;
+        let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+        let only = match field("only") {
+            Some(id) => Some(id.parse::<i64>().map_err(|_| AppError::Bad("Invalid application.".into()))?),
+            None => None,
+        };
+        let mut changes: Vec<(Application, String)> = Vec::new();
+        for (key, value) in &fields {
+            let Some(app_id) = key.strip_prefix('v').and_then(|id| id.parse::<i64>().ok()) else { continue };
+            if only.is_some_and(|only| only != app_id) || changes.iter().any(|(app, _)| app.id == Some(app_id)) {
+                continue;
+            }
+            let app = project_application(&db, &project, app_id)?;
+            let version = value.trim();
+            if version.is_empty() || version.len() > 64 {
+                return Err(AppError::Bad(format!("Invalid version for {}.", app.name)));
+            }
+            if app.version.as_deref() == Some(version) {
+                continue;
+            }
+            // A version another entry of the same name already has, or is given in this request
+            if db.get_application_by_name(project.id, &app.name, Some(version))?.is_some()
+                || changes.iter().any(|(other, wanted)| other.name == app.name && wanted == version)
+            {
+                return Err(AppError::Bad(format!("{} is already tracked with version {version}.", app.name)));
+            }
+            changes.push((app, version.to_string()));
+        }
+        let actor = Actor::user(user.id, &user.username);
+        for (app, version) in &changes {
+            if let Some(app_id) = app.id {
+                db.change_application_version(app_id, version, &actor)?;
+            }
+        }
+        Ok(redirect(back_or(
+            field("back").unwrap_or_default(),
+            product_url(Some((&org.name, &project.name)), "applications"),
+        )))
+    })
+}
+
 pub async fn application_delete(
     State(st): St,
     User(user): User,

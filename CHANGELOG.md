@@ -43,6 +43,10 @@ before 1.0, a minor version may change behaviour.
   an executive sees them too; the charts over time stay in *History*.
 - **Icons in the header** (#137): Admin, the account, Log out and Sync now are icons; each
   keeps its name as a tooltip and for screen readers (the account one says whose it is).
+- **Applications: a disk to update, a bin to remove, and every version at once** (#142): the
+  two actions are icons at the end of the line, the update first. The disk of a line saves its
+  version; the one at the head of the column, or Enter in a field, saves every version that
+  was changed. Nothing is written when one of them is refused.
 - **A window too narrow for the menu folds it** (#138): when the views do not hold on one
   line with the organization and project menus, they go with the CVE database behind a
   three-line button and unroll as one vertical menu over the page. The two menus stay in

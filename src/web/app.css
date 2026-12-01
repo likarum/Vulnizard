@@ -228,6 +228,18 @@ header.top a.icon, header.top button.icon, label.menu-btn {
   display: inline-flex; align-items: center; justify-content: center;
   padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: none; color: var(--text); cursor: pointer;
 }
+/* The same in a list: save and remove */
+table.list button.icon {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; vertical-align: middle;
+  padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); cursor: pointer; font-size: 13px;
+}
+table.list button.icon svg.icon { width: 16px; height: 16px; }
+table.list button.icon.labelled { padding: 3px 8px; font-weight: 400; }
+table.list button.icon:hover { color: var(--accent); border-color: var(--accent); }
+table.list button.icon.danger { color: var(--danger); }
+table.list button.icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+table.list td.icons { white-space: nowrap; }
+table.list td.icons form.inline { display: inline; margin-left: 4px; }
 header.top a.icon:hover, header.top button.icon:hover, label.menu-btn:hover { background: var(--bg); color: var(--accent); border-color: var(--accent); }
 header.top a.icon.active { color: var(--accent); border-color: var(--accent); }
 header.top .sync button.icon { color: var(--muted); padding: 3px; border: none; }

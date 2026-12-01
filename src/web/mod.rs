@@ -738,6 +738,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(projects::application_version),
         )
         .route(
+            "/orgs/{org}/projects/{project}/applications/versions",
+            post(projects::application_versions),
+        )
+        .route(
             "/orgs/{org}/projects/{project}/applications/{app_id}/delete",
             post(projects::application_delete),
         )
@@ -1378,6 +1382,39 @@ mod tests {
         assert_eq!(app.post(&version, Some(&viewer), "version=2.0").await.status, StatusCode::FORBIDDEN);
         assert_eq!(app.post(&version, Some(&editor), "version=2.0").await.status, StatusCode::SEE_OTHER);
         assert_eq!(db.list_applications(project_id).unwrap()[0].version.as_deref(), Some("2.0"));
+
+        // #142: the versions of the list saved by one request, the changed ones only
+        let add = format!("{base}/applications");
+        assert_eq!(app.post(&add, Some(&editor), "name=gizmo&version=1.0").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post(&add, Some(&editor), "name=sprocket&version=1.0").await.status, StatusCode::SEE_OTHER);
+        let versions = || -> Vec<(i64, String, String)> {
+            let mut apps: Vec<_> = db.list_applications(project_id).unwrap().into_iter()
+                .map(|a| (a.id.unwrap(), a.name, a.version.unwrap_or_default())).collect();
+            apps.sort();
+            apps
+        };
+        let id_of = |name: &str| versions().into_iter().find(|(_, n, _)| n == name).unwrap().0;
+        let (gizmo, sprocket) = (id_of("gizmo"), id_of("sprocket"));
+        let batch = format!("{base}/applications/versions");
+        let all = format!("v{app_id}=2.0&v{gizmo}=1.5&v{sprocket}=3.0");
+        assert_eq!(app.post(&batch, Some(&viewer), &all).await.status, StatusCode::FORBIDDEN);
+        // One button pressed: its application alone, whatever the other fields hold
+        assert_eq!(app.post(&batch, Some(&editor), &format!("{all}&only={gizmo}")).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "1.0"]);
+        // An invalid field: nothing is written
+        let bad = format!("v{gizmo}=1.6&v{sprocket}=");
+        assert_eq!(app.post(&batch, Some(&editor), &bad).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "1.0"]);
+        // An application of another project is not found
+        assert_eq!(app.post(&batch, Some(&editor), "v999999=1").await.status, StatusCode::NOT_FOUND);
+        // Every changed one
+        assert_eq!(app.post(&batch, Some(&editor), &all).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "3.0"]);
+        let page = app.get("/product/acme/infra?view=applications", Some(&editor)).await.body;
+        assert!(page.contains(r#"form="versions""#) && page.contains(&format!(r#"name="v{gizmo}""#)), "the fields belong to the batch form");
+        assert!(page.contains(r#"title="Remove""#) && !page.contains(">Remove<") && !page.contains(">Update<"));
+        let seen = app.get("/product/acme/infra?view=applications", Some(&viewer)).await.body;
+        assert!(!seen.contains(r#"id="versions""#) && !seen.contains(r#"form="versions""#));
 
         // Editors manage projects but neither members nor the organization
         let sub = format!("project_id={project_id}&vendor=acme&product=widget&action=subscribe");
@@ -5448,7 +5485,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 126;
+    const CLASSIFIED_ROUTES: usize = 127;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

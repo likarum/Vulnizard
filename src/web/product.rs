@@ -999,6 +999,13 @@ fn applications(
                 a href={ (current_path()) (if current_path().contains('?') { "&" } else { "?" }) "show=quiet" } { "Show them" }
             }
         }
+        // The version fields and the save buttons of the table all belong to this form, which
+        // holds nothing else: one field saved alone or every changed one, by the same request
+        @if let (true, Some((org, project))) = (manage, &scope.project) {
+            form #versions method="post" action={ "/orgs/" (enc(&org.name)) "/projects/" (enc(&project.name)) "/applications/versions" } {
+                input type="hidden" name="back" value=(back);
+            }
+        }
         table.list.fit {
             // Without the right to change them there is no version field and no button: their columns shrink
             (views::columns(if manage { "name - version - project kind act" } else { "name - kind - project kind check" }, scope.all()))
@@ -1007,7 +1014,15 @@ fn applications(
                     (listing.th("name", "Application")) (listing.th("vendor", "Vendor")) (listing.th("version", "Version"))
                     (listing.th("group", "Group / sources"))
                     @if scope.all() { (listing.th("project", "Project")) }
-                    (listing.th("review", "To review")) th {}
+                    (listing.th("review", "To review"))
+                    th.right {
+                        // The first button of the form: the one Enter presses in a version field
+                        @if manage && apps.iter().any(|app| app.group.is_empty()) {
+                            button.icon.labelled type="submit" form="versions" title="Update every version changed in the list" {
+                                (views::icon("save")) " all"
+                            }
+                        }
+                    }
                 }
             }
             tbody {
@@ -1018,11 +1033,8 @@ fn applications(
                         td { (app.vendor.as_deref().unwrap_or("—")) }
                         td {
                             @if manage && app.group.is_empty() {
-                                form.inline method="post" action={ (base) "/version" } {
-                                    input type="hidden" name="back" value=(back);
-                                    input type="text" name="version" value=[app.version.as_deref()] size="12" maxlength="64" required;
-                                    " " button.small.secondary type="submit" { "Update" }
-                                }
+                                input type="text" form="versions" name={ "v" (app.id) } value=[app.version.as_deref()] size="12" maxlength="64"
+                                    required aria-label={ "Version of " (app.name) };
                             } @else { (app.version.as_deref().unwrap_or("—")) }
                         }
                         td {
@@ -1042,11 +1054,13 @@ fn applications(
                                 " " span.muted title="CVEs the sources hold under this name, whatever the version" { "of " (known) " known" }
                             }
                         }
-                        td.right {
+                        td.right.icons {
                             @if manage && app.group.is_empty() {
+                                button.icon type="submit" form="versions" name="only" value=(app.id)
+                                    title="Update the version" aria-label={ "Update the version of " (app.name) } { (views::icon("save")) }
                                 form.inline method="post" action={ (base) "/delete" } {
                                     input type="hidden" name="back" value=(back);
-                                    button.small.danger type="submit" { "Remove" }
+                                    button.icon.danger type="submit" title="Remove" aria-label={ "Remove " (app.name) } { (views::icon("trash")) }
                                 }
                             }
                         }
