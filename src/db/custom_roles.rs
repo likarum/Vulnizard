@@ -148,6 +148,25 @@ fn valid_role_name(name: &str) -> bool {
         && !reserved.iter().any(|r| r.eq_ignore_ascii_case(name))
 }
 
+/// Refuses a grant that cannot be given in this organization (`None`: at
+/// the instance): a role that does not exist, or that belongs elsewhere.
+/// Takes the connection of the caller, which may be inside a transaction.
+pub(super) fn check_grant(conn: &rusqlite::Connection, grant: Grant, org_id: Option<i64>) -> Result<()> {
+    let known = match grant {
+        Grant::Builtin(role) => role.is_builtin(),
+        Grant::Custom(id) => conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM custom_roles WHERE id = ?1 AND (organization_id IS NULL OR organization_id = ?2))",
+            params![id, org_id],
+            |r| r.get(0),
+        )?,
+    };
+    if known {
+        Ok(())
+    } else {
+        Err(anyhow!("Unknown role"))
+    }
+}
+
 impl Database {
     /// v40: roles composed of permissions. The tables holding a role accept
     /// `custom:<id>`, and the access views give sets of permissions.
@@ -213,9 +232,10 @@ impl Database {
             .collect())
     }
 
-    /// The roles composed for the instance (`None`) or for one organization
-    pub fn list_custom_roles(&self, org_id: Option<i64>) -> Result<Vec<CustomRole>> {
-        self.custom_roles_where("c.organization_id IS ?1", &[&org_id])
+    /// Every composed role, those of the instance first: what an
+    /// administrator chooses from, the level being checked when it is given
+    pub fn all_custom_roles(&self) -> Result<Vec<CustomRole>> {
+        self.custom_roles_where("1", &[])
     }
 
     /// The composed roles that can be given in an organization (those of
@@ -242,9 +262,13 @@ impl Database {
         }
     }
 
-    /// The organization of a project: where its roles are looked up
-    pub(super) fn org_of_project(&self, project_id: i64) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT organization_id FROM projects WHERE id = ?1", params![project_id], |r| r.get(0)).optional()?)
+    /// The organization whose roles can be given at this level (none at the instance)
+    pub fn org_of_scope(&self, scope: crate::db::Scope) -> Result<Option<i64>> {
+        Ok(match scope {
+            crate::db::Scope::Instance => None,
+            crate::db::Scope::Organization(org) => Some(org),
+            crate::db::Scope::Project(project) => self.project_org(project)?,
+        })
     }
 
     /// Creates a composed role (`id` none) or changes one. The name is unique

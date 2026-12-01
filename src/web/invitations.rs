@@ -12,7 +12,7 @@ use super::pages::{load_org, load_project, redirect, require, ActionResult};
 use super::views::{self, enc, product_url};
 use super::{blocking, AppError, St, User};
 use crate::db::{Account, Actor, Database, Scope, INVITATION_DAYS};
-use crate::rbac::{Permission, Role};
+use crate::rbac::Permission;
 
 /// Mark, in the address of the page, that an invitation was just recorded.
 /// The words shown are fixed: an address cannot put a text in the page.
@@ -31,7 +31,7 @@ pub(super) fn typed_name(raw: &str) -> Result<&str, AppError> {
 
 /// Records the invitation and answers the page it was typed on. Nothing here
 /// depends on whether the name is one of an account.
-pub(super) fn invite(db: &Database, user: &Account, scope: Scope, name: &str, role: Role, page: String) -> ActionResult {
+pub(super) fn invite(db: &Database, user: &Account, scope: Scope, name: &str, role: impl Into<crate::rbac::Grant>, page: String) -> ActionResult {
     db.invite(scope, name, role, &Actor::user(user.id, &user.username)).map_err(AppError::bad)?;
     let mark = if page.contains('?') { '&' } else { '?' };
     Ok(redirect(format!("{page}{mark}{INVITED}#invitations")))
@@ -47,6 +47,7 @@ fn just_invited() -> bool {
 /// manages its members: names as they were typed, never whether they are accounts.
 pub(super) fn pending_section(db: &Database, scope: Scope, base: &str) -> Result<Markup, AppError> {
     let pending = db.pending_invitations(scope)?;
+    let names = db.role_names()?;
     Ok(html! {
         h3 #invitations { "Pending invitations" }
         @if just_invited() {
@@ -66,7 +67,7 @@ pub(super) fn pending_section(db: &Database, scope: Scope, base: &str) -> Result
                 @for p in &pending {
                     tr {
                         td { (p.name) }
-                        td data-label="Role" { (p.role) }
+                        td data-label="Role" { (crate::db::role_label(&names, &p.role)) }
                         td data-label="Invited by" { (p.invited_by) }
                         td data-label="Sent" { (views::short_date(Some(&p.created_at))) }
                         td data-label="Expires" { (views::short_date(Some(&p.expires_at))) }
@@ -86,6 +87,7 @@ pub(super) fn pending_section(db: &Database, scope: Scope, base: &str) -> Result
 /// Invitations waiting for the answer of the signed-in account (settings page)
 pub(super) fn received_section(db: &Database, user: &Account) -> Result<Markup, AppError> {
     let received = db.received_invitations(user.id)?;
+    let names = db.role_names()?;
     Ok(html! {
         @if !received.is_empty() {
             h2 #invitations { "Invitations" }
@@ -100,7 +102,7 @@ pub(super) fn received_section(db: &Database, user: &Account) -> Result<Markup, 
                                 (i.target())
                                 @if i.requires_mfa { div.muted { "requires two-step sign-in: you will have to set it up to get in" } }
                             }
-                            td data-label="Role" { (i.role.as_str()) }
+                            td data-label="Role" { (crate::db::role_label(&names, &i.role.stored())) }
                             td data-label="Invited by" { (i.invited_by) }
                             td data-label="Expires" { (views::short_date(Some(&i.expires_at))) }
                             td.right.actions {

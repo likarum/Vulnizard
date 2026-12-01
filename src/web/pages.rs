@@ -1284,7 +1284,7 @@ pub async fn orgs(State(st): St, User(user): User) -> HtmlResult {
                         @for o in &orgs {
                             tr {
                                 td { a href={ "/orgs/" (enc(&o.name)) } { (o.name) } }
-                                td { (o.role) }
+                                td { (views::held_role(&o.role)) }
                                 td.right {
                                     // A role held through the instance or a group is not one's own to give up
                                     @if own.contains(&o.name) {
@@ -1331,6 +1331,7 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         let members = db.list_members(org.id)?;
+        let role_names = db.role_names()?;
         let projects = db.list_org_projects(org.id)?;
         let base = format!("/orgs/{}", enc(&org.name));
         let manage_members = org.can(Permission::ManageMembers);
@@ -1344,7 +1345,7 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
             html! {
                 p { a href="/orgs" { "← Organizations" } }
                 h1 { (org.name) }
-                p.muted { "Your role: " (org.role) }
+                p.muted { "Your role: " (views::held_role(&org.role)) }
 
                 h2 { "Audit of decisions" }
                 p.muted { "Every decision taken on the CVEs of this organization's projects — who, when, why — as one chained log." }
@@ -1387,14 +1388,10 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                                     @if manage_members {
                                         form.inline method="post" action={ (base) "/members" } {
                                             input type="hidden" name="username" value=(m.username);
-                                            select name="role" {
-                                                @for role in Role::ALL {
-                                                    option value=(role.as_str()) selected[m.role == role.as_str()] { (role.as_str()) }
-                                                }
-                                            }
+                                            select name="role" { (super::roles::options(&db, Some(org.id), &m.role)?) }
                                             " " button.small.secondary type="submit" { "Change" }
                                         }
-                                    } @else { (m.role) }
+                                    } @else { (crate::db::role_label(&role_names, &m.role)) }
                                 }
                                 td.right {
                                     @if manage_members {
@@ -1425,14 +1422,11 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                 @if manage_members {
                     form.row method="post" action={ (base) "/members" } {
                         input type="text" name="username" placeholder="username" required;
-                        select name="role" {
-                            @for role in Role::ALL.iter().rev() {
-                                option value=(role.as_str()) selected[*role == Role::Viewer] { (role.as_str()) }
-                            }
-                        }
+                        select name="role" { (super::roles::options(&db, Some(org.id), "viewer")?) }
                         button type="submit" { "Invite" }
                     }
                     (super::invitations::pending_section(&db, crate::db::Scope::Organization(org.id), &base)?)
+                    (super::roles::org_section(&db, &org)?)
                 }
                 @if org.can(Permission::DeleteOrganization) {
                     h2 { "Danger zone" }
@@ -1484,7 +1478,7 @@ pub async fn member_add(
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         require(&org, Permission::ManageMembers)?;
-        let role = Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role".into()))?;
+        let role = super::roles::granted(&db, &form.role, Some(org.id), super::roles::held_by(&user, &org))?;
         let name = super::invitations::typed_name(&form.username)?;
         let page = format!("/orgs/{}", enc(&org.name));
         let Some(member) = db.list_members(org.id)?.into_iter().find(|m| m.username.eq_ignore_ascii_case(name)) else {
@@ -1493,7 +1487,7 @@ pub async fn member_add(
         if !db.may_hold_right(member.user_id, crate::db::Scope::Organization(org.id))? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
-        db.add_member(org.id, &member.username, role.as_str()).map_err(AppError::bad)?;
+        db.add_member(org.id, &member.username, &role.stored()).map_err(AppError::bad)?;
         Ok(redirect(page))
     })
 }

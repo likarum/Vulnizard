@@ -50,7 +50,7 @@ fn project_table(projects: &[crate::db::ProjectSummary], listing: &views::Listin
                         td { (p.applications) }
                         td { (p.subscriptions) }
                         td.nowrap { (p.last_report.as_deref().unwrap_or("—")) }
-                        td { (p.role) }
+                        td { (views::held_role(&p.role)) }
                     }
                 }
                 @if projects.is_empty() { tr { td colspan="6" .muted { "No project yet." } } }
@@ -476,7 +476,7 @@ pub async fn project_member_set(
         let db = st.db()?;
         let (org, project) = load_project(&db, &user, &org, &project)?;
         require(&org, Permission::ManageMembers)?;
-        let role = crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
+        let role = super::roles::granted(&db, &form.role, Some(org.id), super::roles::held_by(&user, &org))?;
         let name = super::invitations::typed_name(&form.username)?;
         let scope = crate::db::Scope::Project(project.id);
         let page = product_url(Some((&org.name, &project.name)), "settings");
@@ -490,7 +490,7 @@ pub async fn project_member_set(
         if !db.may_hold_right(member.user_id, scope)? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
-        db.set_project_member(project.id, member.user_id, role)?;
+        db.set_project_member(project.id, member.user_id, role).map_err(AppError::bad)?;
         Ok(redirect(page))
     })
 }

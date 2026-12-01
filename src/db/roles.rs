@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::{Database, Org, OrgProject};
-use crate::rbac::Role;
+use crate::rbac::{Grant, Role};
 
 const ROLES_SCHEMA: &str = r#"
 ALTER TABLE users ADD COLUMN instance_role TEXT CHECK(instance_role IN ('owner', 'editor', 'viewer'));
@@ -82,11 +82,15 @@ pub struct ProjectMember {
 
 /// Gives (or changes) a role on one project: the one way a member form or an
 /// accepted invitation gives one.
-pub(super) fn grant_project_role(conn: &rusqlite::Connection, project_id: i64, user_id: i64, role: Role) -> Result<()> {
+pub(super) fn grant_project_role(conn: &rusqlite::Connection, project_id: i64, user_id: i64, role: impl Into<Grant>) -> Result<()> {
+    let role = role.into();
+    let org: Option<i64> =
+        conn.query_row("SELECT organization_id FROM projects WHERE id = ?1", params![project_id], |r| r.get(0)).optional()?;
+    super::custom_roles::check_grant(conn, role, Some(org.ok_or_else(|| anyhow!("Unknown project"))?))?;
     conn.execute(
         "INSERT INTO project_memberships (project_id, user_id, role) VALUES (?1, ?2, ?3)
          ON CONFLICT(project_id, user_id) DO UPDATE SET role = excluded.role",
-        params![project_id, user_id, role.as_str()],
+        params![project_id, user_id, role.stored()],
     )?;
     Ok(())
 }
@@ -107,10 +111,19 @@ impl Database {
     }
 
     /// Instance-wide role (None removes it). The administrator flag is separate.
+    #[cfg(test)]
     pub fn set_instance_role(&self, user_id: i64, role: Option<Role>) -> Result<()> {
+        self.set_instance_grant(user_id, role.map(Grant::from))
+    }
+
+    /// Instance-wide role, built-in or composed for the instance (None removes it)
+    pub fn set_instance_grant(&self, user_id: i64, role: Option<Grant>) -> Result<()> {
+        if let Some(role) = role {
+            super::custom_roles::check_grant(self.conn(), role, None)?;
+        }
         let changed = self.conn().execute(
             "UPDATE users SET instance_role = ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![role.map(Role::as_str), user_id],
+            params![role.map(Grant::stored), user_id],
         )?;
         if changed == 0 {
             return Err(anyhow!("Unknown account"));
@@ -119,7 +132,7 @@ impl Database {
     }
 
     /// Gives (or changes) a role on one project
-    pub fn set_project_member(&self, project_id: i64, user_id: i64, role: Role) -> Result<()> {
+    pub fn set_project_member(&self, project_id: i64, user_id: i64, role: impl Into<Grant>) -> Result<()> {
         grant_project_role(self.conn(), project_id, user_id, role)
     }
 
@@ -132,11 +145,13 @@ impl Database {
 
     /// Gives (or changes) a role on an organization, without the last-owner
     /// guard of `add_member` (administrators manage the instance).
-    pub fn set_org_member(&self, org_id: i64, user_id: i64, role: Role) -> Result<()> {
+    pub fn set_org_member(&self, org_id: i64, user_id: i64, role: impl Into<Grant>) -> Result<()> {
+        let role = role.into();
+        super::custom_roles::check_grant(self.conn(), role, Some(org_id))?;
         self.conn().execute(
             "INSERT INTO memberships (organization_id, user_id, role) VALUES (?1, ?2, ?3)
              ON CONFLICT(organization_id, user_id) DO UPDATE SET role = excluded.role",
-            params![org_id, user_id, role.as_str()],
+            params![org_id, user_id, role.stored()],
         )?;
         Ok(())
     }

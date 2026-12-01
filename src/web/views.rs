@@ -139,6 +139,12 @@ pub fn product_url(scope: Option<(&str, &str)>, view: &str) -> String {
     }
 }
 
+/// What an account holds somewhere, as the access views give it: the name
+/// of a built-in role, or what several roles add up to
+pub fn held_role(role: &str) -> String {
+    crate::db::role_label(&Default::default(), role)
+}
+
 /// A small "i" in a circle: the note shows in a bubble under the pointer, on
 /// keyboard focus and on touch. No script.
 pub fn info(note: Markup) -> Markup {

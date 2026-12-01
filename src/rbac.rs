@@ -81,10 +81,6 @@ impl Permission {
         }
     }
 
-    pub fn parse(key: &str) -> Option<Permission> {
-        Permission::ALL.into_iter().find(|p| p.key() == key)
-    }
-
     pub fn description(self) -> &'static str {
         match self {
             Permission::Summary => "see the figures of the Overview",
@@ -188,6 +184,13 @@ impl From<Role> for Grant {
     }
 }
 
+/// A grant is a built-in role when it is that role
+impl PartialEq<Role> for Grant {
+    fn eq(&self, role: &Role) -> bool {
+        *self == Grant::Builtin(*role)
+    }
+}
+
 impl Grant {
     /// As stored and as sent by forms: `editor`, `custom:12`
     pub fn parse(s: &str) -> Option<Grant> {
@@ -255,9 +258,6 @@ mod tests {
         assert_eq!(Role::parse("rights:0"), None);
         assert_eq!(Role::parse("rights:128"), None);
         assert_eq!(Role::parse("rights:x"), None);
-        for permission in Permission::ALL {
-            assert_eq!(Permission::parse(permission.key()), Some(permission));
-        }
     }
 
     #[test]

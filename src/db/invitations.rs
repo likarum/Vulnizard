@@ -23,7 +23,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{Actor, Database, Scope};
-use crate::rbac::{Permission, Role};
+use crate::rbac::{Grant, Permission, Role};
 
 const INVITATIONS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS invitations (
@@ -73,7 +73,7 @@ pub struct ReceivedInvitation {
     pub org: String,
     /// Name of the project, for a role offered on one project only
     pub project: Option<String>,
-    pub role: Role,
+    pub role: Grant,
     pub invited_by: String,
     pub expires_at: String,
     /// The organization requires two-step sign-in of its members: accepting
@@ -164,8 +164,11 @@ impl Database {
     /// Records an invitation for a name. One statement whatever the name: the
     /// account bearing it now, if any, is the only one that will ever see it.
     /// A pending invitation for the same name at the same level is replaced.
-    pub fn invite(&self, scope: Scope, name: &str, role: Role, inviter: &Actor) -> Result<()> {
+    pub fn invite(&self, scope: Scope, name: &str, role: impl Into<Grant>, inviter: &Actor) -> Result<()> {
+        let role = role.into();
         let (org, project) = target(scope)?;
+        super::custom_roles::check_grant(self.conn(), role, self.org_of_scope(scope)?)?;
+        let role_name = crate::db::role_label(&self.role_names()?, &role.stored());
         let inviter_id = inviter.user_id.ok_or_else(|| anyhow!("An invitation is made by an account"))?;
         let label = self.scope_name(scope)?;
         let tx = self.write_tx()?;
@@ -206,10 +209,10 @@ impl Database {
                             AND (password_hash IS NOT NULL OR oidc_subject IS NOT NULL OR provisioned != 0)),
                          datetime('now', '+{INVITATION_DAYS} days'))"
             ),
-            params![org, project, name, role.as_str(), inviter_id],
+            params![org, project, name, role.stored(), inviter_id],
         )?;
         // About the level, not about an account: the trail says no more than the form did
-        self.log_security_event(inviter, None, "invitation_sent", Some(&format!("{label}: “{name}” as {}", role.as_str())))?;
+        self.log_security_event(inviter, None, "invitation_sent", Some(&format!("{label}: “{name}” as {role_name}")))?;
         tx.commit()?;
         Ok(())
     }
@@ -287,7 +290,7 @@ impl Database {
                             scope: Scope::Instance,
                             org: r.get(5)?,
                             project: r.get(6)?,
-                            role: Role::Viewer,
+                            role: Grant::Builtin(Role::Viewer),
                             invited_by: r.get(7)?,
                             expires_at: r.get(8)?,
                             requires_mfa: r.get::<_, i64>(9)? != 0,
@@ -305,7 +308,7 @@ impl Database {
                     (None, Some(id)) => Some(Scope::Project(id)),
                     _ => None,
                 },
-                Role::parse(&role),
+                Grant::parse(&role),
             ) else {
                 continue;
             };
@@ -343,7 +346,7 @@ impl Database {
             &Actor::user(user_id, &name),
             Some(user_id),
             "invitation_accepted",
-            Some(&format!("{} as {}, invited by {}", invitation.target(), invitation.role.as_str(), invitation.invited_by)),
+            Some(&format!("{} as {}, invited by {}", invitation.target(), crate::db::role_label(&self.role_names()?, &invitation.role.stored()), invitation.invited_by)),
         )?;
         tx.commit()?;
         Ok(Some(invitation))
@@ -362,7 +365,7 @@ impl Database {
             &Actor::user(user_id, &name),
             Some(user_id),
             "invitation_declined",
-            Some(&format!("{} as {}, invited by {}", invitation.target(), invitation.role.as_str(), invitation.invited_by)),
+            Some(&format!("{} as {}, invited by {}", invitation.target(), crate::db::role_label(&self.role_names()?, &invitation.role.stored()), invitation.invited_by)),
         )?;
         tx.commit()?;
         Ok(true)
@@ -453,7 +456,7 @@ mod tests {
 
         // Accepting gives exactly the role offered, at the level offered
         let accepted = db.accept_invitation(bob, to_project).unwrap().unwrap();
-        assert_eq!((accepted.scope, accepted.role), (Scope::Project(infra), Role::Viewer));
+        assert_eq!((accepted.scope, accepted.role), (Scope::Project(infra), Grant::Builtin(Role::Viewer)));
         assert_eq!(db.project_role(bob, infra).unwrap(), Some(Role::Viewer));
         assert!(db.get_org("acme", bob).unwrap().is_none());
         assert!(db.accept_invitation(bob, to_project).unwrap().is_none());

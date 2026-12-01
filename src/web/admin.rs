@@ -27,6 +27,7 @@ pub(super) fn admin_tabs(active: &str) -> maud::Markup {
         ("/admin/deadlines", "Deadlines", active == "deadlines"),
         ("/admin/mcp", "MCP", active == "mcp"),
         ("/admin/users", "Users", active == "users"),
+        ("/admin/roles", "Roles", active == "roles"),
         ("/admin/sso", "Single sign-on", active == "sso"),
         ("/admin/security", "Security log", active == "security"),
     ])
@@ -173,7 +174,7 @@ fn scope_choices(db: &crate::db::Database) -> Result<Vec<(String, String)>, AppE
 
 /// Gives, changes or removes (`role` = None) a right at one of the three levels.
 /// `scope` is a value of [`scope_choices`].
-fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option<crate::rbac::Role>) -> Result<(), AppError> {
+fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option<crate::rbac::Grant>) -> Result<(), AppError> {
     use crate::db::Scope;
     let bad = || AppError::Bad("Unknown organization or project.".into());
     // An account coming from a project or an organization never gets a right outside it
@@ -186,12 +187,12 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
     };
     if scope == "instance" {
         allowed(Scope::Instance)?;
-        db.set_instance_role(user_id, role).map_err(AppError::bad)?;
+        db.set_instance_grant(user_id, role).map_err(AppError::bad)?;
     } else if let Some(org) = scope.strip_prefix("organization:") {
         let (org_id, _) = db.list_all_orgs()?.into_iter().find(|(_, name)| name == org).ok_or_else(bad)?;
         allowed(Scope::Organization(org_id))?;
         match role {
-            Some(role) => db.set_org_member(org_id, user_id, role)?,
+            Some(role) => db.set_org_member(org_id, user_id, role).map_err(AppError::bad)?,
             None => {
                 db.remove_org_member(org_id, user_id)?;
             }
@@ -200,7 +201,7 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
         let project_id = db.find_project(org, project)?.ok_or_else(bad)?;
         allowed(Scope::Project(project_id))?;
         match role {
-            Some(role) => db.set_project_member(project_id, user_id, role)?,
+            Some(role) => db.set_project_member(project_id, user_id, role).map_err(AppError::bad)?,
             None => {
                 db.remove_project_member(project_id, user_id)?;
             }
@@ -220,16 +221,28 @@ fn scope_select(choices: &[(String, String)], with_none: bool) -> maud::Markup {
     }
 }
 
-fn role_select(with_remove: bool) -> maud::Markup {
-    html! {
+/// Every role an administrator may give. A role composed by an
+/// organization only works there: giving it elsewhere is refused.
+fn role_select(db: &crate::db::Database, with_remove: bool) -> Result<maud::Markup, AppError> {
+    let composed = db.all_custom_roles()?;
+    Ok(html! {
         select name="role" {
             // Viewer stays the role offered first; executive, below it, is a choice to make
             @for role in crate::rbac::Role::ALL.iter().rev() {
                 option value=(role.as_str()) selected[*role == crate::rbac::Role::Viewer] { (role.as_str()) " — " (role.description()) }
             }
+            @if !composed.is_empty() {
+                optgroup label="Composed roles" {
+                    @for custom in &composed {
+                        option value=(custom.grant().stored()) {
+                            (custom.name) @if let Some(org) = &custom.org { " (" (org) " only)" } " — " (super::roles::said(custom.role))
+                        }
+                    }
+                }
+            }
             @if with_remove { option value="none" { "remove this right" } }
         }
-    }
+    })
 }
 
 pub async fn users(
@@ -300,7 +313,7 @@ pub async fn users(
                         label { "Initial password (at least " (auth::MIN_PASSWORD_LEN) " characters)" input type="password" name="password" required autocomplete="new-password"; }
                         label.check { input type="checkbox" name="admin" value="1"; " Administrator of the instance (users, settings, sources)" }
                         label { "First right" (scope_select(&choices, true)) }
-                        label { "Role" (role_select(false)) }
+                        label { "Role" (role_select(&db, false)?) }
                         p.muted { "More rights can be added afterwards from the user's page." }
                         div.row {
                             button type="submit" { "Create user" }
@@ -331,7 +344,7 @@ pub async fn users(
                             option value="revoke_admin" { "Remove administrator" }
                         }
                         (scope_select(&choices, false))
-                        (role_select(true))
+                        (role_select(&db, true)?)
                         button type="submit" { "Apply" }
                         span.muted.selection-count {}
                     }
@@ -413,7 +426,7 @@ pub async fn user_create(State(st): St, User(user): User, Form(form): Form<NewUs
             "" => None,
             scope => Some((
                 scope,
-                crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?,
+                crate::rbac::Grant::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?,
             )),
         };
         let db = st.db()?;
@@ -649,7 +662,7 @@ pub async fn users_bulk(
         if action == "assign" {
             let role = match field("role") {
                 "none" => None,
-                name => Some(crate::rbac::Role::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
+                name => Some(crate::rbac::Grant::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
             };
             let scope = field("scope");
             for id in &ids {
@@ -677,6 +690,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
         let db = st.db()?;
         let account = db.list_accounts()?.into_iter().find(|a| a.id == id).ok_or(AppError::NotFound)?;
         let rights = db.user_assignments(id)?;
+        let role_names = db.role_names()?;
         let choices = scope_choices(&db)?;
         let me = account.id == user.id;
         let mfa = db.mfa_status(id)?;
@@ -752,7 +766,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                                         _ => { span.muted { "every organization and project" } }
                                     }
                                 }
-                                td { (r.role) }
+                                td { (crate::db::role_label(&role_names, &r.role)) }
                                 td.right {
                                     form.inline method="post" action={ "/admin/users/" (id) "/assign" } {
                                         input type="hidden" name="scope" value=(scope);
@@ -767,7 +781,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                 }
                 form.row method="post" action={ "/admin/users/" (id) "/assign" } {
                     (scope_select(&choices, false))
-                    (role_select(false))
+                    (role_select(&db, false)?)
                     button type="submit" { "Give this right" }
                 }
                 p.muted { "A project right gives access to that project only: the user neither sees nor manages the others." }
@@ -818,7 +832,7 @@ pub async fn user_assign(
         db.get_account(id)?.ok_or(AppError::NotFound)?;
         let role = match form.role.as_str() {
             "none" => None,
-            name => Some(crate::rbac::Role::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
+            name => Some(crate::rbac::Grant::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
         };
         apply_right(&db, id, &form.scope, role)?;
         Ok(redirect(format!("/admin/users/{id}")))
@@ -1295,6 +1309,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
             return scim_page(&st, &db, &user, None, q.new.is_some());
         }
         let providers = db.list_sso_providers()?;
+        let role_names = db.role_names()?;
         let password_allowed = settings::password_sign_in(&db)?;
         let from_config = st.config.oidc.as_ref().map(Provider::from_config);
         let editing = q.edit.as_deref().and_then(|slug| providers.iter().find(|p| p.slug == slug));
@@ -1319,7 +1334,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                     td { (p.issuer) div.muted { "Redirect URI: " code { (super::oidc::redirect_uri(&st, &p.slug)) } } }
                     td {
                         (scope_text(p.scope, &p.scope_label))
-                        @if let Some(role) = &p.default_role { div.muted { "default role: " (role) } }
+                        @if let Some(role) = &p.default_role { div.muted { "default role: " (crate::db::role_label(&role_names, role)) } }
                     }
                     td {
                         @if p.allowed_domains.is_empty() { span.muted { "any" } } @else { (p.allowed_domains.join(", ")) }
@@ -1440,6 +1455,17 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                                         (role.as_str()) " — " (role.description())
                                     }
                                 }
+                                @let composed = db.all_custom_roles()?;
+                                @if !composed.is_empty() {
+                                    optgroup label="Composed roles" {
+                                        @for custom in &composed {
+                                            @let value = custom.grant().stored();
+                                            option value=(value) selected[editing.is_some_and(|p| p.default_role.as_deref() == Some(value.as_str()))] {
+                                                (custom.name) @if let Some(org) = &custom.org { " (" (org) " only)" }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         label { "Issuer URL" input type="url" name="issuer" value=(issuer) required placeholder="https://id.example.org"; }
@@ -1505,6 +1531,7 @@ fn scim_page(
 ) -> HtmlResult {
     let tokens = db.list_scim_tokens()?;
     let groups = db.scim_all_groups()?;
+    let role_names = db.role_names()?;
     let choices = scope_choices(db)?;
     let endpoint = format!("{}/scim/v2", st.config.web.base_url.trim_end_matches('/'));
     let mut group_rows = Vec::new();
@@ -1595,7 +1622,7 @@ fn scim_page(
                             td {
                                 @for role in roles {
                                     form.row method="post" action={ "/admin/sso/scim/groups/" (group.id) "/roles/" (role.id) "/delete" } {
-                                        span { strong { (role.role) } " on " (role.label) }
+                                        span { strong { (crate::db::role_label(&role_names, &role.role)) } " on " (role.label) }
                                         button.small.danger type="submit" { "Remove" }
                                     }
                                 }
@@ -1603,9 +1630,7 @@ fn scim_page(
                                     select name="scope" {
                                         @for (value, label) in &choices { option value=(value) { (label) } }
                                     }
-                                    select name="role" {
-                                        @for role in crate::rbac::Role::ALL.iter().rev() { option value=(role.as_str()) selected[*role == crate::rbac::Role::Viewer] { (role.as_str()) } }
-                                    }
+                                    (role_select(db, false)?)
                                     button.small type="submit" { "Give" }
                                 }
                             }
@@ -1664,7 +1689,7 @@ pub async fn scim_group_role_set(
     blocking(|| {
         let db = st.db()?;
         let scope = parse_scope(&db, &form.scope)?;
-        let role = crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
+        let role = crate::rbac::Grant::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
         db.set_group_role(group_id, scope, role).map_err(AppError::bad)?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
@@ -1724,7 +1749,11 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
         };
         let default_role = match form.default_role.as_str() {
             "" => None,
-            name => Some(crate::rbac::Role::parse(name).ok_or_else(|| bad("Unknown role."))?.as_str().to_string()),
+            name => {
+                let grant = crate::rbac::Grant::parse(name).ok_or_else(|| bad("Unknown role."))?;
+                db.resolve_grant(grant, db.org_of_scope(scope)?).map_err(|_| bad("This role cannot be given there."))?;
+                Some(grant.stored())
+            }
         };
         let provider = Provider {
             slug: form.slug.trim().to_lowercase(),

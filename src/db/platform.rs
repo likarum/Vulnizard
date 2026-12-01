@@ -761,7 +761,7 @@ impl Database {
             )
             .optional()?;
         let user_id = user_id.ok_or_else(|| anyhow!("Unknown user"))?;
-        let role = Role::parse(role).ok_or_else(|| anyhow!("Unknown role"))?;
+        let role = crate::rbac::Grant::parse(role).ok_or_else(|| anyhow!("Unknown role"))?;
         grant_org_role(&tx, org_id, user_id, role)?;
         tx.commit()?;
         Ok(())
@@ -908,11 +908,13 @@ impl Database {
 /// transaction of the caller: refused, for the caller to roll back, when it
 /// would leave the organization without an owner. The one way a member form
 /// or an accepted invitation gives a role.
-pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: i64, role: Role) -> Result<()> {
+pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: i64, role: impl Into<crate::rbac::Grant>) -> Result<()> {
+    let role = role.into();
+    super::custom_roles::check_grant(conn, role, Some(org_id))?;
     conn.execute(
         "INSERT INTO memberships (organization_id, user_id, role) VALUES (?1, ?2, ?3)
          ON CONFLICT(organization_id, user_id) DO UPDATE SET role = excluded.role",
-        params![org_id, user_id, role.as_str()],
+        params![org_id, user_id, role.stored()],
     )?;
     let owners: i64 = conn.query_row(
         "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id

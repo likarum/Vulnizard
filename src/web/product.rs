@@ -319,7 +319,7 @@ fn render(
         html! {
             div.head {
                 h1 { (heading) " " span.muted { "— " (title) } }
-                @if let Some((org, _)) = &scope.project { span.muted { "Your role: " (org.role) } }
+                @if let Some((org, _)) = &scope.project { span.muted { "Your role: " (views::held_role(&org.role)) } }
             }
             (body)
         },
@@ -887,7 +887,7 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
 
 /// "+" button at the top of a view, opening the form that adds to it. A
 /// `details` element: it opens without JavaScript.
-fn add_button(label: &str, form: Markup) -> Markup {
+pub(super) fn add_button(label: &str, form: Markup) -> Markup {
     html! {
         details.add {
             summary { span.plus aria-hidden="true" { "+" } (label) }
@@ -1697,6 +1697,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
     };
     let notifications = super::notifications::project_section(db, config, org, project, new_kind)?;
     let mut members = db.list_project_members(project.id)?;
+    let role_names = db.role_names()?;
     if !org.can(crate::rbac::Permission::ManageMembers) {
         // Who holds a role on the whole instance is not a reader's business
         members.retain(|m| m.level != "instance");
@@ -1715,7 +1716,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
                 @for m in &members {
                     tr {
                         td { (m.username) }
-                        td { (m.role) }
+                        td { (crate::db::role_label(&role_names, &m.role)) }
                         td {
                             @match m.level.as_str() {
                                 "project" => { "this project" }
@@ -1738,9 +1739,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
         @if org.can(Permission::ManageMembers) {
             form.row method="post" action={ (base) "/members" } {
                 input type="text" name="username" placeholder="username" required;
-                select name="role" {
-                    @for role in Role::ALL.iter().rev() { option value=(role.as_str()) selected[*role == Role::Viewer] { (role.as_str()) } }
-                }
+                select name="role" { (super::roles::options(db, Some(org.id), "viewer")?) }
                 button type="submit" { "Invite to this project" }
             }
             (super::invitations::pending_section(db, crate::db::Scope::Project(project.id), &base)?)

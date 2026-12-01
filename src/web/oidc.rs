@@ -743,7 +743,7 @@ fn resolve_account(st: &AppState, config: &Provider, identity: &Identity) -> Res
         db.sync_admin_flag(account.id, is_admin).map_err(internal)?;
     }
     // Default role of the provider, where it belongs, if the account has no right there yet
-    if let Some(role) = config.default_role.as_deref().and_then(crate::rbac::Role::parse) {
+    if let Some(role) = config.default_role.as_deref().and_then(crate::rbac::Grant::parse) {
         let grant = || -> anyhow::Result<()> {
             if !db.may_hold_right(account.id, config.scope)? {
                 return Ok(());
@@ -753,7 +753,7 @@ fn resolve_account(st: &AppState, config: &Provider, identity: &Identity) -> Res
                     // A right held through a provisioned group is a right: the default is for
                     // an account that holds nothing
                     if db.user_assignments(account.id)?.is_empty() && !db.holds_group_right(account.id)? {
-                        db.set_instance_role(account.id, Some(role))?;
+                        db.set_instance_grant(account.id, Some(role))?;
                     }
                 }
                 Scope::Organization(org) => {

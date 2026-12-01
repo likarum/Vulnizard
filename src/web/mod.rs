@@ -17,6 +17,7 @@ mod pages;
 mod product;
 mod projects;
 mod reset;
+mod roles;
 mod scim;
 mod setup;
 mod views;
@@ -854,6 +855,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/admin/sso/{slug}", post(admin::sso_action))
         .route("/admin/password-sign-in", post(admin::password_sign_in))
+        .route("/admin/roles", get(roles::admin).post(roles::admin_save))
+        .route("/admin/roles/{id}/delete", post(roles::admin_delete))
+        .route("/orgs/{org}/roles", post(roles::org_save))
+        .route("/orgs/{org}/roles/{id}/delete", post(roles::org_delete))
         .route("/static/app.css", get(pages::stylesheet))
         .route("/static/logo.svg", get(pages::logo))
         .route("/static/logo.png", get(pages::logo_png))
@@ -5819,7 +5824,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 131;
+    const CLASSIFIED_ROUTES: usize = 135;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
