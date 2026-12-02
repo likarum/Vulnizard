@@ -2189,10 +2189,21 @@ mod tests {
             assert!(log.contains(shown), "{shown}");
         }
         let errors = app.get("/admin/security?level=error", Some(&admin)).await.body;
-        assert!(errors.contains("Defect of the instance —") && !errors.contains("Defect of the instance over") && !errors.contains("Account created"));
+        assert!(errors.contains("<td>Defect of the instance —") && !errors.contains("<td>Defect of the instance over") && !errors.contains("<td>Instance set up"));
         assert!(errors.contains("<a href=\"/admin/security?level=error\" class=\"active\">Errors</a>"));
         let warnings = app.get("/admin/security?level=warning", Some(&admin)).await.body;
-        assert!(warnings.contains("Defect of the instance —") && !warnings.contains("class=\"level info\""));
+        assert!(warnings.contains("<td>Defect of the instance —") && !warnings.contains("class=\"level info\""));
+        // …and to one kind of event, by the name it is stored under; both narrow together
+        for offered in ["<option value=\"defect_found\">Defect of the instance — error (1)</option>", "<option value=\"instance_set_up\">Instance set up: first administrator created — info (1)</option>"] {
+            assert!(log.contains(offered), "{offered}");
+        }
+        let cleared = app.get("/admin/security?event=defect_cleared", Some(&admin)).await.body;
+        assert!(cleared.contains("<td>Defect of the instance over") && !cleared.contains("<td>Defect of the instance —") && !cleared.contains("<td>Instance set up"));
+        assert!(cleared.contains("<option value=\"defect_cleared\" selected>") && cleared.contains("href=\"/admin/security?level=error&amp;event=defect%5Fcleared\""));
+        let neither = app.get("/admin/security?level=error&event=defect_cleared", Some(&admin)).await.body;
+        assert!(neither.contains("Nothing yet.") && neither.contains("<input type=\"hidden\" name=\"level\" value=\"error\">"));
+        // A kind the log does not hold narrows nothing
+        assert!(app.get("/admin/security?event=bogus", Some(&admin)).await.body.contains("<td>Defect of the instance over"));
         assert_eq!(app.get("/admin/security?level=error", Some(&user)).await.status, StatusCode::FORBIDDEN);
     }
 
@@ -4666,7 +4677,7 @@ mod tests {
             assert!(log.contains(needle), "{needle}");
         }
         let filtered = app.get("/admin/security?q=reset", Some(&root)).await.body;
-        assert!(filtered.contains("Two-step sign-in reset") && !filtered.contains("Authenticator app set up"));
+        assert!(filtered.contains("Two-step sign-in reset") && !filtered.contains("<td>Authenticator app set up"));
         assert!(app.get(&format!("/admin/users/{bob_id}"), Some(&root)).await.body.contains("Two-step sign-in reset"));
         // Saving the same requirement again records nothing
         app.post("/orgs/acme/mfa", Some(&root), "").await;

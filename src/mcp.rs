@@ -557,7 +557,8 @@ fn read_tool_definitions() -> Vec<Value> {
             "Security log of the instance (instance administrators): accounts, rights, second factors, settings, and the defects of the instance (a synchronization older than a day, a source or a notification destination that fails); most recent first. Each entry has a level: error, warning, info or debug. Also says whether the log still chains from its first entry (an entry changed or removed outside the application breaks it) and which key signs its exports.",
             json!({
                 "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Entries returned (default 100)" },
-                "level": { "type": "string", "enum": ["error", "warning", "info", "debug"], "description": "Lowest level returned, among the 1000 most recent entries (default: every level)" }
+                "level": { "type": "string", "enum": ["error", "warning", "info", "debug"], "description": "Lowest level returned, among the 1000 most recent entries (default: every level)" },
+                "event": { "type": "string", "description": "Only this kind of event, by the name the entries give in `event` (for example defect_found, close_refused, right_changed)" }
             }),
             &[],
         ),
@@ -879,9 +880,10 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 Some(name) => Some(crate::db::Level::parse(name).ok_or_else(|| anyhow!("invalid level '{name}' (error, warning, info, debug)"))?),
                 None => None,
             };
-            // The level narrows the most recent entries: it is not looked for further back
+            // A kind of event is looked for as far back as the log goes; the level narrows the most recent entries
+            let kind = opt_str(args, "event");
             let events: Vec<Value> = db
-                .list_security_events(None, if at_least.is_some() { 1000 } else { limit })?
+                .list_security_events_of(None, kind, if at_least.is_some() { 1000 } else { limit })?
                 .iter()
                 .filter(|e| at_least.is_none_or(|level| e.level() >= level))
                 .take(limit as usize)
@@ -1493,6 +1495,9 @@ mod tests {
         assert_eq!((levels["events"][0]["event"].as_str(), levels["events"][0]["level"].as_str()), (Some("close_refused"), Some("warning")));
         assert!(run(&as_user_admin(&db, alice), "get_security_log", json!({ "level": "error" })).unwrap()["events"].as_array().unwrap().is_empty());
         assert!(run(&as_user_admin(&db, alice), "get_security_log", json!({ "level": "loud" })).is_err());
+        let of_kind = run(&as_user_admin(&db, alice), "get_security_log", json!({ "event": "close_refused" })).unwrap();
+        assert_eq!(of_kind["events"].as_array().unwrap().len(), 1);
+        assert!(run(&as_user_admin(&db, alice), "get_security_log", json!({ "event": "passkey_added" })).unwrap()["events"].as_array().unwrap().is_empty());
         db.conn().execute("UPDATE applications SET grp = '' WHERE project_id = ?1", [project]).unwrap();
         // An archived project is read and not written (#151)
         db.set_project_archived(project, true).unwrap();

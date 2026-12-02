@@ -24,8 +24,9 @@ before 1.0, a minor version may change behaviour.
   to *Admin → Status*, which says what. Each defect is written in the security log when it
   appears and when it is over.
 - **A level on each line of the security log** (#158): error, warning, info (debug exists and
-  nothing uses it yet). Shown in the page, which narrows to a level and above, and by the MCP tool
-  `get_security_log` (`level`). The level comes from the kind of event: older lines have one too,
+  nothing uses it yet). Shown in the page, which narrows to a level and above and to one kind of
+  event, and by the MCP tool `get_security_log` (`level`, `event`). The kind of event is what each
+  line stores. The level comes from the kind of event: older lines have one too,
   and the chain and the signed export are unchanged.
 
 ### Changed

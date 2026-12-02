@@ -272,6 +272,8 @@ header.top .defect { display: inline-flex; align-items: center; color: var(--dan
 header.top a.defect:hover { background: var(--bg); }
 .card.defects { border-color: var(--danger); }
 .card.defects ul { margin: 8px 0; padding-left: 20px; }
+form.kinds { align-items: center; gap: 8px; margin-bottom: 12px; }
+form.kinds select { width: auto; max-width: 100%; }
 /* Level of a line of the security log */
 .level { font-size: 12px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
 .level.error { border-color: var(--danger); color: var(--danger); font-weight: 600; }

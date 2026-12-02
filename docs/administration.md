@@ -290,7 +290,8 @@ what weakens an account or was refused (a second factor reset, a recovery code u
 suspended, an administrator right given, a closing by hand refused), *info* for the rest; *debug*
 exists and nothing uses it yet. The level comes from the kind of event: nothing is stored with the
 line, so older lines have one too and the chain is unchanged (the signed export does not carry it).
-The page and the MCP tool `get_security_log` narrow to a level and above.
+The page and the MCP tool `get_security_log` narrow to a level and above, and to one kind of event
+(the name each line stores: `defect_found`, `close_refused`, `right_changed`…); the two combine.
 
 ## Defects of the instance
 

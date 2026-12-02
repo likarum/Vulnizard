@@ -153,6 +153,16 @@ pub const SECURITY_EVENTS: &[(&str, &str, Level)] = &[
     ("defect_cleared", "Defect of the instance over", Level::Info),
 ];
 
+/// Level of a kind of event; one this version does not know is information
+pub fn level_of(event: &str) -> Level {
+    SECURITY_EVENTS.iter().find(|(k, _, _)| *k == event).map(|(_, _, level)| *level).unwrap_or(Level::Info)
+}
+
+/// What a kind of event is called in the pages; its stored name when this version does not know it
+pub fn event_label(event: &str) -> &str {
+    SECURITY_EVENTS.iter().find(|(k, _, _)| *k == event).map(|(_, l, _)| *l).unwrap_or(event)
+}
+
 #[derive(Debug, Clone)]
 pub struct SecurityEvent {
     pub at: String,
@@ -171,7 +181,7 @@ impl SecurityEvent {
 
     /// Level of the event; an event this version does not know is information
     pub fn level(&self) -> Level {
-        SECURITY_EVENTS.iter().find(|(k, _, _)| *k == self.event).map(|(_, _, level)| *level).unwrap_or(Level::Info)
+        level_of(&self.event)
     }
 }
 
@@ -425,15 +435,28 @@ impl Database {
 
     /// Most recent events first; of one account, or all of them
     pub fn list_security_events(&self, user_id: Option<i64>, limit: i64) -> Result<Vec<SecurityEvent>> {
+        self.list_security_events_of(user_id, None, limit)
+    }
+
+    /// Same, narrowed to one kind of event (its stored name, as in `SECURITY_EVENTS`):
+    /// the most recent of that kind, however far back they are
+    pub fn list_security_events_of(&self, user_id: Option<i64>, event: Option<&str>, limit: i64) -> Result<Vec<SecurityEvent>> {
         let mut stmt = self.conn().prepare(
             "SELECT at, actor, username, event, detail FROM security_events
-             WHERE ?1 IS NULL OR user_id = ?1 ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR user_id = ?1) AND (?3 IS NULL OR event = ?3) ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![user_id, limit], |r| {
+            .query_map(params![user_id, limit, event], |r| {
                 Ok(SecurityEvent { at: r.get(0)?, actor: r.get(1)?, username: r.get(2)?, event: r.get(3)?, detail: r.get(4)? })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The kinds of event the log holds, with how many lines each: what a filter offers
+    pub fn security_event_kinds(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn().prepare("SELECT event, COUNT(*) FROM security_events GROUP BY event ORDER BY event")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
