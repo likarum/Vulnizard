@@ -77,7 +77,7 @@ configuration file and apply without restart.
   - An account **whose every role is executive** — or, composed, only sees the figures — is confined to the Overview: it also loses the
     *CVE database* (CVEs, vendors, weaknesses), cannot create an organization or a project, and
     keeps its own *Settings* (password, two-step sign-in, API tokens, invitations) and signing out.
-    The header still says when the database was last synchronized. An administrator is never
+    Its Overview still says when the database was last synchronized. An administrator is never
     confined.
   - An account that is executive in one place and **viewer or more in another** keeps there what
     that role gives there, and has the CVE database as soon as one role above executive exists. Where

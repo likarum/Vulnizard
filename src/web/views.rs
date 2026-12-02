@@ -203,7 +203,11 @@ pub fn tabs(items: &[(&str, &str, bool)]) -> Markup {
     }
 }
 
-fn sync_status(ctx: &PageContext, user: Option<&Account>) -> Markup {
+/// When the reference database was last synchronized, as the page being
+/// built knows it. Shown on the Overview; starting a synchronization is done
+/// from the administration page of the sources.
+pub fn sync_status() -> Markup {
+    let ctx = PAGE.try_with(|c| c.clone()).unwrap_or_default();
     html! {
         div.sync {
             @if ctx.sync_running {
@@ -212,12 +216,6 @@ fn sync_status(ctx: &PageContext, user: Option<&Account>) -> Markup {
                 span.dot {} span title={ (last) " UTC" } { "Database synced " (time_ago(last)) }
             } @else {
                 span.dot.never {} "Database never synced"
-            }
-            @if user.is_some_and(|u| u.is_admin) && !ctx.sync_running {
-                form.inline method="post" action="/sync" {
-                    input type="hidden" name="back" value=(ctx.path);
-                    button.icon type="submit" title="Sync now" aria-label="Sync now" { (icon("sync")) }
-                }
             }
         }
     }
@@ -286,8 +284,6 @@ fn project_menu(ctx: &PageContext, scope: Option<(&str, &str)>, view: &str) -> M
     }
 }
 
-/// Theme menu and day/night button. The choice lives in the browser, so the
-/// two are driven by theme.js and hidden by the stylesheet where it does not run.
 /// Icons of the header, drawn in the color of the text around them. An icon
 /// says nothing by itself: what carries it gives the name (`title` and
 /// `aria-label`).
@@ -320,16 +316,33 @@ pub fn icon(name: &str) -> Markup {
     }
 }
 
-fn theme_controls() -> Markup {
+/// Day/night button of the header. The choice lives in the browser, so the
+/// button is driven by theme.js and hidden by the stylesheet where it does not run.
+fn mode_toggle() -> Markup {
+    let name = "Switch between day and night colors";
     html! {
         div.theme {
-            select data-theme-choice aria-label="Color theme" title="Color theme" autocomplete="off" {
-                @for (key, label) in THEMES { option value=(key) { (label) } }
+            button.secondary type="button" data-mode-toggle title=(name) aria-label=(name) {
+                span.to-night aria-hidden="true" { "☾" }
+                span.to-day aria-hidden="true" { "☀" }
             }
-            button.secondary type="button" data-mode-toggle title="Switch between day and night colors" {
-                span.to-night { "☾ Night" }
-                span.to-day { "☀ Day" }
+        }
+    }
+}
+
+/// Choice of the color theme, on the settings page of the user. Kept in the
+/// browser like the day/night choice: driven by theme.js, hidden without it.
+pub fn theme_choice() -> Markup {
+    html! {
+        section.theme-choice {
+            h2 { "Appearance" }
+            label {
+                "Color theme "
+                select data-theme-choice autocomplete="off" {
+                    @for (key, label) in THEMES { option value=(key) { (label) } }
+                }
             }
+            p.muted { "Applies at once and is kept in this browser. Day or night colors: the button at the top of every page." }
         }
     }
 }
@@ -378,10 +391,8 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                 header.top {
                     div.bar {
                         a.brand href="/" { img src="/static/logo.svg" alt="" width="22" height="22"; "Vulnizard" }
-                        // Nothing about the instance is shown to who is not signed in
-                        @if user.is_some() { (sync_status(&ctx, user)) }
                         div.user {
-                            (theme_controls())
+                            (mode_toggle())
                             @if let Some(u) = user {
                                 @if u.is_admin {
                                     a.icon href="/admin" title="Admin" aria-label="Admin" class=[(nav == Nav::Admin).then_some("active")] { (icon("admin")) }

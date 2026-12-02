@@ -149,7 +149,7 @@ pub struct SyncForm {
 pub async fn sync_now(State(st): St, User(user): User, Form(form): Form<SyncForm>) -> ActionResult {
     require_admin(&user)?;
     // A request for sources that just ran or are already waiting is simply not repeated:
-    // the header shows the state of the synchronization either way
+    // the page of the sources shows the state of the synchronization either way
     let asked = blocking(|| -> Result<Result<Vec<String>, String>, AppError> { Ok(st.request_sync(&st.db()?, None, user.id)) })?;
     if let Err(reason) = asked {
         if reason.contains("scheduler") {
@@ -983,6 +983,10 @@ pub async fn sources(
                     ". A source that downloads a whole file does not do so at every cycle: it waits the time shown below, whatever the interval. "
                     strong { "Sync now downloads at once, without waiting" } ": not to be used repeatedly on the sources that fetch a whole file. "
                     "A disabled source can still be synchronized on demand."
+                }
+                form.inline.sync-all method="post" action="/sync" {
+                    input type="hidden" name="back" value="/admin/sources";
+                    button type="submit" disabled[busy] title="Starts a cycle now: every enabled source that did not just run" { (views::icon("sync")) " Sync all now" }
                 }
                 table.list.fit {
                     (views::columns("name - - when - actions", true))

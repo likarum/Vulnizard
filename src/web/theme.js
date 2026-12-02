@@ -1,8 +1,10 @@
-// Color theme and day/night mode, kept in this browser (localStorage).
+// Color theme (chosen in the settings of the user) and day/night mode (the
+// button of the header), kept in this browser (localStorage).
 // Loaded in the head and not deferred: the choice is written on the root
 // element before the page is drawn, so a page never shows first in the
 // wrong colors. Without this script the stylesheet follows the system
-// setting by itself, and the two controls stay hidden.
+// setting by itself, and the two controls stay hidden. On a page without the
+// theme menu the stored theme is applied all the same.
 (function () {
   "use strict";
   var THEME = "vulnizard-theme";

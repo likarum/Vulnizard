@@ -3,6 +3,25 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.9
+
+No schema change (v42).
+
+### Changed
+
+- **The day/night button shows its symbol alone** (#145): a moon or a sun, without the
+  word. Its name stays for the tooltip and for assistive tools.
+- **The color theme is chosen in the settings of the user** (#146), section *Appearance*,
+  and no longer in the header of every page. It is still kept in the browser, not in the
+  account; the day/night button stays in the header.
+- **The synchronization status is on the Overview, the button on the page of the sources**
+  (#147). "Database synced … ago" left the header for the top of the Overview. Administrators
+  start a cycle with "Sync all now" in *Admin → Sources*, next to the buttons of each source;
+  it waits while a synchronization runs.
+- **Overview, "Open: in time or overdue": the remediation delay beside each severity**
+  (#148), as in "Critical · 7 d". A CVE without a score follows the medium delay. Over
+  organizations that set different delays, the row gives both ends ("14–30 d").
+
 ## 0.3.8
 
 No schema change (v42).

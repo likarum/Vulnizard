@@ -14,10 +14,10 @@ vulnizard setup-code                # code asked by the setup page at first visi
 # or, without the page: vulnizard user create alice --admin
 ```
 
-The navigation has two visibly separate sides, and the header always shows when the
-database was last synchronized (administrators can start a sync from there):
+The navigation has two visibly separate sides. The Overview says when the database was last
+synchronized; administrators start a sync from *Admin → Sources*:
 
-In the header, the actions are icons: synchronize now (administrators), administration, your
+In the header, the actions are icons: day or night colors, administration, your
 account, log out. When the window is too narrow for the views to hold on one line, they fold with the CVE
 database behind the three-line button, which unrolls them as a menu over the page.
 
@@ -125,7 +125,7 @@ database behind the three-line button, which unrolls them as a menu over the pag
   a month). The other sources download one file each (2 to 11 MB; 85 MB for the Debian advisories)
   and only when it changed upstream; they are asked at most every 6 h (KEV), 12 h (Exploit-DB,
   Debian advisories) or 24 h (EPSS, Metasploit, Nuclei), whatever the interval. *Admin → Sources*
-  shows it per source; "Sync now" there asks at once, without waiting
+  shows it per source; "Sync now" there asks at once, without waiting, and "Sync all now" starts a cycle
 - **Read-only REST API** under `/api` (`Authorization: Bearer <token>` created in *Settings*, or HTTP Basic):
   `/api/cve`, `/api/cve/{id}`, `/api/vendors`, `/api/vendors/{vendor}/products`, `/api/weaknesses`,
   `/api/organizations`, `/api/organizations/{org}/projects[/{project}[/reports[/{day}]]]`,
@@ -151,8 +151,8 @@ color theme. Every list can be sorted (click a column header, click again to rev
 filtered with its search box; everything works without JavaScript except passkeys
 and the choice of a theme.
 
-The header has a menu of **color themes** (Classic, Forest, Plum, Sand, Dracula, Nord, Noctis, High contrast) and a
-**day / night** button. The choice is kept in the browser, not in the account: another browser
+*Settings* (your account) has a menu of **color themes** (Classic, Forest, Plum, Sand, Dracula, Nord, Noctis,
+High contrast), and the header a **day / night** button (a moon or a sun). The choice is kept in the browser, not in the account: another browser
 starts from the default. Until the button is used, day or night follows the system setting, and
 keeps following it; without JavaScript the page is Classic and follows the system setting too.
 Severity badges and marks keep the same colors in every theme.

@@ -133,8 +133,10 @@ pub fn donut(segments: &[Segment], total_label: &str) -> Markup {
 
 /// Horizontal stacked bars: one row per category, segments sharing one legend
 pub fn stacked_rows(rows: &[(String, Vec<Segment>)], legend_segments: &[Segment]) -> Markup {
-    const LABEL_W: f64 = 84.0;
-    const PLOT_W: f64 = 212.0;
+    // The labels take the room the longest one needs, the bars what is left
+    let longest = rows.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0);
+    let label_w: f64 = (longest as f64 * 6.2 + 14.0).clamp(84.0, 150.0);
+    let plot_w: f64 = 296.0 - label_w;
     const ROW_H: f64 = 26.0;
     const BAR_H: f64 = 14.0;
     const GAP: f64 = 2.0;
@@ -151,18 +153,18 @@ pub fn stacked_rows(rows: &[(String, Vec<Segment>)], legend_segments: &[Segment]
                 @for (i, (label, segs)) in rows.iter().enumerate() {
                     @let y = i as f64 * ROW_H + 4.0;
                     @let total: i64 = segs.iter().map(|s| s.value).sum();
-                    text.label x=(LABEL_W - 8.0) y=(y + 11.0) text-anchor="end" { (label) }
-                    rect x=(LABEL_W) y=(y) width=(PLOT_W) height=(BAR_H) rx="4" class="fill-track" {}
-                    @let mut x = LABEL_W;
+                    text.label x=(label_w - 8.0) y=(y + 11.0) text-anchor="end" { (label) }
+                    rect x=(label_w) y=(y) width=(plot_w) height=(BAR_H) rx="4" class="fill-track" {}
+                    @let mut x = label_w;
                     @for s in segs.iter().filter(|s| s.value > 0) {
-                        @let w = s.value as f64 / max as f64 * PLOT_W;
+                        @let w = s.value as f64 / max as f64 * plot_w;
                         rect x=(format!("{x:.1}")) y=(y) width=(format!("{:.1}", (w - GAP).max(1.0))) height=(BAR_H) rx="3"
                             class={ "fill-" (s.color) } {
                             title { (label) " · " (s.label) ": " (s.value) }
                         }
                         @let _ = { x += w; };
                     }
-                    text.value x=(LABEL_W + PLOT_W + 8.0) y=(y + 11.0) { (total) }
+                    text.value x=(label_w + plot_w + 8.0) y=(y + 11.0) { (total) }
                 }
             }
             @if legend_segments.len() > 1 { (legend(legend_segments, false)) }
