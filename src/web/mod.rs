@@ -2013,27 +2013,37 @@ mod tests {
         assert_eq!(app.api("/api/organizations", Some(&wrong)).await.status, StatusCode::UNAUTHORIZED);
     }
     #[tokio::test(flavor = "multi_thread")]
-    async fn sync_status_is_in_the_header_and_admins_can_start_a_sync() {
+    async fn sync_status_is_on_the_overview_and_admins_start_a_sync_from_the_sources() {
         let app = app(open_registration());
         let admin = app.register("root").await;
         let user = app.register("user").await;
 
+        // The Overview says when the database was synchronized (#147); the header no longer does
         let page = app.get("/product", Some(&admin)).await.body;
         assert!(page.contains("Database never synced"));
-        assert!(page.contains("action=\"/sync\""));
+        assert!(!page.contains("action=\"/sync\""));
         // The two sides of the navigation are both present, the selector defaults to all projects
         assert!(page.contains("My products") && page.contains("CVE database") && page.contains("All projects"));
-        let user_page = app.get("/cve", Some(&user)).await.body;
-        assert!(user_page.contains("Database never synced") && !user_page.contains("action=\"/sync\""));
+        assert!(app.get("/product", Some(&user)).await.body.contains("Database never synced"));
+        for elsewhere in ["/cve", "/settings", "/product?view=vulnerabilities"] {
+            let body = app.get(elsewhere, Some(&admin)).await.body;
+            assert!(!body.contains("never synced") && !body.contains("action=\"/sync\""), "{elsewhere}");
+        }
+        // The button that starts a cycle is on the page of the sources, and comes back to it
+        let sources = app.get("/admin/sources", Some(&admin)).await.body;
+        assert!(sources.contains("<form class=\"inline sync-all\" method=\"post\" action=\"/sync\"><input type=\"hidden\" name=\"back\" value=\"/admin/sources\">"));
+        assert!(sources.contains("Sync all now"));
         // The reference pages require a session now
         let anonymous = app.get("/cve", None).await;
         assert_eq!(anonymous.location.as_deref(), Some("/login"));
 
         let db = Database::connect(&app.db_path).unwrap();
         let id = db.start_sync("nvd").unwrap();
-        assert!(app.get("/cve", Some(&user)).await.body.contains("sync in progress"));
+        assert!(app.get("/product", Some(&user)).await.body.contains("sync in progress"));
+        // While sources run, the button waits
+        assert!(app.get("/admin/sources", Some(&admin)).await.body.contains("<button type=\"submit\" disabled title=\"Starts a cycle now"));
         db.complete_sync(id, 1, 0, 0).unwrap();
-        assert!(app.get("/cve", Some(&user)).await.body.contains("Database synced just now"));
+        assert!(app.get("/product", Some(&user)).await.body.contains("Database synced just now"));
 
         assert_eq!(app.post("/sync", Some(&user), "back=%2Fproduct").await.status, StatusCode::FORBIDDEN);
         assert_eq!(app.post("/sync", None, "back=%2Fproduct").await.status, StatusCode::SEE_OTHER); // to /login
@@ -5104,13 +5114,12 @@ mod tests {
             // The script that applies the choice comes before the body, and is a file
             let head = page.body.split("</head>").next().unwrap();
             assert!(head.contains("<script src=\"/static/theme.js\"></script>"));
-            // The menu lists every theme, and the button says both ways
-            assert!(page.body.contains("<select data-theme-choice aria-label=\"Color theme\""));
-            for (key, label) in views::THEMES {
-                assert!(page.body.contains(&format!("<option value=\"{key}\">{label}</option>")), "{key}");
-            }
-            assert!(page.body.contains("<button class=\"secondary\" type=\"button\" data-mode-toggle"));
-            assert!(page.body.contains("☾ Night") && page.body.contains("☀ Day"));
+            // The button says what it does by its name; what shows is the symbol alone (#145)
+            assert!(page.body.contains("<button class=\"secondary\" type=\"button\" data-mode-toggle title=\"Switch between day and night colors\" aria-label=\"Switch between day and night colors\">"));
+            assert!(page.body.contains("<span class=\"to-night\" aria-hidden=\"true\">☾</span><span class=\"to-day\" aria-hidden=\"true\">☀</span>"));
+            assert!(!page.body.contains("Night") && !page.body.contains("☀ Day"));
+            // The theme is chosen in the settings of the user, not on every page (#146)
+            assert!(!page.body.contains("data-theme-choice"));
             // Nothing inline: no script body, no handler, no style attribute
             assert_eq!(page.body.matches("<script").count(), 2);
             assert_eq!(page.body.matches("<script src=\"/static/").count(), 2);
@@ -5122,6 +5131,12 @@ mod tests {
                 page.csp.as_deref(),
                 Some("default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
             );
+        }
+        // The settings of the user list every theme
+        let settings = app.get("/settings", Some(&alice)).await.body;
+        assert!(settings.contains("<section class=\"theme-choice\"><h2>Appearance</h2>") && settings.contains("<select data-theme-choice autocomplete=\"off\">"));
+        for (key, label) in views::THEMES {
+            assert!(settings.contains(&format!("<option value=\"{key}\">{label}</option>")), "{key}");
         }
         // The script is served like the others, and holds what the page relies on
         let script = app.get("/static/theme.js", None).await;
@@ -5143,6 +5158,7 @@ mod tests {
         // Without the script the controls are hidden, and the system setting still picks day or night
         let css = app.get("/static/app.css", None).await.body;
         assert!(css.contains(".theme { display: none;") && css.contains(".js .theme { display: flex; }"));
+        assert!(css.contains(".theme-choice { display: none; }") && css.contains(".js .theme-choice { display: block; }"));
         assert!(css.contains("@media (prefers-color-scheme: dark) {\n  :root:not([data-mode=\"light\"]) {"));
     }
 
@@ -5549,7 +5565,7 @@ mod tests {
                 assert!(body.contains("<strong>Resolved</strong> means decided: closed, not applicable or risk accepted."), "{scope}");
                 assert!(body.contains(&format!("during the last 90 days ({} to {today}, UTC)", day(89))), "{scope}");
                 // The figures are drawn as well (#136): what is open by severity, in time or overdue, and the resolutions
-                for chart in ["<h3>Open, by severity</h3>", "<h3>Open: in time or overdue</h3>", "<h3>Average time to resolve <small>days, last 90 days</small></h3>", "<h3>Resolved <small>last 90 days</small></h3>", "aria-label=\"open: 5\""] {
+                for chart in ["<h3>Open, by severity</h3>", "<h3>Open: in time or overdue</h3>", "Critical · 7 d</text>", "High · 30 d</text>", "No score · 90 d</text>", "<h3>Average time to resolve <small>days, last 90 days</small></h3>", "<h3>Resolved <small>last 90 days</small></h3>", "aria-label=\"open: 5\""] {
                     assert!(body.contains(chart), "{scope}: {chart}");
                 }
                 // Figures only: no chart over time, no list of CVEs, no decision button, no change of a subscription

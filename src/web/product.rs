@@ -171,6 +171,29 @@ impl Scope {
         Ok(db.figures(Some(user.id), self.project_id(), self.org.as_deref(), period_days)?)
     }
 
+    /// Days of the remediation deadline of each severity band (`BANDS`), as
+    /// the organizations of the scope set them: "30 d", or "14–30 d" when
+    /// they differ. A CVE without a score follows the medium delay.
+    fn delays(&self, db: &Database) -> Result<[String; 5], AppError> {
+        use crate::deadlines::Severity;
+        let policies = db.deadline_policies()?;
+        let held = views::PAGE.try_with(|c| c.projects.clone()).unwrap_or_default();
+        let orgs: Vec<&str> = match (self.names(), &self.org) {
+            (Some((org, _)), _) => vec![org],
+            (None, Some(org)) => vec![org.as_str()],
+            (None, None) => held.iter().map(|(org, _)| org.as_str()).collect(),
+        };
+        let of = |severity: Severity| -> String {
+            let days: Vec<u32> = orgs.iter().map(|org| policies.of_org(org).of(severity)).collect();
+            let (low, high) = match (days.iter().min(), days.iter().max()) {
+                (Some(low), Some(high)) => (*low, *high),
+                _ => (policies.instance.of(severity), policies.instance.of(severity)),
+            };
+            if low == high { format!("{low} d") } else { format!("{low}–{high} d") }
+        };
+        Ok([of(Severity::Critical), of(Severity::High), of(Severity::Medium), of(Severity::Low), of(Severity::Medium)])
+    }
+
     /// Whether a view other than the Overview may be opened: the project is
     /// read, or at the `*` scope the account is not confined to its figures
     fn may_open_views(&self) -> bool {
@@ -335,6 +358,7 @@ fn render(
 
 fn onboarding(scope: &Scope) -> Markup {
     html! {
+        (views::sync_status())
         div.card.notice {
             @if scope.summaries.is_empty() {
                 strong { "Nothing is monitored yet." }
@@ -511,7 +535,10 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
     };
     let (open, overdue, resolved, took) = (f.open.bands(), f.overdue.bands(), f.resolved.bands(), f.resolved_avg_days.bands());
 
+    let delays = scope.delays(db)?;
+
     Ok(html! {
+        (views::sync_status())
         p.muted {
             "Where the tracked vulnerabilities stand on " (f.as_of) " (UTC). A vulnerability is one CVE affecting one application; "
             strong { "open" } " means still to review."
@@ -536,7 +563,7 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
             }))
         }
 
-        (overview_charts(&f, last))
+        (overview_charts(&f, last, &delays))
 
         h2 { "By severity" }
         table.list.fit.totals {
@@ -578,7 +605,7 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
 
 /// The figures of the Overview, drawn: nothing here that the tiles and the
 /// table do not say, and nothing read beyond what they read
-fn overview_charts(f: &crate::deadlines::Figures, last: &str) -> Markup {
+fn overview_charts(f: &crate::deadlines::Figures, last: &str, delays: &[String; 5]) -> Markup {
     let (open, overdue, resolved, took) = (f.open.bands(), f.overdue.bands(), f.resolved.bands(), f.resolved_avg_days.bands());
     if f.open.total == 0 && f.resolved.total == 0 {
         return html! {};
@@ -591,7 +618,8 @@ fn overview_charts(f: &crate::deadlines::Figures, last: &str) -> Markup {
         .iter()
         .enumerate()
         .map(|(i, (_, label, _))| {
-            (label.to_string(), vec![Segment::new("In time", *open[i] - *overdue[i], "st-closed"), Segment::new("Overdue", *overdue[i], "sev-critical")])
+            // Beside the severity, the days its remediation deadline gives
+            (format!("{label} · {}", delays[i]), vec![Segment::new("In time", *open[i] - *overdue[i], "st-closed"), Segment::new("Overdue", *overdue[i], "sev-critical")])
         })
         .collect();
     let single = |values: Vec<Segment>| -> Vec<(String, Vec<Segment>)> { values.into_iter().map(|s| (s.label.clone(), vec![s])).collect() };

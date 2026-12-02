@@ -217,7 +217,15 @@ header.top .user { display: flex; flex-wrap: wrap; justify-content: flex-end; ga
 /* Theme and day/night: kept in the browser by theme.js, so shown only where it runs */
 .theme { display: none; gap: 6px; align-items: center; }
 .js .theme { display: flex; }
-.theme select, .theme button { padding: 3px 8px; font-size: 13px; }
+.theme button { padding: 3px 8px; font-size: 13px; }
+/* The theme menu of the settings page: same storage, same rule */
+.theme-choice { display: none; }
+.js .theme-choice { display: block; }
+.theme-choice select { width: auto; }
+/* Starts a cycle, on the page of the sources */
+form.sync-all { display: block; margin: 0 0 12px; }
+form.sync-all button { display: inline-flex; align-items: center; gap: 6px; }
+form.sync-all svg.icon { width: 15px; height: 15px; }
 :root[data-mode="dark"] .theme .to-night, :root:not([data-mode="dark"]) .theme .to-day { display: none; }
 header.top .user a { padding: 4px 10px; border-radius: 6px; color: var(--text); }
 header.top .user a:hover { background: var(--bg); text-decoration: none; }
@@ -245,12 +253,10 @@ form.inline.candidate button { max-width: 100%; overflow: hidden; text-overflow:
 table.list td.icons form.inline { display: inline; margin-left: 4px; }
 header.top a.icon:hover, header.top button.icon:hover, label.menu-btn:hover { background: var(--bg); color: var(--accent); border-color: var(--accent); }
 header.top a.icon.active { color: var(--accent); border-color: var(--accent); }
-header.top .sync button.icon { color: var(--muted); padding: 3px; border: none; }
-header.top .sync svg.icon { width: 15px; height: 15px; }
 /* Invitations waiting for an answer */
 header.top .user a.invited { border: 1px solid var(--accent); color: var(--accent); font-size: 13px; padding: 2px 9px; }
 
-.sync { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.sync { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 10px; }
 
 /* Two visibly separate sides: what I run (products) / reference information */
 header.top { position: relative; }

@@ -1114,6 +1114,8 @@ fn settings_page(db: &Database, user: &Account, new_token: Option<&str>, message
                 }
             }
 
+            (views::theme_choice())
+
             h2 { "API tokens" }
             @if let Some(token) = new_token {
                 div.card {
