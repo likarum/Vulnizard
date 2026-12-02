@@ -3,6 +3,52 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.10
+
+### Upgrade notes
+
+- **Schema v43, from v42**: one column on the projects (archived since), two on the notification
+  destinations (failing since, last error), and the views of the rights are rebuilt. Immediate.
+
+### Added
+
+- **Archive a project, delete it from the Projects page** (#151). Who may delete a project now
+  finds both actions on the *Projects* page; each asks, in a confirmation over the page, to type
+  the name of the project. An archived project is read-only: it is still read by the same
+  accounts, nobody changes anything in it (web, API, MCP), it is left out of the rescans, refuses
+  the reports of its collectors, its accepted risks do not expire and it sends no digest.
+  Unarchiving brings it back as it was. Archiving and unarchiving are written in the security log.
+- **A warning beside the name when something is failing** (#157): no synchronization completed
+  for more than 24 hours, a source whose last synchronization failed, a notification destination
+  that failed three times in a row. Every signed-in account sees the sign; administrators are led
+  to *Admin → Status*, which says what. Each defect is written in the security log when it
+  appears and when it is over.
+- **A level on each line of the security log** (#158): error, warning, info (debug exists and
+  nothing uses it yet). Shown in the page, which narrows to a level and above, and by the MCP tool
+  `get_security_log` (`level`). The level comes from the kind of event: older lines have one too,
+  and the chain and the signed export are unchanged.
+
+### Changed
+
+- **Passkeys are named in the settings** (#150). "Two-step sign-in" becomes "Passkeys and
+  two-step sign-in", with one line and one link for passkeys ("Add a passkey") and one for the
+  authenticator app; on the page itself, passkeys come first.
+- **Vulnerabilities are listed the most severe first by default** (#153), instead of the known
+  exploited ones first; at the same score, the known exploited ones still lead.
+- **The decisions on a vulnerability are icons** (#154): Close, Accept risk, Not applicable,
+  Reopen, each named by its tooltip and for assistive tools.
+- **"Close" is for applications added by hand** (#155). For an application reported by a
+  collector it is no longer offered: the entry closes when the reported version is no longer
+  affected. "Accept risk" and "Not applicable" stay. Asked all the same (web, MCP), closing is
+  refused and the attempt is written in the security log. Entries already closed stay closed.
+- The README shows a tour of the interface instead of a screenshot (#152).
+
+### Known limits
+
+- A notification destination is seen failing by the server that sends: a failure is forgotten if
+  the server restarts before its third failure in a row.
+- The level of a line is not in the signed export of the security log.
+
 ## 0.3.9
 
 No schema change (v42).

@@ -783,14 +783,32 @@ fn deliver_at(destination_id: i64, now: std::time::Instant, send: impl FnOnce() 
     match &sent {
         Ok(()) => {
             failing.remove(&destination_id);
+            outcomes().lock().unwrap_or_else(|e| e.into_inner()).insert(destination_id, None);
         }
-        Err(_) => {
+        Err(e) => {
             let entry = failing.entry(destination_id).or_insert((0, now));
             // After a pause, one more failure is enough to pause again
             *entry = (entry.0.saturating_add(1), now);
+            // One failure may be a passing one: the destination is failing once it is left alone
+            if entry.0 >= FAILURES_BEFORE_PAUSE {
+                outcomes().lock().unwrap_or_else(|e| e.into_inner()).insert(destination_id, Some(format!("{e:#}")));
+            }
         }
     }
     sent
+}
+
+fn outcomes() -> &'static std::sync::Mutex<std::collections::HashMap<i64, Option<String>>> {
+    static OUTCOMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, Option<String>>>> = std::sync::OnceLock::new();
+    OUTCOMES.get_or_init(Default::default)
+}
+
+/// How the last send to each destination ended since the last call: nothing
+/// for one that answered, the error for one that failed enough times in a
+/// row to be left alone. The scheduler writes it in the database, where the
+/// defects of the instance are read (`Database::defects`).
+pub fn take_outcomes() -> Vec<(i64, Option<String>)> {
+    outcomes().lock().unwrap_or_else(|e| e.into_inner()).drain().collect()
 }
 
 /// Sends the scheduler makes at once

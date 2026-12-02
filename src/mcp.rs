@@ -554,8 +554,11 @@ fn read_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "get_security_log",
-            "Security log of the instance (instance administrators): second factors set up, removed or reset, recovery codes used, changes of the requirement; most recent first. Also says whether the log still chains from its first entry (an entry changed or removed outside the application breaks it) and which key signs its exports.",
-            json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Entries returned (default 100)" } }),
+            "Security log of the instance (instance administrators): accounts, rights, second factors, settings, and the defects of the instance (a synchronization older than a day, a source or a notification destination that fails); most recent first. Each entry has a level: error, warning, info or debug. Also says whether the log still chains from its first entry (an entry changed or removed outside the application breaks it) and which key signs its exports.",
+            json!({
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Entries returned (default 100)" },
+                "level": { "type": "string", "enum": ["error", "warning", "info", "debug"], "description": "Lowest level returned, among the 1000 most recent entries (default: every level)" }
+            }),
             &[],
         ),
         tool(
@@ -872,10 +875,17 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             }
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(100).clamp(1, 1000);
             let check = db.check_security_log()?;
+            let at_least = match opt_str(args, "level") {
+                Some(name) => Some(crate::db::Level::parse(name).ok_or_else(|| anyhow!("invalid level '{name}' (error, warning, info, debug)"))?),
+                None => None,
+            };
+            // The level narrows the most recent entries: it is not looked for further back
             let events: Vec<Value> = db
-                .list_security_events(None, limit)?
+                .list_security_events(None, if at_least.is_some() { 1000 } else { limit })?
                 .iter()
-                .map(|e| json!({ "at": e.at, "event": e.event, "label": e.label(), "account": e.username, "by": e.actor, "detail": e.detail }))
+                .filter(|e| at_least.is_none_or(|level| e.level() >= level))
+                .take(limit as usize)
+                .map(|e| json!({ "at": e.at, "level": e.level().as_str(), "event": e.event, "label": e.label(), "account": e.username, "by": e.actor, "detail": e.detail }))
                 .collect();
             json!({
                 "entries": check.entries,
@@ -1063,6 +1073,22 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 return Err(anyhow!("{cve_id} is not tracked in '{}' (see list_watchlist)", target.project));
             }
             let actor = self.actor();
+            // An application reported by a collector is not closed by hand (#155); the attempt is logged
+            if status == CveStatus::Treated {
+                let mut collected = Vec::new();
+                for (entry_id, app) in &entries {
+                    if db.entry_is_collected(*entry_id)? {
+                        collected.push(app.as_str());
+                    }
+                }
+                if !collected.is_empty() {
+                    db.log_security_event(&actor, None, "close_refused", Some(&format!("{}/{}: {cve_id} on {}", target.org, target.project, collected.join(", "))))?;
+                    return Err(anyhow!(
+                        "{} reported by a collector: {cve_id} closes when the reported version is no longer affected; use 'accepted' or 'not_applicable' instead",
+                        collected.join(", ")
+                    ));
+                }
+            }
             for (entry_id, _) in &entries {
                 db.decide_entry(*entry_id, status, &actor, comment, until)?;
             }
@@ -1405,6 +1431,10 @@ mod tests {
         assert!(listed["entries"][0].get("accepted_until").is_none());
     }
 
+    fn as_user_admin(db: &Database, id: i64) -> Mcp<'_> {
+        Mcp { db, caller: Caller::User(crate::db::Account { id, username: "alice".into(), is_admin: true }), allow_write: true, request_sync: None, inventory: false }
+    }
+
     #[test]
     fn decisions_through_mcp_are_attributed_and_obey_roles() {
         use crate::models::AffectedProduct;
@@ -1453,6 +1483,22 @@ mod tests {
         assert!(run(&as_user(bob, "bob"), "list_watchlist", scope.clone()).is_ok());
         run(&alice_mcp, "set_cve_status", justified).unwrap();
         assert!(run(&alice_mcp, "set_cve_status", with(json!({ "cve_id": "CVE-1999-1", "status": "treated" }))).is_err());
+        // An application reported by a collector is not closed by hand (#155): refused and logged
+        db.conn().execute("UPDATE applications SET grp = 'servers' WHERE project_id = ?1", [project]).unwrap();
+        let closing = run(&alice_mcp, "set_cve_status", with(json!({ "cve_id": "CVE-2024-6000", "status": "treated" }))).unwrap_err();
+        assert!(closing.to_string().contains("reported by a collector"), "{closing}");
+        let refused = &db.list_security_events(None, 1).unwrap()[0];
+        assert!(refused.event == "close_refused" && refused.actor == "alice" && refused.detail.as_deref().is_some_and(|d| d.contains("acme/infra: CVE-2024-6000")));
+        let levels = run(&as_user_admin(&db, alice), "get_security_log", json!({ "level": "warning" })).unwrap();
+        assert_eq!((levels["events"][0]["event"].as_str(), levels["events"][0]["level"].as_str()), (Some("close_refused"), Some("warning")));
+        assert!(run(&as_user_admin(&db, alice), "get_security_log", json!({ "level": "error" })).unwrap()["events"].as_array().unwrap().is_empty());
+        assert!(run(&as_user_admin(&db, alice), "get_security_log", json!({ "level": "loud" })).is_err());
+        db.conn().execute("UPDATE applications SET grp = '' WHERE project_id = ?1", [project]).unwrap();
+        // An archived project is read and not written (#151)
+        db.set_project_archived(project, true).unwrap();
+        assert!(run(&alice_mcp, "list_watchlist", scope.clone()).is_ok());
+        assert!(run(&alice_mcp, "set_cve_status", with(json!({ "cve_id": "CVE-2024-6000", "status": "not_applicable" }))).is_err());
+        db.set_project_archived(project, false).unwrap();
 
         let events = db.lifecycle_events(alice, Some(project)).unwrap();
         let decision = events.last().unwrap();
@@ -1588,7 +1634,9 @@ mod tests {
         db.log_security_event(&crate::db::Actor::user(alice, "alice"), Some(alice), "totp_enabled", None).unwrap();
         assert!(run(&alice_mcp, "get_security_log", json!({})).is_err());
         let log = run(&admin_mcp, "get_security_log", json!({ "limit": 5 })).unwrap();
-        assert_eq!((log["entries"].as_i64(), log["chain_intact"].as_bool()), (Some(1), Some(true)));
+        // (the refused closing above is the other entry)
+        assert_eq!((log["entries"].as_i64(), log["chain_intact"].as_bool()), (Some(2), Some(true)));
+        assert_eq!(log["events"][0]["level"], "info");
         assert_eq!(log["events"][0]["event"], "totp_enabled");
         assert_eq!(log["signing_key"].as_str().unwrap().len(), 16);
         assert!(run(&carol_mcp, "get_audit_log", scope.clone()).is_err());

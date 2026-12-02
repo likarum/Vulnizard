@@ -79,6 +79,19 @@ pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
             html! {
                 h1 { "Administration" }
                 (admin_tabs("status"))
+                // What the warning of the header is about (#157)
+                @let defects = db.defects()?;
+                section #defects {
+                    @if defects.is_empty() {
+                        p.muted { span.dot {} " Nothing is failing: synchronization, sources and notification destinations answer." }
+                    } @else {
+                        div.card.defects {
+                            strong { (defects.len()) @if defects.len() == 1 { " defect" } @else { " defects" } }
+                            ul { @for defect in &defects { li { (defect.what) } } }
+                            p.muted { "Each is written in the " a href="/admin/security?level=error" { "security log" } " when it appears and when it is over." }
+                        }
+                    }
+                }
                 div.card {
                     dl.meta {
                         dt { "CVE entries" } dd { (stats.total_cves) }
@@ -676,17 +689,29 @@ pub async fn security_log_export(State(st): St, User(user): User, Query(q): Quer
     })
 }
 
+#[derive(Deserialize)]
+pub struct SecurityLogQuery {
+    /// Lowest level shown (`error`, `warning`, `info`, `debug`); everything without it
+    #[serde(default)]
+    pub level: String,
+}
+
 /// Trail of account security events (second factors, requirement)
-pub async fn security_log(State(st): St, User(user): User) -> HtmlResult {
+pub async fn security_log(State(st): St, User(user): User, Query(q): Query<SecurityLogQuery>) -> HtmlResult {
     require_admin(&user)?;
     blocking(|| {
         let db = st.db()?;
+        let at_least = crate::db::Level::parse(&q.level);
         let mut events = db.list_security_events(None, 1000)?;
+        let read = events.len();
+        if let Some(level) = at_least {
+            events.retain(|e| e.level() >= level);
+        }
         let total = events.len();
         let listing = views::Listing::from_page("when", true);
         listing.apply(
             &mut events,
-            |e| format!("{} {} {} {} {}", e.at, e.label(), e.username, e.actor, e.detail.as_deref().unwrap_or("")),
+            |e| format!("{} {} {} {} {} {}", e.at, e.level().as_str(), e.label(), e.username, e.actor, e.detail.as_deref().unwrap_or("")),
             |_, _| None,
         );
         let integrity = db.check_security_log()?;
@@ -698,11 +723,22 @@ pub async fn security_log(State(st): St, User(user): User) -> HtmlResult {
             html! {
                 h1 { "Administration" }
                 (admin_tabs("security"))
-                p.muted { "Second factors set up, removed or reset, recovery codes used, and changes of the requirement. Entries cannot be changed or removed." }
+                p.muted {
+                    "Accounts, rights, second factors, settings, and the defects of the instance. Entries cannot be changed or removed. "
+                    "Each has a level: " strong { "error" } " for a defect of the instance, " strong { "warning" }
+                    " for what weakens an account or was refused, " strong { "info" } " for the rest."
+                }
                 (log_integrity(&integrity, &fingerprint, "/admin/security/export"))
-                (listing.filter_box("Filter: account, event, author…", events.len(), total))
+                div.chips {
+                    span.muted { "Level" }
+                    a href="/admin/security" class=[at_least.is_none().then_some("active")] { "All" }
+                    @for (level, label) in [(crate::db::Level::Error, "Errors"), (crate::db::Level::Warning, "Warnings and above"), (crate::db::Level::Info, "Info and above")] {
+                        a href={ "/admin/security?level=" (level.as_str()) } class=[(at_least == Some(level)).then_some("active")] { (label) }
+                    }
+                }
+                (listing.filter_box("Filter: account, event, level, author…", events.len(), total))
                 (super::mfa::events_table(&events, true))
-                @if total == 1000 { p.muted { "Showing the 1000 most recent entries." } }
+                @if read == 1000 { p.muted { "Among the 1000 most recent entries." } }
             },
         ))
     })

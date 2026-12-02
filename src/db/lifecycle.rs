@@ -422,16 +422,35 @@ impl Database {
         comment: Option<&str>,
         until: Option<chrono::NaiveDate>,
     ) -> Result<bool> {
-        let in_project: bool = self.conn().query_row(
+        if !self.entry_in_project(project_id, entry_id)? {
+            return Ok(false);
+        }
+        self.decide_entry(entry_id, status, actor, comment, until)
+    }
+
+    pub fn entry_in_project(&self, project_id: i64, entry_id: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM watchlist_entries w JOIN applications a ON a.id = w.app_id
                            WHERE w.id = ?1 AND a.project_id = ?2)",
             params![entry_id, project_id],
             |r| r.get(0),
-        )?;
-        if !in_project {
-            return Ok(false);
-        }
-        self.decide_entry(entry_id, status, actor, comment, until)
+        )?)
+    }
+
+    /// Whether the application of an entry is reported by a collector (it is
+    /// tracked for a group of inventory sources) rather than added by hand.
+    /// Such an entry is not closed by hand (#155): the next report gives the
+    /// version that runs, and the entry goes away when that one is not affected.
+    pub fn entry_is_collected(&self, entry_id: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT a.grp != '' FROM watchlist_entries w JOIN applications a ON a.id = w.app_id WHERE w.id = ?1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Watchlist entries of a project for one CVE: (entry id, application name)

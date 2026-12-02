@@ -594,6 +594,11 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
             Some(a) => db.received_invitations(a.id)?.len(),
             None => 0,
         };
+        // Nothing about the instance is read for who is not signed in
+        let defects = match &account {
+            Some(_) => db.defects()?.len(),
+            None => 0,
+        };
         Ok((
             account,
             views::PageContext {
@@ -605,6 +610,7 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
                 org,
                 path,
                 invitations,
+                defects,
             },
         ))
     });
@@ -779,6 +785,8 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/orgs/{org}/projects", post(projects::project_create))
         .route("/orgs/{org}/projects/{project}", get(project_redirect))
         .route("/orgs/{org}/projects/{project}/delete", post(projects::project_delete))
+        .route("/orgs/{org}/projects/{project}/archive", post(projects::project_archive))
+        .route("/orgs/{org}/projects/{project}/unarchive", post(projects::project_unarchive))
         .route(
             "/orgs/{org}/projects/{project}/watchlist/{entry_id}",
             post(projects::watchlist_status),
@@ -2012,6 +2020,182 @@ mod tests {
         );
         assert_eq!(app.api("/api/organizations", Some(&wrong)).await.status, StatusCode::UNAUTHORIZED);
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_is_archived_read_only_and_comes_back() {
+        let app = app(open_registration());
+        let owner = app.register("owner").await;
+        let editor = app.register("editor").await;
+        app.post("/orgs", Some(&owner), "name=acme").await;
+        app.post("/projects", Some(&owner), "org=acme&name=infra").await;
+        app.post("/orgs/acme/members", Some(&owner), "username=editor&role=editor").await;
+        app.accept_invitations("editor");
+        let db = Database::connect(&app.db_path).unwrap();
+        let mut cve = crate::models::Cve::new("CVE-2024-5151".into());
+        cve.cvss_v3_score = Some(7.5);
+        cve.affected_products.push(crate::models::AffectedProduct { vendor: Some("acme".into()), product: Some("widget".into()), version: Some("*".into()), cpe: Some("cpe".into()), ..Default::default() });
+        db.upsert_cve(&cve).unwrap();
+        let base = "/orgs/acme/projects/infra";
+        assert_eq!(app.post(&format!("{base}/applications"), Some(&editor), "name=widget&version=1.0&vendor=acme").await.status, StatusCode::SEE_OTHER);
+        let project = db.find_project("acme", "infra").unwrap().unwrap();
+        let entry = db.project_triage(project, false).unwrap()[0].entry_id;
+
+        // The page of the projects offers both, behind a confirmation that asks for the name (#151)
+        let page = app.get("/projects", Some(&owner)).await.body;
+        for shown in [
+            format!("<a class=\"icon\" href=\"#archive-{project}\""),
+            format!("<a class=\"icon danger\" href=\"#delete-{project}\""),
+            format!("<div class=\"modal\" id=\"archive-{project}\">"),
+            format!("<div class=\"modal\" id=\"delete-{project}\">"),
+            String::from("<form class=\"stack\" method=\"post\" action=\"/orgs/acme/projects/infra/archive\">"),
+            String::from("<form class=\"stack\" method=\"post\" action=\"/orgs/acme/projects/infra/delete\">"),
+            String::from("name=\"name\" required autocomplete=\"off\" pattern=\"infra\""),
+        ] {
+            assert!(page.contains(&shown), "{shown}");
+        }
+        // Who cannot delete the project is offered nothing
+        let editors = app.get("/projects", Some(&editor)).await.body;
+        assert!(!editors.contains("#archive-") && !editors.contains("#delete-") && !editors.contains("class=\"modal\""));
+        assert_eq!(app.post(&format!("{base}/archive"), Some(&editor), "name=infra").await.status, StatusCode::FORBIDDEN);
+        // The name must be the one of the project
+        assert_eq!(app.post(&format!("{base}/archive"), Some(&owner), "name=infr").await.status, StatusCode::BAD_REQUEST);
+        assert!(db.project_archived_at(project).unwrap().is_none());
+        let archived = app.post(&format!("{base}/archive"), Some(&owner), "name=infra").await;
+        assert_eq!(archived.location.as_deref(), Some("/projects"));
+        assert!(db.project_archived_at(project).unwrap().is_some());
+
+        // Read-only: it is still read, and every change is refused, to its owner too
+        let page = app.get("/projects", Some(&owner)).await.body;
+        assert!(page.contains(">archived</span>") && page.contains("action=\"/orgs/acme/projects/infra/unarchive\"") && !page.contains(&format!("#archive-{project}")));
+        for reader in [&owner, &editor] {
+            let list = app.get("/product/acme/infra?view=vulnerabilities", Some(reader)).await;
+            assert_eq!(list.status, StatusCode::OK);
+            assert!(list.body.contains("CVE-2024-5151") && list.body.contains("archived — read-only") && !list.body.contains(&format!("/watchlist/{entry}")));
+            for (path, form) in [
+                (format!("{base}/watchlist/{entry}"), "status=not_applicable"),
+                (format!("{base}/applications"), "name=gadget&version=2.0"),
+            ] {
+                assert_eq!(app.post(&path, Some(reader), form).await.status, StatusCode::FORBIDDEN, "{path}");
+            }
+        }
+        assert_eq!(db.project_triage(project, false).unwrap().len(), 1);
+        // The rescan leaves it out: a CVE that now matches is not added
+        let mut later = crate::models::Cve::new("CVE-2024-5252".into());
+        later.affected_products.push(crate::models::AffectedProduct { vendor: Some("acme".into()), product: Some("widget".into()), version: Some("*".into()), cpe: Some("cpe".into()), ..Default::default() });
+        db.upsert_cve(&later).unwrap();
+        assert!(db.rescan_all_applications().unwrap().is_empty());
+        assert_eq!(db.project_triage(project, false).unwrap().len(), 1);
+
+        // Unarchived by who may delete it, it is followed again
+        assert_eq!(app.post(&format!("{base}/unarchive"), Some(&editor), "").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&format!("{base}/unarchive"), Some(&owner), "").await.status, StatusCode::SEE_OTHER);
+        assert!(db.project_archived_at(project).unwrap().is_none());
+        assert_eq!(db.rescan_all_applications().unwrap().len(), 1);
+        assert_eq!(app.post(&format!("{base}/watchlist/{entry}"), Some(&editor), "status=not_applicable").await.status, StatusCode::SEE_OTHER);
+        // Both are in the security log
+        let log: Vec<String> = db.list_security_events(None, 10).unwrap().into_iter().filter(|e| e.event == "project_archived").filter_map(|e| e.detail).collect();
+        assert_eq!(log, vec!["unarchived: acme/infra", "archived: acme/infra"]);
+
+        // Deleted from the same page, with its name
+        assert_eq!(app.post(&format!("{base}/delete"), Some(&owner), "name=nope").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&format!("{base}/delete"), Some(&owner), "name=infra").await.location.as_deref(), Some("/projects"));
+        assert!(db.find_project("acme", "infra").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decisions_are_icons_and_closing_by_hand_is_for_applications_added_by_hand() {
+        let app = app(open_registration());
+        let owner = app.register("owner").await;
+        app.post("/orgs", Some(&owner), "name=acme").await;
+        app.post("/projects", Some(&owner), "org=acme&name=infra").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        for (id, product, score) in [("CVE-2024-6001", "widget", 5.0), ("CVE-2024-6002", "gadget", 9.8), ("CVE-2024-6003", "widget", 7.0)] {
+            let mut cve = crate::models::Cve::new(id.into());
+            cve.cvss_v3_score = Some(score);
+            // The medium one is known exploited: it used to lead the list
+            cve.kev_known_exploited = id == "CVE-2024-6001";
+            cve.affected_products.push(crate::models::AffectedProduct { vendor: Some("acme".into()), product: Some(product.into()), version: Some("*".into()), cpe: Some("cpe".into()), ..Default::default() });
+            db.upsert_cve(&cve).unwrap();
+        }
+        let base = "/orgs/acme/projects/infra";
+        for form in ["name=widget&version=1.0&vendor=acme", "name=gadget&version=2.0&vendor=acme"] {
+            assert_eq!(app.post(&format!("{base}/applications"), Some(&owner), form).await.status, StatusCode::SEE_OTHER);
+        }
+        let project = db.find_project("acme", "infra").unwrap().unwrap();
+        // The gadget is reported by a collector: it is tracked for a group of inventory sources
+        db.conn().execute("UPDATE applications SET grp = 'servers' WHERE name = 'gadget'", []).unwrap();
+        let entries = db.project_triage(project, false).unwrap();
+        let entry_of = |cve: &str| entries.iter().find(|e| e.cve_id == cve).unwrap().entry_id;
+        let (by_hand, collected) = (entry_of("CVE-2024-6003"), entry_of("CVE-2024-6002"));
+
+        let list = app.get("/product/acme/infra?view=vulnerabilities", Some(&owner)).await.body;
+        // By default the most severe first (#153), whatever is known exploited
+        let at = |cve: &str| list.find(&format!(">{cve}</a>")).unwrap();
+        assert!(at("CVE-2024-6002") < at("CVE-2024-6003") && at("CVE-2024-6003") < at("CVE-2024-6001"));
+        // Each decision is an icon that says its name (#154)
+        for named in ["title=\"Close: fixed, or no longer present\" aria-label=\"Close: fixed, or no longer present\"", "title=\"Accept risk…\" aria-label=\"Accept risk…\"", "title=\"Not applicable\" aria-label=\"Not applicable\""] {
+            assert!(list.contains(named), "{named}");
+        }
+        assert!(!list.contains(">Close</button>") && !list.contains(">Not applicable</button>") && !list.contains("Accept risk…</span>"));
+        // Closing is offered for what was added by hand only (#155)
+        let close = |entry: i64| format!("action=\"{base}/watchlist/{entry}\"><input type=\"hidden\" name=\"status\" value=\"treated\">");
+        assert!(list.contains(&close(by_hand)) && !list.contains(&close(collected)));
+        assert!(list.contains(&format!("action=\"{base}/watchlist/{collected}\"><input type=\"hidden\" name=\"status\" value=\"not_applicable\">")));
+
+        // Asked all the same, it is refused and written in the security log; the other decisions go through
+        let refused = app.post(&format!("{base}/watchlist/{collected}"), Some(&owner), "status=treated").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(db.project_triage(project, false).unwrap().len(), 3);
+        let log = db.list_security_events(None, 5).unwrap();
+        assert!(log[0].event == "close_refused" && log[0].level() == crate::db::Level::Warning && log[0].actor == "owner", "{:?}", log[0]);
+        assert_eq!(app.post(&format!("{base}/watchlist/{collected}"), Some(&owner), "status=accepted&comment=isolated").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post(&format!("{base}/watchlist/{by_hand}"), Some(&owner), "status=treated").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.project_triage(project, false).unwrap().len(), 1);
+        // Decided entries are reopened by an icon too
+        let decided = app.get("/product/acme/infra?view=vulnerabilities&show=handled", Some(&owner)).await.body;
+        assert!(decided.contains("title=\"Reopen\" aria-label=\"Reopen\"") && decided.contains("title=\"Accept again…\""));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_defect_shows_beside_the_name_and_the_security_log_has_levels() {
+        let app = app(open_registration());
+        let admin = app.register("root").await;
+        let user = app.register("user").await;
+        let db = Database::connect(&app.db_path).unwrap();
+
+        // Never synchronized: everyone signed in sees that something is failing, administrators are led to what (#157)
+        let mark = "<a class=\"defect\" href=\"/admin#defects\" title=\"1 defect on this instance: see what is failing\"";
+        let told = "<span class=\"defect\" role=\"img\" title=\"Something is failing on this instance. Its administrators can see what.\"";
+        let page = app.get("/product", Some(&admin)).await.body;
+        assert!(page.contains(mark) && !page.contains(told));
+        let page = app.get("/product", Some(&user)).await.body;
+        assert!(page.contains(told) && !page.contains("/admin#defects") && !page.contains("never synchronized"));
+        assert!(!app.get("/login", None).await.body.contains("class=\"defect\""));
+        let status = app.get("/admin", Some(&admin)).await.body;
+        assert!(status.contains("<section id=\"defects\">") && status.contains("<li>The database was never synchronized</li>"));
+
+        // Once synchronized, nothing is said
+        db.log_defects().unwrap();
+        let run = db.start_sync("nvd").unwrap();
+        db.complete_sync(run, 1, 0, 0).unwrap();
+        db.log_defects().unwrap();
+        for account in [&admin, &user] {
+            assert!(!app.get("/product", Some(account)).await.body.contains("class=\"defect\""));
+        }
+        assert!(app.get("/admin", Some(&admin)).await.body.contains("Nothing is failing"));
+
+        // The log gives each line its level, and narrows to a level and above (#158)
+        let log = app.get("/admin/security", Some(&admin)).await.body;
+        for shown in ["<th>Level</th>", "<span class=\"level error\">error</span>", "<span class=\"level info\">info</span>", "Defect of the instance — <span class=\"muted\">The database was never synchronized</span>", "Defect of the instance over"] {
+            assert!(log.contains(shown), "{shown}");
+        }
+        let errors = app.get("/admin/security?level=error", Some(&admin)).await.body;
+        assert!(errors.contains("Defect of the instance —") && !errors.contains("Defect of the instance over") && !errors.contains("Account created"));
+        assert!(errors.contains("<a href=\"/admin/security?level=error\" class=\"active\">Errors</a>"));
+        let warnings = app.get("/admin/security?level=warning", Some(&admin)).await.body;
+        assert!(warnings.contains("Defect of the instance —") && !warnings.contains("class=\"level info\""));
+        assert_eq!(app.get("/admin/security?level=error", Some(&user)).await.status, StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn sync_status_is_on_the_overview_and_admins_start_a_sync_from_the_sources() {
         let app = app(open_registration());
@@ -4249,17 +4433,24 @@ mod tests {
     async fn two_step_sign_in_with_an_authenticator_app() {
         let app = app(open_registration());
         let alice = app.register("alice").await;
-        assert!(app.get("/settings", Some(&alice)).await.body.contains("Not enabled"));
+        // The settings name passkeys and the authenticator app, each with its own way in (#150)
+        let settings = app.get("/settings", Some(&alice)).await.body;
+        assert!(settings.contains("Passkeys and two-step sign-in"));
+        assert!(settings.contains("None yet. <a href=\"/settings/mfa#passkeys\">Add a passkey</a>"));
+        assert!(settings.contains("Not set up. <a href=\"/settings/mfa#authenticator\">Set it up</a>"));
+        let manage = app.get("/settings/mfa", Some(&alice)).await.body;
+        let (passkeys, authenticator) = (manage.find("<h2 id=\"passkeys\">").unwrap(), manage.find("<h2 id=\"authenticator\">").unwrap());
+        assert!(passkeys < authenticator && manage.contains("<h1>Passkeys and two-step sign-in</h1>"));
 
         // Setting it up needs the password, then a valid code
         assert_eq!(app.post("/settings/mfa/totp", Some(&alice), "password=wrong-password").await.status, StatusCode::BAD_REQUEST);
         let setup = app.post("/settings/mfa/totp", Some(&alice), "password=a-long-password").await;
         assert!(setup.body.contains("<svg") && setup.body.contains("Key:"));
         assert_eq!(app.post("/settings/mfa/totp/confirm", Some(&alice), "code=000000").await.status, StatusCode::BAD_REQUEST);
-        assert!(app.get("/settings", Some(&alice)).await.body.contains("Not enabled"));
+        assert!(app.get("/settings", Some(&alice)).await.body.contains("Not set up."));
         let (secret, recovery) = enrol_totp(&app, &alice).await;
         assert_eq!(recovery.len(), crate::mfa::RECOVERY_CODES);
-        assert!(app.get("/settings", Some(&alice)).await.body.contains("authenticator app"));
+        assert!(app.get("/settings", Some(&alice)).await.body.contains("Enabled. <a href=\"/settings/mfa#authenticator\">Manage</a>"));
         // The secret and the codes are shown once
         let manage = app.get("/settings/mfa", Some(&alice)).await.body;
         assert!(!manage.contains(&secret) && !manage.contains(&recovery[0]));
@@ -6151,7 +6342,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 137;
+    const CLASSIFIED_ROUTES: usize = 139;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest

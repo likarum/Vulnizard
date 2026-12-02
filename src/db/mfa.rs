@@ -82,43 +82,75 @@ INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '18');
 "#;
 
 /// Kinds of security events and what they are shown as
-pub const SECURITY_EVENTS: &[(&str, &str)] = &[
-    ("instance_set_up", "Instance set up: first administrator created"),
-    ("totp_enabled", "Authenticator app set up"),
-    ("totp_removed", "Authenticator app removed"),
-    ("passkey_added", "Passkey added"),
-    ("passkey_removed", "Passkey removed"),
-    ("recovery_codes_generated", "Recovery codes generated"),
-    ("recovery_code_used", "Signed in with a recovery code"),
-    ("second_step_locked", "Second step locked after too many wrong answers"),
-    ("mfa_reset", "Two-step sign-in reset"),
-    ("password_reset", "Password reset by an administrator"),
-    ("password_reset_email", "Password reset with a link sent by e-mail"),
-    ("account_reset", "Account reset: new password, second factors, sessions and tokens removed"),
-    ("account_suspended", "Account suspended"),
-    ("account_resumed", "Account resumed"),
-    ("mfa_requirement", "Two-step sign-in requirement changed"),
-    ("invitation_sent", "Invitation sent"),
-    ("invitation_accepted", "Invitation accepted"),
-    ("invitation_declined", "Invitation declined"),
-    ("invitation_cancelled", "Invitation cancelled"),
-    ("remediation_delays", "Remediation deadlines changed"),
-    ("account_limits", "Limits of accounts and organizations changed"),
-    ("password_sign_in", "Sign-in with a password allowed or refused"),
-    ("inactivity_delay", "Delay before unused accounts are suspended changed"),
-    ("project_limits", "Limits of a project changed"),
-    ("account_created", "Account created"),
-    ("administrator", "Administrator right given or removed"),
-    ("right_changed", "Role given, changed or removed"),
-    ("sso_provider", "Sign-on provider added, changed or removed"),
-    ("scim_token", "Provisioning token created or removed"),
-    ("group_role", "Role of a provisioned group given or removed"),
-    ("api_token", "API token created or removed"),
-    ("instance_setting", "Setting of the instance changed"),
-    ("organization", "Organization created or deleted"),
-    ("project", "Project created or deleted"),
-    ("role_defined", "Role composed or changed"),
-    ("role_removed", "Composed role removed"),
+/// How much a line of the security log matters (#158). It is a property of
+/// the kind of event, not something stored with each line: the lines written
+/// before levels existed have one too, and the chain of the log is untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+impl Level {
+    pub const ALL: [Level; 4] = [Level::Error, Level::Warning, Level::Info, Level::Debug];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warning => "warning",
+            Level::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.as_str() == s)
+    }
+}
+
+pub const SECURITY_EVENTS: &[(&str, &str, Level)] = &[
+    ("instance_set_up", "Instance set up: first administrator created", Level::Info),
+    ("totp_enabled", "Authenticator app set up", Level::Info),
+    ("totp_removed", "Authenticator app removed", Level::Info),
+    ("passkey_added", "Passkey added", Level::Info),
+    ("passkey_removed", "Passkey removed", Level::Info),
+    ("recovery_codes_generated", "Recovery codes generated", Level::Info),
+    ("recovery_code_used", "Signed in with a recovery code", Level::Warning),
+    ("second_step_locked", "Second step locked after too many wrong answers", Level::Warning),
+    ("mfa_reset", "Two-step sign-in reset", Level::Warning),
+    ("password_reset", "Password reset by an administrator", Level::Warning),
+    ("password_reset_email", "Password reset with a link sent by e-mail", Level::Warning),
+    ("account_reset", "Account reset: new password, second factors, sessions and tokens removed", Level::Warning),
+    ("account_suspended", "Account suspended", Level::Warning),
+    ("account_resumed", "Account resumed", Level::Info),
+    ("mfa_requirement", "Two-step sign-in requirement changed", Level::Info),
+    ("invitation_sent", "Invitation sent", Level::Info),
+    ("invitation_accepted", "Invitation accepted", Level::Info),
+    ("invitation_declined", "Invitation declined", Level::Info),
+    ("invitation_cancelled", "Invitation cancelled", Level::Info),
+    ("remediation_delays", "Remediation deadlines changed", Level::Info),
+    ("account_limits", "Limits of accounts and organizations changed", Level::Info),
+    ("password_sign_in", "Sign-in with a password allowed or refused", Level::Info),
+    ("inactivity_delay", "Delay before unused accounts are suspended changed", Level::Info),
+    ("project_limits", "Limits of a project changed", Level::Info),
+    ("account_created", "Account created", Level::Info),
+    ("administrator", "Administrator right given or removed", Level::Warning),
+    ("right_changed", "Role given, changed or removed", Level::Info),
+    ("sso_provider", "Sign-on provider added, changed or removed", Level::Info),
+    ("scim_token", "Provisioning token created or removed", Level::Info),
+    ("group_role", "Role of a provisioned group given or removed", Level::Info),
+    ("api_token", "API token created or removed", Level::Info),
+    ("instance_setting", "Setting of the instance changed", Level::Info),
+    ("organization", "Organization created or deleted", Level::Info),
+    ("project", "Project created or deleted", Level::Info),
+    ("role_defined", "Role composed or changed", Level::Info),
+    ("role_removed", "Composed role removed", Level::Info),
+    ("project_archived", "Project archived or unarchived", Level::Info),
+    ("close_refused", "Closing by hand refused: the application is reported by a collector", Level::Warning),
+    ("defect_found", "Defect of the instance", Level::Error),
+    ("defect_cleared", "Defect of the instance over", Level::Info),
 ];
 
 #[derive(Debug, Clone)]
@@ -134,7 +166,12 @@ pub struct SecurityEvent {
 
 impl SecurityEvent {
     pub fn label(&self) -> &str {
-        SECURITY_EVENTS.iter().find(|(k, _)| *k == self.event).map(|(_, l)| *l).unwrap_or(&self.event)
+        SECURITY_EVENTS.iter().find(|(k, _, _)| *k == self.event).map(|(_, l, _)| *l).unwrap_or(&self.event)
+    }
+
+    /// Level of the event; an event this version does not know is information
+    pub fn level(&self) -> Level {
+        SECURITY_EVENTS.iter().find(|(k, _, _)| *k == self.event).map(|(_, _, level)| *level).unwrap_or(Level::Info)
     }
 }
 

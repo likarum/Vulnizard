@@ -119,8 +119,10 @@ impl Database {
                     COALESCE(c.kev_known_exploited, 0), w.accepted_until, w.notes
              FROM watchlist_entries w
              JOIN applications a ON a.id = w.app_id
+             JOIN projects p ON p.id = a.project_id
              LEFT JOIN cves c ON c.cve_id = w.cve_id
-             WHERE w.status = 'accepted' AND w.accepted_until IS NOT NULL AND {filter}
+             -- Nothing changes in an archived project: its acceptances wait for it to come back
+             WHERE w.status = 'accepted' AND w.accepted_until IS NOT NULL AND p.archived_at IS NULL AND {filter}
              ORDER BY w.accepted_until, COALESCE(c.kev_known_exploited, 0) DESC, c.cvss_v3_score DESC NULLS LAST, w.cve_id"
         ))?;
         let rows = stmt

@@ -27,33 +27,96 @@ fn back_or(back: &str, default: String) -> String {
     }
 }
 
+/// May delete the project, which is also what archiving and unarchiving ask for
+fn may_delete(p: &crate::db::ProjectSummary) -> bool {
+    crate::rbac::Role::parse(&p.role).is_some_and(|role| role.allows(Permission::DeleteProject))
+}
+
 fn project_table(projects: &[crate::db::ProjectSummary], listing: &views::Listing) -> Markup {
     html! {
-        table.list.fit {
-            (views::columns("- flag kind kind day flag", true))
+        table.list.fit #projects {
+            (views::columns("- flag kind kind day flag actions", true))
             thead {
                 tr {
                     (listing.th("project", "Project")) (listing.th("review", "To review"))
                     (listing.th("apps", "Applications")) (listing.th("subs", "Subscriptions"))
-                    (listing.th("last", "Last change")) (listing.th("role", "Your role"))
+                    (listing.th("last", "Last change")) (listing.th("role", "Your role")) th {}
                 }
             }
             tbody {
                 @for p in projects {
-                    tr {
+                    tr class=[p.archived.then_some("archived")] {
                         td {
                             a href=(product_url(Some((&p.org, &p.name)), "overview")) { strong { (p.name) } }
                             " " span.muted { (p.org) }
+                            @if p.archived { " " span.tag title="Read-only: nothing in it changes until it is unarchived" { "archived" } }
                             @if let Some(d) = &p.description { div.muted { (d) } }
                         }
                         td { @if p.untreated > 0 { strong { (p.untreated) } } @else { span.muted { "0" } } }
                         td { (p.applications) }
                         td { (p.subscriptions) }
                         td.nowrap { (p.last_report.as_deref().unwrap_or("—")) }
-                        td { (views::held_role(&p.role)) }
+                        td { @if p.archived { span.muted { "read-only" } } @else { (views::held_role(&p.role)) } }
+                        td.right.icons {
+                            @if may_delete(p) {
+                                @if p.archived {
+                                    form.inline method="post" action={ (project_base(p)) "/unarchive" } {
+                                        button.icon type="submit" title="Unarchive: the project is followed again" aria-label={ "Unarchive " (p.name) } { (views::icon("unarchive")) }
+                                    }
+                                } @else {
+                                    a.icon href={ "#archive-" (p.id) } title="Archive: the project becomes read-only" aria-label={ "Archive " (p.name) } { (views::icon("archive")) }
+                                }
+                                " "
+                                a.icon.danger href={ "#delete-" (p.id) } title="Delete the project" aria-label={ "Delete " (p.name) } { (views::icon("trash")) }
+                            }
+                        }
                     }
                 }
-                @if projects.is_empty() { tr { td colspan="6" .muted { "No project yet." } } }
+                @if projects.is_empty() { tr { td colspan="7" .muted { "No project yet." } } }
+            }
+        }
+        // The confirmations: each opens over the page when its link is followed, without script
+        @for p in projects.iter().filter(|p| may_delete(p)) {
+            @if !p.archived {
+                (confirmation(p, "archive", "Archive", html! {
+                    "The project becomes " strong { "read-only" } ": its vulnerabilities are no longer updated, it no longer receives the reports of its collectors, "
+                    "and nothing in it can be changed. Its lists, figures and history stay readable. It can be unarchived at any time."
+                }))
+            }
+            (confirmation(p, "delete", "Delete", html! {
+                "Applications, subscriptions and notifications are deleted. The decision history stays in the audit view. " strong { "This cannot be undone." }
+            }))
+        }
+    }
+}
+
+fn project_base(p: &crate::db::ProjectSummary) -> String {
+    format!("/orgs/{}/projects/{}", views::enc(&p.org), views::enc(&p.name))
+}
+
+/// A confirmation over the page: the name of the project must be typed (the
+/// browser checks it before sending, the server checks it again)
+fn confirmation(p: &crate::db::ProjectSummary, action: &str, verb: &str, consequence: Markup) -> Markup {
+    let id = format!("{action}-{}", p.id);
+    let title = format!("{id}-title");
+    // The name as a pattern: every character that means something in one is escaped
+    let pattern: String = p.name.chars().flat_map(|c| if c.is_ascii_alphanumeric() { vec![c] } else { vec!['\\', c] }).collect();
+    html! {
+        div.modal id=(id) {
+            a.backdrop href="#projects" aria-label="Cancel" tabindex="-1" {}
+            div.box role="dialog" aria-modal="true" aria-labelledby=(title) {
+                h2 id=(title) { (verb) " " (p.name) " " span.muted { (p.org) } }
+                p { (consequence) }
+                form.stack method="post" action={ (project_base(p)) "/" (action) } {
+                    label {
+                        "Type the name of the project to confirm: " strong { (p.name) }
+                        input type="text" name="name" required autocomplete="off" pattern=(pattern) title="The name of the project, exactly";
+                    }
+                    div.row {
+                        button class=[(action == "delete").then_some("danger")] type="submit" { (verb) " project" }
+                        a.btn href="#projects" { "Cancel" }
+                    }
+                }
             }
         }
     }
@@ -201,6 +264,13 @@ pub async fn watchlist_status(
                 .map_err(AppError::Bad)?,
             _ => None,
         };
+        // An application reported by a collector is not closed by hand (#155); the attempt is logged
+        if status == CveStatus::Treated && db.entry_is_collected(entry_id)? && db.entry_in_project(project.id, entry_id)? {
+            super::admin::trace(&db, &user, None, "close_refused", &format!("{}/{}: entry {entry_id}", org.name, project.name))?;
+            return Err(AppError::Bad(
+                "This application is reported by a collector: its vulnerabilities close when the reported version is no longer affected. Accept the risk or mark it not applicable instead.".into(),
+            ));
+        }
         if !db.set_watchlist_status_until(project.id, entry_id, status, &actor, comment, until)? {
             return Err(AppError::NotFound);
         }
@@ -458,6 +528,40 @@ pub async fn project_delete(
         }
         db.delete_project_by_id(project.id, &Actor::user(user.id, &user.username))?;
         super::admin::trace(&db, &user, None, "project", &format!("deleted: {}/{}", org.name, project.name))?;
+        Ok(redirect("/projects".into()))
+    })
+}
+
+/// Archives a project (it becomes read-only) or brings it back (#151). Asks
+/// for what deleting asks: on an archived project that right is what is left.
+pub async fn project_archive(
+    State(st): St,
+    User(user): User,
+    Path((org, project)): Path<(String, String)>,
+    Form(form): Form<NameForm>,
+) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::DeleteProject)?;
+        if form.name.trim() != project.name {
+            return Err(AppError::Bad("Confirmation does not match the project name.".into()));
+        }
+        if db.set_project_archived(project.id, true)? {
+            super::admin::trace(&db, &user, None, "project_archived", &format!("archived: {}/{}", org.name, project.name))?;
+        }
+        Ok(redirect("/projects".into()))
+    })
+}
+
+pub async fn project_unarchive(State(st): St, User(user): User, Path((org, project)): Path<(String, String)>) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::DeleteProject)?;
+        if db.set_project_archived(project.id, false)? {
+            super::admin::trace(&db, &user, None, "project_archived", &format!("unarchived: {}/{}", org.name, project.name))?;
+        }
         Ok(redirect("/projects".into()))
     })
 }

@@ -236,11 +236,14 @@ impl Database {
         Ok(apps)
     }
 
-    /// Rescans every application against the current CVE data.
+    /// Rescans every application against the current CVE data, those of
+    /// archived projects left out: nothing changes in them (#151).
     /// Returns the ids of the new watchlist entries.
     pub fn rescan_all_applications(&self) -> Result<Vec<i64>> {
         let ids = {
-            let mut stmt = self.conn().prepare("SELECT id FROM applications ORDER BY id")?;
+            let mut stmt = self.conn().prepare(
+                "SELECT a.id FROM applications a JOIN projects p ON p.id = a.project_id WHERE p.archived_at IS NULL ORDER BY a.id",
+            )?;
             let ids = stmt
                 .query_map([], |row| row.get::<_, i64>(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;

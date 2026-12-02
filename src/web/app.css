@@ -253,6 +253,29 @@ form.inline.candidate button { max-width: 100%; overflow: hidden; text-overflow:
 table.list td.icons form.inline { display: inline; margin-left: 4px; }
 header.top a.icon:hover, header.top button.icon:hover, label.menu-btn:hover { background: var(--bg); color: var(--accent); border-color: var(--accent); }
 header.top a.icon.active { color: var(--accent); border-color: var(--accent); }
+ul.sign-in li { margin: 4px 0; }
+/* A confirmation over the page, opened by following a link to it (no script) */
+.modal { display: none; position: fixed; inset: 0; z-index: 50; align-items: center; justify-content: center; padding: 16px; }
+.modal:target { display: flex; }
+.modal .backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); }
+.modal .box { position: relative; max-width: 520px; width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35); }
+.modal .box h2 { margin-top: 0; }
+.modal .box .row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+table.list a.icon { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; padding: 4px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+table.list a.icon svg.icon { width: 16px; height: 16px; }
+table.list a.icon:hover { color: var(--accent); border-color: var(--accent); }
+table.list a.icon.danger { color: var(--danger); }
+table.list a.icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+table.list tr.archived td { color: var(--muted); }
+/* Something is failing on the instance: the warning beside the name */
+header.top .defect { display: inline-flex; align-items: center; color: var(--danger); padding: 2px; border-radius: 6px; }
+header.top a.defect:hover { background: var(--bg); }
+.card.defects { border-color: var(--danger); }
+.card.defects ul { margin: 8px 0; padding-left: 20px; }
+/* Level of a line of the security log */
+.level { font-size: 12px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.level.error { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.level.warning { border-color: var(--busy); color: var(--text); font-weight: 600; }
 /* Invitations waiting for an answer */
 header.top .user a.invited { border: 1px solid var(--accent); color: var(--accent); font-size: 13px; padding: 2px 9px; }
 
@@ -697,6 +720,9 @@ svg.swatch { display: inline-block; vertical-align: baseline; }
 details.inline { display: inline-block; vertical-align: top; }
 details.inline summary { cursor: pointer; list-style: none; }
 details.inline summary::-webkit-details-marker { display: none; }
+/* The decisions on a vulnerability are icons */
+table.list .btn.icon { display: inline-flex; padding: 3px; }
+table.list .btn.icon svg.icon { width: 16px; height: 16px; }
 details.inline[open] { display: block; margin-top: 6px; }
 .btn {
   display: inline-block;

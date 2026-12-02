@@ -86,6 +86,9 @@ pub struct PageContext {
     pub path: String,
     /// Invitations waiting for the answer of the signed-in account
     pub invitations: usize,
+    /// Defects of the instance right now (`Database::defects`): how many,
+    /// which is all the header says
+    pub defects: usize,
 }
 
 impl PageContext {
@@ -305,6 +308,13 @@ pub fn icon(name: &str) -> Markup {
             "M10 11v6",
             "M14 11v6",
         ],
+        // Decisions on a vulnerability
+        "check" => &["M20 6L9 17l-5-5"],
+        "shield" => &["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"],
+        "ban" => &["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M4.93 4.93l14.14 14.14"],
+        "undo" => &["M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13-9.36L1 10"],
+        "archive" => &["M21 8v13H3V8", "M1 3h22v5H1z", "M10 12h4"],
+        "unarchive" => &["M21 8v13H3V8", "M1 3h22v5H1z", "M12 18v-6", "M9 15l3-3 3 3"],
         "sync" => &["M23 4v6h-6", "M1 20v-6h6", "M3.5 9a9 9 0 0 1 14.9-3.4L23 10", "M1 14l4.6 4.4A9 9 0 0 0 20.5 15"],
         _ => &[],
     };
@@ -312,6 +322,21 @@ pub fn icon(name: &str) -> Markup {
         svg.icon viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
             @for d in paths { path d=(d) {} }
+        }
+    }
+}
+
+/// The warning beside the name: something is failing on the instance. An
+/// administrator is led to the Status page, which says what; anyone else is
+/// told that something is wrong, and no more.
+fn defect_mark(count: usize, admin: bool) -> Markup {
+    html! {
+        @if admin {
+            @let name = format!("{count} defect{} on this instance: see what is failing", if count == 1 { "" } else { "s" });
+            a.defect href="/admin#defects" title=(name) aria-label=(name) { (icon("report")) }
+        } @else {
+            @let name = "Something is failing on this instance. Its administrators can see what.";
+            span.defect role="img" title=(name) aria-label=(name) { (icon("report")) }
         }
     }
 }
@@ -391,6 +416,10 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                 header.top {
                     div.bar {
                         a.brand href="/" { img src="/static/logo.svg" alt="" width="22" height="22"; "Vulnizard" }
+                        // Everyone signed in sees that something is failing; what it is, only administrators (#157)
+                        @if let Some(u) = user {
+                            @if ctx.defects > 0 { (defect_mark(ctx.defects, u.is_admin)) }
+                        }
                         div.user {
                             (mode_toggle())
                             @if let Some(u) = user {
