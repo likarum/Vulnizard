@@ -91,6 +91,7 @@ pub struct ProjectSummary {
     pub org: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(serialize_with = "super::custom_roles::serialize_held")]
     pub role: String,
     pub applications: i64,
     pub subscriptions: i64,
@@ -662,7 +663,7 @@ impl Database {
              JOIN organizations o ON o.id = p.organization_id
              JOIN project_access pa ON pa.project_id = p.id AND pa.user_id = ?1
              ORDER BY o.name, p.name",
-            role = super::roles::role_of("pa.rank")
+            role = super::roles::role_of("pa.perms")
         ))?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -754,8 +755,9 @@ mod tests {
         db.migrate_access().unwrap();
         db.conn()
             .execute_batch(
+                // The view as the current schema shapes it: a set of permissions
                 "CREATE VIEW org_access AS SELECT user_id, organization_id,
-                    CASE role WHEN 'owner' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END AS rank FROM memberships;",
+                    CASE role WHEN 'owner' THEN 127 WHEN 'editor' THEN 15 ELSE 3 END AS perms FROM memberships;",
             )
             .unwrap();
         assert_eq!(db.get_org("acme", alice).unwrap().unwrap().role, "owner");

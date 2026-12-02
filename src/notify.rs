@@ -447,10 +447,7 @@ pub fn check_webhook_url(config: &Config, target: &str) -> Result<Target> {
             None
         }
         Some(url::Host::Domain(host)) => {
-            let addrs: Vec<SocketAddr> = (host, port)
-                .to_socket_addrs()
-                .map_err(|_| anyhow!(NOT_ALLOWED))?
-                .collect();
+            let addrs = resolve(host, port).map_err(|_| anyhow!(NOT_ALLOWED))?;
             if addrs.is_empty() || (!allow_private && addrs.iter().any(|a| is_internal(a.ip()))) {
                 bail!(NOT_ALLOWED);
             }
@@ -479,10 +476,27 @@ fn is_internal_v4(v4: Ipv4Addr) -> bool {
 }
 
 /// True if the host resolves (or fails to resolve) to an internal address
+/// How long a name may take to resolve
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The addresses of a host name, within a deadline of its own: the system
+/// resolver has none that the server controls, and a name server that never
+/// answers would hold a send for as long as it likes. The lookup runs aside
+/// and is abandoned past the deadline.
+fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let (answer, waiting) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::Builder::new().name("resolve".into()).spawn(move || {
+        let _ = answer.send((name.as_str(), port).to_socket_addrs().map(|found| found.collect::<Vec<_>>()));
+    })?;
+    waiting
+        .recv_timeout(RESOLVE_DEADLINE)
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the name took too long to resolve")))
+}
+
 pub fn resolves_to_internal(host: &str, port: u16) -> bool {
-    match (host, port).to_socket_addrs() {
+    match resolve(host, port) {
         Ok(addrs) => {
-            let addrs: Vec<SocketAddr> = addrs.collect();
             addrs.is_empty() || addrs.iter().any(|a| is_internal(a.ip()))
         }
         Err(_) => true,
@@ -628,9 +642,9 @@ fn pinned_smtp_address(config: &Config, host: &str, port: u16) -> Result<Option<
     if config.web.allow_private_webhooks {
         return Ok(None);
     }
-    let addresses: Vec<IpAddr> = (host.trim_matches(|c| c == '[' || c == ']'), port)
-        .to_socket_addrs()
+    let addresses: Vec<IpAddr> = resolve(host.trim_matches(|c| c == '[' || c == ']'), port)
         .map_err(|_| anyhow!("this SMTP server cannot be resolved"))?
+        .into_iter()
         .map(|a| a.ip())
         .collect();
     if addresses.is_empty() || addresses.iter().any(|ip| is_internal(*ip)) {
@@ -651,11 +665,6 @@ pub fn check_smtp_settings(config: &Config, host: &str, port: u16) -> Result<()>
 }
 
 fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> Result<()> {
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{Message, SmtpTransport, Transport};
-
-    use lettre::transport::smtp::client::{Tls, TlsParameters};
-
     let smtp = smtp_of(config, n)?;
     // A server chosen in a destination obeys the same rule as webhook targets;
     // the one of the configuration file is the operator's choice. The address
@@ -672,6 +681,20 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         .get("to")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("destination has no recipient"))?;
+    smtp_send(&smtp, pinned, to, subject, body)
+}
+
+/// A message of the instance to the address of an account (a password reset
+/// link), through the mail server of the configuration file
+pub fn send_account_mail(config: &Config, to: &str, subject: &str, body: &str) -> Result<()> {
+    let smtp = config.smtp.clone().ok_or_else(|| anyhow!("the instance has no mail server"))?;
+    smtp_send(&smtp, None, to, subject, body)
+}
+
+fn smtp_send(smtp: &crate::config::SmtpConfig, pinned: Option<IpAddr>, to: &str, subject: &str, body: &str) -> Result<()> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Tls, TlsParameters};
+    use lettre::{Message, SmtpTransport, Transport};
 
     let message = Message::builder()
         .from(smtp.from.parse().context("invalid sender address")?)
@@ -679,18 +702,25 @@ fn send_email(config: &Config, n: &Notification, subject: &str, body: &str) -> R
         .subject(subject)
         .body(body.to_string())?;
 
+    // Port 25 is the one a relay may answer without TLS. A password never goes there in
+    // the clear: with credentials TLS is required, without them it is used when offered.
+    let with_credentials = smtp.username.is_some() && smtp.password.is_some();
+    let port_25 = |host: &str| -> Result<Tls> {
+        let parameters = TlsParameters::new(host.to_string())?;
+        Ok(if with_credentials { Tls::Required(parameters) } else { Tls::Opportunistic(parameters) })
+    };
     let builder = match pinned {
         // Connect to the checked address; TLS still verifies the name of the server
         Some(address) => {
             let tls = match smtp.port {
-                25 => Tls::None,
+                25 => port_25(&smtp.host)?,
                 465 => Tls::Wrapper(TlsParameters::new(smtp.host.clone())?),
                 _ => Tls::Required(TlsParameters::new(smtp.host.clone())?),
             };
             SmtpTransport::builder_dangerous(address.to_string()).tls(tls)
         }
         None => match smtp.port {
-            25 => SmtpTransport::builder_dangerous(&smtp.host),
+            25 => SmtpTransport::builder_dangerous(&smtp.host).tls(port_25(&smtp.host)?),
             465 => SmtpTransport::relay(&smtp.host)?,
             _ => SmtpTransport::starttls_relay(&smtp.host)?,
         },
@@ -761,6 +791,76 @@ fn deliver_at(destination_id: i64, now: std::time::Instant, send: impl FnOnce() 
         }
     }
     sent
+}
+
+/// Sends the scheduler makes at once
+const SENDS_AT_ONCE: usize = 8;
+
+/// Destinations of one organization that may fail in a batch before the
+/// rest of its sends are left out of that batch
+const FAILURES_OF_AN_OWNER: u32 = 5;
+
+/// Sends a batch on behalf of the scheduler, a few at once, and gives the
+/// outcome of each in the order of the batch. One after the other, every
+/// destination that does not answer cost its whole timeout to all the
+/// organizations behind it. The messages of one destination still follow one
+/// another, in the order of the batch: a service that limits how fast it is
+/// written to is not written to faster than before. Each send goes through
+/// [`deliver`].
+///
+/// `owner` names the organization a send belongs to (none for a destination
+/// of the instance, which its administrators answer for). Whoever may add
+/// destinations to a project may add many that never answer: once
+/// `FAILURES_OF_AN_OWNER` sends of one organization have failed in a batch,
+/// its sends not made yet are left out of that batch, so that what one
+/// organization can cost the others is bounded.
+pub fn deliver_all<T: Sync>(
+    batch: &[T],
+    destination: impl Fn(&T) -> i64 + Sync,
+    owner: impl Fn(&T) -> Option<String> + Sync,
+    send: impl Fn(&T) -> Result<()> + Sync,
+) -> Vec<Result<()>> {
+    let failed: std::sync::Mutex<std::collections::HashMap<String, u32>> = Default::default();
+    let mut queues: Vec<(i64, Vec<usize>)> = Vec::new();
+    for (at, item) in batch.iter().enumerate() {
+        let id = destination(item);
+        match queues.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, queue)) => queue.push(at),
+            None => queues.push((id, vec![at])),
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes: std::sync::Mutex<Vec<Option<Result<()>>>> = std::sync::Mutex::new(batch.iter().map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..SENDS_AT_ONCE.min(queues.len()) {
+            scope.spawn(|| loop {
+                let Some((id, queue)) = queues.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                for &at in queue {
+                    let owner = owner(&batch[at]);
+                    let failures = |owner: &str| failed.lock().unwrap_or_else(|e| e.into_inner()).get(owner).copied().unwrap_or(0);
+                    let outcome = match &owner {
+                        Some(owner) if failures(owner) >= FAILURES_OF_AN_OWNER => Err(anyhow!(
+                            "left out of this batch: {FAILURES_OF_AN_OWNER} sends of {owner} already failed in it"
+                        )),
+                        _ => {
+                            let sent = deliver(*id, || send(&batch[at]));
+                            if let (Err(_), Some(owner)) = (&sent, owner) {
+                                *failed.lock().unwrap_or_else(|e| e.into_inner()).entry(owner).or_insert(0) += 1;
+                            }
+                            sent
+                        }
+                    };
+                    outcomes.lock().unwrap_or_else(|e| e.into_inner())[at] = Some(outcome);
+                }
+            });
+        }
+    });
+    outcomes
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or_else(|| Err(anyhow!("not sent"))))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1016,5 +1116,81 @@ mod tests {
         config.web.allow_private_webhooks = true;
         assert!(check_webhook_url(&config, "http://127.0.0.1:9000/hook").is_ok());
         assert!(check_webhook_url(&config, "ftp://127.0.0.1/").is_err());
+    }
+
+    /// #113: the sends of a batch do not wait for one another
+    #[test]
+    fn a_batch_is_sent_a_few_at_once_and_reports_in_order() {
+        let batch: Vec<i64> = (9_000..9_016).collect();
+        let started = std::time::Instant::now();
+        let outcomes = deliver_all(&batch, |id| *id, |_| None, |id| {
+            std::thread::sleep(Duration::from_millis(100));
+            if id % 2 == 0 { Ok(()) } else { bail!("refused {id}") }
+        });
+        assert!(started.elapsed() < Duration::from_millis(1_000), "sixteen sends of 0.1 s took {:?}", started.elapsed());
+        assert_eq!(outcomes.len(), 16);
+        for (id, outcome) in batch.iter().zip(&outcomes) {
+            match outcome {
+                Ok(()) => assert_eq!(id % 2, 0),
+                Err(e) => assert_eq!(e.to_string(), format!("refused {id}")),
+            }
+        }
+        assert!(deliver_all(&[] as &[i64], |id| *id, |_| None, |_| Ok(())).is_empty());
+    }
+
+    #[test]
+    fn the_messages_of_one_destination_follow_one_another() {
+        let busy = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::Mutex::new(Vec::new());
+        let batch: Vec<u32> = (0..6).collect();
+        let outcomes = deliver_all(&batch, |_| 9_100, |_| None, |n| {
+            assert!(!busy.swap(true, std::sync::atomic::Ordering::SeqCst), "two messages to one destination at once");
+            std::thread::sleep(Duration::from_millis(10));
+            order.lock().unwrap().push(*n);
+            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert_eq!(*order.lock().unwrap(), batch);
+    }
+
+    /// #113: what one organization can cost a batch is bounded
+    #[test]
+    fn the_sends_of_an_organization_that_keeps_failing_are_left_out_of_the_batch() {
+        // (destination, organization): forty destinations of "hostile" that never answer,
+        // four of "acme" that do, and four of the instance that fail too
+        let mut batch: Vec<(i64, Option<&str>)> = (9_200..9_240).map(|id| (id, Some("hostile"))).collect();
+        batch.extend((9_240..9_244).map(|id| (id, Some("acme"))));
+        batch.extend((9_244..9_252).map(|id| (id, None)));
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let outcomes = deliver_all(
+            &batch,
+            |(id, _)| *id,
+            |(_, owner)| owner.map(String::from),
+            |(_, owner)| {
+                if *owner == Some("acme") {
+                    return Ok(());
+                }
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                bail!("no answer")
+            },
+        );
+        let of = |name: Option<&str>| batch.iter().zip(&outcomes).filter(|((_, owner), _)| *owner == name).map(|(_, o)| o).collect::<Vec<_>>();
+        assert!(of(Some("acme")).iter().all(|o| o.is_ok()), "the others are sent");
+        let hostile = of(Some("hostile"));
+        let tried = hostile.iter().filter(|o| o.as_ref().is_err_and(|e| e.to_string() == "no answer")).count();
+        let left_out = hostile.iter().filter(|o| o.as_ref().is_err_and(|e| e.to_string().contains("left out of this batch"))).count();
+        // A few more than the bound may have started before it was reached, never all forty
+        assert!((FAILURES_OF_AN_OWNER as usize..=FAILURES_OF_AN_OWNER as usize + SENDS_AT_ONCE).contains(&tried), "{tried} tried");
+        assert_eq!(tried + left_out, 40);
+        // The destinations of the instance are its administrators' own: each is tried
+        assert!(of(None).iter().all(|o| o.as_ref().is_err_and(|e| e.to_string() == "no answer")));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), tried + 8);
+    }
+
+    #[test]
+    fn a_literal_address_resolves_without_a_name_server() {
+        assert_eq!(resolve("127.0.0.1", 25).unwrap(), vec!["127.0.0.1:25".parse::<SocketAddr>().unwrap()]);
     }
 }

@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn version_35_destinations_told_of_tracked_cves_get_the_digest() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 35);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
         let hook = json!({ "url": "https://example.org/h" });
         let with = |name: &str, events: &[&str]| {
             let id = db.create_destination("instance", None, name, "webhook", &hook, false).unwrap();

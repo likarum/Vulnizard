@@ -230,7 +230,7 @@ const COVERS_PROJECT: &str = "(d.scope = 'instance'
 /// secrets, and SMTP passwords). Unreadable settings leave the destination
 /// unusable rather than failing the whole listing.
 fn stored_config(db: &Database, stored: &str) -> Value {
-    match db.unseal(stored) {
+    match db.unseal(super::place::DESTINATION, stored) {
         Ok(json) => serde_json::from_str(&json).unwrap_or(Value::Null),
         Err(e) => {
             tracing::error!("a notification destination cannot be read: {e}");
@@ -381,7 +381,7 @@ impl Database {
                     scope_id,
                     name,
                     kind,
-                    self.seal(&config.to_string()),
+                    self.seal(super::place::DESTINATION, &config.to_string()),
                     (system_events && scope == "instance") as i32,
                     serde_json::to_string(&all_events())?
                 ],
@@ -632,7 +632,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 35);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
         let settings = |id: i64| {
             let d = db.get_destination(id).unwrap().unwrap();
             (d.events, d.min_cvss, d.enabled)
@@ -753,7 +753,7 @@ mod tests {
 
         // Opening it upgrades it
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 35);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
         let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         // The browser destinations are gone, of the instance and of the project alike
         assert!(db.get_destination(instance_browsers).unwrap().is_none() && db.get_destination(project_browsers).unwrap().is_none());
@@ -788,7 +788,7 @@ mod tests {
         // And opening it again changes nothing
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 35);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
         assert_eq!(db.list_all_destinations().unwrap().len(), 2);
     }
 }

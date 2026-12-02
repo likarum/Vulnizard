@@ -32,6 +32,7 @@ const KEY_NVD_API_KEY: &str = "setting.nvd_api_key";
 const KEY_PRIVATE_WEBHOOKS: &str = "setting.allow_private_webhooks";
 const KEY_MCP_HTTP: &str = "setting.mcp_http_enabled";
 const KEY_MCP_WRITE: &str = "setting.mcp_http_allow_write";
+const KEY_PASSWORD_SIGN_IN: &str = "setting.password_sign_in";
 
 pub fn is_source(key: &str) -> bool {
     SOURCES.iter().any(|(k, _, _)| *k == key)
@@ -108,6 +109,17 @@ pub fn mcp(db: &Database) -> Result<McpSettings> {
         http_enabled: flag(db, KEY_MCP_HTTP)?.unwrap_or(false),
         allow_write: flag(db, KEY_MCP_WRITE)?.unwrap_or(false),
     })
+}
+
+/// Whether an account may sign in with its password. Refused, the instance
+/// is entered through its sign-on providers (and passkeys); API tokens keep
+/// working. The command line allows it again when the provider is lost.
+pub fn password_sign_in(db: &Database) -> Result<bool> {
+    Ok(flag(db, KEY_PASSWORD_SIGN_IN)?.unwrap_or(true))
+}
+
+pub fn set_password_sign_in(db: &Database, allowed: bool) -> Result<()> {
+    set_flag(db, KEY_PASSWORD_SIGN_IN, allowed)
 }
 
 pub fn set_mcp(db: &Database, settings: McpSettings) -> Result<()> {

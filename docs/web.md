@@ -17,6 +17,10 @@ vulnizard setup-code                # code asked by the setup page at first visi
 The navigation has two visibly separate sides, and the header always shows when the
 database was last synchronized (administrators can start a sync from there):
 
+In the header, the actions are icons: synchronize now (administrators), administration, your
+account, log out. When the window is too narrow for the views to hold on one line, they fold with the CVE
+database behind the three-line button, which unrolls them as a menu over the page.
+
 - **My products** — what you run and follow. A project selector (all projects `*` by default)
   filters every view:
   - *Overview*: the executive figures, and nothing else. How many vulnerabilities are **open**
@@ -29,7 +33,8 @@ database was last synchronized (administrators can start a sync from there):
     last 90 days (30, 90 or 365 on request) that still stand, so one reopened since does not
     count, and one taken before its application was removed does. The severity is the one the
     CVE has today. A figure with nothing to measure shows a dash, never a zero. Each count leads
-    to the list of what it counts
+    to the list of what it counts. The same figures are drawn above the table: open by
+    severity, in time or overdue, average time to resolve, resolutions of the period
   - *Vulnerabilities*: CVEs affecting the deployed versions. Those still to review are listed
     first (the default filter); the other filters list those overdue and those already decided.
     **Close** once fixed, **accept the risk** with a justification, or mark **not applicable**.
@@ -67,7 +72,13 @@ database was last synchronized (administrators can start a sync from there):
     no source gives any version matches every version (better a false alert than a missed one)
     and is marked *version not given* in the list to review: read it before deciding.
     An application marked *unknown to the sources* has no CVE recorded under its name at any
-    version, which is not the same as having none at its version. Then the **inventory sources** of the project and the checklist of
+    version, which is not the same as having none at its version. When the advisories of a
+    package ecosystem know a package of that name — the package itself or the last part of its
+    path, `gatus` for `github.com/TwiN/gatus` — a button next to the mark offers to follow them:
+    it attaches the application to that ecosystem and scans it again. Check that the package is
+    the software you run before you click; nothing is attached otherwise. The *Version* field of
+    each line is saved by the disk at its end; the disk at the head of the column, or Enter in a
+    field, saves every version that was changed. Then the **inventory sources** of the project and the checklist of
     what they discovered (see *Collecting what is deployed*)
   - *Subscriptions*: vendors or products whose every CVE change you follow, without a version:
     the changes go into the daily reports and the notifications. An application, with its
@@ -145,6 +156,12 @@ The header has a menu of **color themes** (Classic, Forest, Plum, Sand, Dracula,
 starts from the default. Until the button is used, day or night follows the system setting, and
 keeps following it; without JavaScript the page is Classic and follows the system setting too.
 Severity badges and marks keep the same colors in every theme.
+
+**Beta features.** A feature that passed its tests but was not tried against the real thing
+yet — a real identity provider, a real mail server, months of use — carries a **beta** badge.
+The badge is a link: it opens a new issue on GitHub, already filled with the feature and the
+version (nothing of the instance is put in it). The same list, with the same link, is given by
+`GET /api/beta` and by the `beta` field of the MCP tool `database_status`.
 
 ---
 [← Back to the README](../README.md)

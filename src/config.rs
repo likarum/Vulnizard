@@ -69,6 +69,16 @@ pub struct OidcConfig {
     /// (required for public providers such as Google).
     #[serde(default)]
     pub allowed_domains: Vec<String>,
+    /// "oidc" (default) or "github" (OAuth 2.0 without an ID token; the
+    /// issuer is then "https://github.com" or a GitHub Enterprise Server)
+    #[serde(default)]
+    pub kind: String,
+    /// Refuse a sign-in the provider does not say was made with two factors
+    /// (`amr` holding "mfa", or an `acr` listed in `mfa_acr`)
+    #[serde(default)]
+    pub require_mfa: bool,
+    #[serde(default)]
+    pub mfa_acr: Vec<String>,
 }
 
 fn default_oidc_name() -> String {

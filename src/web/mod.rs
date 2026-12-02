@@ -16,6 +16,8 @@ mod oidc;
 mod pages;
 mod product;
 mod projects;
+mod reset;
+mod roles;
 mod scim;
 mod setup;
 mod views;
@@ -51,6 +53,9 @@ pub struct AppState {
     /// Sources requested for a sync and not started yet
     pub sync_queue: crate::scheduler::SyncQueue,
     pub login_guard: auth::LoginGuard,
+    /// Where the last check of the audit chain of each organization stopped, and when
+    /// it last started from the first entry
+    pub audit_tips: Mutex<std::collections::HashMap<i64, (std::time::Instant, crate::db::ChainTip)>>,
     /// Cached metadata of the SSO providers
     pub oidc_discovery: Mutex<std::collections::HashMap<String, oidc::Discovery>>,
     /// After a failed metadata fetch, no new attempt before this instant
@@ -106,6 +111,32 @@ impl AppState {
         }
         queued.extend(accepted.iter().cloned());
         Ok(accepted)
+    }
+
+    /// Whether the audit of an organization still chains. A check goes on
+    /// from where the last one stopped — the cost of a page is the events
+    /// written since, not the whole history — and starts again from the first
+    /// entry every `AUDIT_RECHECK`, or as soon as something does not chain.
+    pub fn audit_integrity(&self, db: &crate::db::Database, org_id: i64) -> anyhow::Result<crate::db::ChainCheck> {
+        const AUDIT_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+        let known = {
+            let tips = self.audit_tips.lock().unwrap_or_else(|e| e.into_inner());
+            tips.get(&org_id).filter(|(since, _)| since.elapsed() < AUDIT_RECHECK).cloned()
+        };
+        let (since, (mut check, mut tip)) = match &known {
+            Some((since, from)) => (*since, db.check_audit_log_from(org_id, Some(from))?),
+            None => (std::time::Instant::now(), db.check_audit_log_from(org_id, None)?),
+        };
+        // Something written since does not chain: say where from the first entry
+        if known.is_some() && !check.intact() {
+            (check, tip) = db.check_audit_log_from(org_id, None)?;
+        }
+        let mut tips = self.audit_tips.lock().unwrap_or_else(|e| e.into_inner());
+        match tip {
+            Some(tip) => tips.insert(org_id, (since, tip)),
+            None => tips.remove(&org_id),
+        };
+        Ok(check)
     }
 
     pub fn secure_cookies(&self) -> bool {
@@ -371,6 +402,9 @@ impl FromRequestParts<Arc<AppState>> for ApiUser {
                     .decode(encoded.trim())
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok());
+                if !crate::settings::password_sign_in(&db)? {
+                    return Ok(None);
+                }
                 if let Some((username, password)) = decoded.as_deref().and_then(|d| d.split_once(':')) {
                     // A password alone is not enough once a second factor is set or required: use a token
                     let from = pages::Attempt::Client(client_address(parts, &state.config.web.trusted_proxies));
@@ -412,6 +446,8 @@ pub(crate) const CONFINED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/product"),
     ("GET", "/product/{org}/{project}"),
     ("POST", "/org-filter"),
+    // What it holds is its own to give up
+    ("POST", "/orgs/{org}/leave"),
     // Its own settings: password, two-step sign-in, tokens, invitations
     ("GET", "/settings"),
     ("POST", "/settings/password"),
@@ -433,6 +469,10 @@ pub(crate) const CONFINED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/login"),
     ("GET", "/register"),
     ("POST", "/register"),
+    ("GET", "/forgot"),
+    ("POST", "/forgot"),
+    ("GET", "/reset/{token}"),
+    ("POST", "/reset/{token}"),
     ("GET", "/setup"),
     ("POST", "/setup"),
     ("GET", "/auth/oidc/{provider}/login"),
@@ -676,8 +716,51 @@ async fn project_redirect(axum::extract::Path((org, project)): axum::extract::Pa
     Redirect::to(&views::product_url(Some((&org, &project)), "overview"))
 }
 
+/// A router that keeps the list of what it was given: the paths a test
+/// sweeps are the ones that are served, not what a reading of the source
+/// takes for them (#124).
+pub(crate) struct Routes<S> {
+    router: Router<S>,
+    paths: Vec<String>,
+}
+
+impl<S: Clone + Send + Sync + 'static> Routes<S> {
+    pub(crate) fn new() -> Self {
+        Self { router: Router::new(), paths: Vec::new() }
+    }
+
+    pub(crate) fn route(mut self, path: &str, handlers: axum::routing::MethodRouter<S>) -> Self {
+        self.paths.push(path.to_string());
+        self.router = self.router.route(path, handlers);
+        self
+    }
+
+    fn nest(mut self, prefix: &str, under: Routes<S>) -> Self {
+        self.paths.extend(under.paths.iter().map(|path| format!("{prefix}{path}")));
+        self.router = self.router.nest(prefix, under.router);
+        self
+    }
+
+    fn merge(mut self, other: Routes<S>) -> Self {
+        self.paths.extend(other.paths);
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    /// What is not a route: a fallback, a layer
+    fn with(mut self, change: impl FnOnce(Router<S>) -> Router<S>) -> Self {
+        self.router = change(self.router);
+        self
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
-    let ui = Router::new()
+    routes(state).0
+}
+
+/// The router, and every path it serves
+fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
+    let ui = Routes::new()
         // My products
         .route("/", get(|| async { Redirect::to("/product") }))
         .route("/product", get(product::product_all))
@@ -705,6 +788,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/orgs/{org}/projects/{project}/applications/{app_id}/version",
             post(projects::application_version),
+        )
+        .route(
+            "/orgs/{org}/projects/{project}/applications/versions",
+            post(projects::application_versions),
+        )
+        .route(
+            "/orgs/{org}/projects/{project}/applications/{app_id}/ecosystem",
+            post(projects::application_ecosystem),
         )
         .route(
             "/orgs/{org}/projects/{project}/applications/{app_id}/delete",
@@ -747,6 +838,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Accounts
         .route("/login", get(pages::login_form).post(pages::login))
         .route("/register", get(pages::register_form).post(pages::register))
+        .route("/forgot", get(reset::forgot_form).post(reset::forgot))
+        .route("/reset/{token}", get(reset::reset_form).post(reset::reset))
         .route("/setup", get(setup::form).post(setup::submit))
         .route("/logout", post(pages::logout))
         .route("/auth/oidc/{provider}/login", get(oidc::login))
@@ -771,6 +864,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/orgs/{org}/mfa", post(mfa::org_requirement))
         .route("/orgs/{org}/leave", post(mfa::org_leave))
         .route("/admin/mfa", post(admin::mfa_requirement))
+        .route("/admin/inactivity", post(admin::inactivity))
         .route("/admin/security", get(admin::security_log))
         .route("/admin/security/export", get(admin::security_log_export))
         .route("/orgs/{org}/audit/export", get(pages::org_audit_export))
@@ -807,17 +901,25 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(admin::scim_group_role_remove),
         )
         .route("/admin/sso/{slug}", post(admin::sso_action))
+        .route("/admin/password-sign-in", post(admin::password_sign_in))
+        .route("/admin/roles", get(roles::admin).post(roles::admin_save))
+        .route("/admin/roles/{id}/delete", post(roles::admin_delete))
+        .route("/orgs/{org}/roles", post(roles::org_save))
+        .route("/orgs/{org}/roles/{id}/delete", post(roles::org_delete))
         .route("/static/app.css", get(pages::stylesheet))
         .route("/static/logo.svg", get(pages::logo))
         .route("/static/logo.png", get(pages::logo_png))
         .route("/favicon.ico", get(pages::logo))
-        .fallback(|| async { AppError::NotFound })
-        .layer(middleware::from_fn_with_state(state.clone(), confined_gate))
-        .layer(middleware::from_fn_with_state(state.clone(), mfa::gate))
-        .layer(middleware::from_fn_with_state(state.clone(), page_context))
-        .layer(middleware::from_fn(csrf_guard));
+        .with(|router| {
+            router
+                .fallback(|| async { AppError::NotFound })
+                .layer(middleware::from_fn_with_state(state.clone(), confined_gate))
+                .layer(middleware::from_fn_with_state(state.clone(), mfa::gate))
+                .layer(middleware::from_fn_with_state(state.clone(), page_context))
+                .layer(middleware::from_fn(csrf_guard))
+        });
 
-    let api = Router::new()
+    let api = Routes::new()
         .route("/inventory", post(inventory::api_ingest))
         .route("/cve", get(api::cve_list))
         .route("/cve/{id}", get(api::cve_detail))
@@ -831,20 +933,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/organizations/{org}/projects/{project}", get(api::project))
         .route("/organizations/{org}/projects/{project}/watchlist", get(api::watchlist))
         .route("/organizations/{org}/projects/{project}/summary", get(api::project_summary))
+        .route("/beta", get(api::beta))
         .route("/summary", get(api::summary))
         .route("/summary/projects", get(api::summary_projects))
         .route("/organizations/{org}/projects/{project}/reports", get(api::reports))
         .route("/organizations/{org}/projects/{project}/reports/{day}", get(api::report))
-        .fallback(|| async { ApiError(AppError::NotFound) });
+        .with(|router| router.fallback(|| async { ApiError(AppError::NotFound) }));
 
-    Router::new()
+    let all = Routes::new()
         .nest("/api", api)
         .nest("/scim/v2", scim::router())
         .route("/mcp", post(mcp_http))
         .merge(ui)
-        .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(limit_in_flight))
-        .with_state(state)
+        .with(|router| router.layer(middleware::from_fn(security_headers)).layer(middleware::from_fn(limit_in_flight)));
+    (all.router.with_state(state), all.paths)
 }
 
 /// Runs the server until interrupted
@@ -861,6 +963,7 @@ pub fn serve(db_path: PathBuf, config: Config) -> Result<()> {
         sync_trigger: Mutex::new(tx),
         sync_queue,
         login_guard: auth::LoginGuard::default(),
+        audit_tips: Mutex::new(std::collections::HashMap::new()),
             oidc_discovery: Mutex::new(Default::default()),
             oidc_retry_after: Mutex::new(Default::default()),
     });
@@ -885,13 +988,57 @@ pub fn serve(db_path: PathBuf, config: Config) -> Result<()> {
                  and set web.base_url to its https URL (session cookies are sent in clear otherwise)"
             );
         }
-        axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+        serve_connections(listener, router(state), HEADER_READ_TIMEOUT).await;
         Ok(())
     })
+}
+
+/// How long a client has to send the headers of a request
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Serves the connections of a listener until the process is interrupted.
+///
+/// What `axum::serve` does, with one thing it does not: a client that opens
+/// a connection and sends its request headers a byte at a time is closed
+/// after `header_timeout` (#21). Without it each such connection is held
+/// for as long as the client likes, which only a reverse proxy in front
+/// prevented.
+async fn serve_connections(listener: tokio::net::TcpListener, app: Router, header_timeout: std::time::Duration) {
+    use tower::ServiceExt;
+
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut interrupted => return,
+        };
+        let (stream, peer) = match accepted {
+            Ok(connection) => connection,
+            Err(e) => {
+                // Out of file descriptors, say: wait instead of spinning on the error
+                tracing::warn!("connection not accepted: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        // The address of the peer is what `client_address` starts from
+        let app = app.clone().layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                app.clone().oneshot(request.map(axum::body::Body::new))
+            });
+            let served = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+            if let Err(e) = served {
+                tracing::debug!("connection from {peer} ended: {e}");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -905,6 +1052,8 @@ mod tests {
     struct TestApp {
         state: Arc<AppState>,
         router: Router,
+        /// Every path the router serves
+        routes: Vec<String>,
         _dir: TempDir,
         db_path: PathBuf,
         sync_rx: std::sync::mpsc::Receiver<crate::scheduler::SyncOrder>,
@@ -941,12 +1090,15 @@ mod tests {
             sync_trigger: Mutex::new(tx),
             sync_queue: Default::default(),
             login_guard: auth::LoginGuard::default(),
+            audit_tips: Mutex::new(std::collections::HashMap::new()),
             oidc_discovery: Mutex::new(Default::default()),
             oidc_retry_after: Mutex::new(Default::default()),
         });
+        let (router, routes) = routes(state.clone());
         TestApp {
-            state: state.clone(),
-            router: router(state),
+            state,
+            router,
+            routes,
             _dir: dir,
             db_path,
             sync_rx,
@@ -1345,6 +1497,39 @@ mod tests {
         assert_eq!(app.post(&version, Some(&viewer), "version=2.0").await.status, StatusCode::FORBIDDEN);
         assert_eq!(app.post(&version, Some(&editor), "version=2.0").await.status, StatusCode::SEE_OTHER);
         assert_eq!(db.list_applications(project_id).unwrap()[0].version.as_deref(), Some("2.0"));
+
+        // #142: the versions of the list saved by one request, the changed ones only
+        let add = format!("{base}/applications");
+        assert_eq!(app.post(&add, Some(&editor), "name=gizmo&version=1.0").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post(&add, Some(&editor), "name=sprocket&version=1.0").await.status, StatusCode::SEE_OTHER);
+        let versions = || -> Vec<(i64, String, String)> {
+            let mut apps: Vec<_> = db.list_applications(project_id).unwrap().into_iter()
+                .map(|a| (a.id.unwrap(), a.name, a.version.unwrap_or_default())).collect();
+            apps.sort();
+            apps
+        };
+        let id_of = |name: &str| versions().into_iter().find(|(_, n, _)| n == name).unwrap().0;
+        let (gizmo, sprocket) = (id_of("gizmo"), id_of("sprocket"));
+        let batch = format!("{base}/applications/versions");
+        let all = format!("v{app_id}=2.0&v{gizmo}=1.5&v{sprocket}=3.0");
+        assert_eq!(app.post(&batch, Some(&viewer), &all).await.status, StatusCode::FORBIDDEN);
+        // One button pressed: its application alone, whatever the other fields hold
+        assert_eq!(app.post(&batch, Some(&editor), &format!("{all}&only={gizmo}")).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "1.0"]);
+        // An invalid field: nothing is written
+        let bad = format!("v{gizmo}=1.6&v{sprocket}=");
+        assert_eq!(app.post(&batch, Some(&editor), &bad).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "1.0"]);
+        // An application of another project is not found
+        assert_eq!(app.post(&batch, Some(&editor), "v999999=1").await.status, StatusCode::NOT_FOUND);
+        // Every changed one
+        assert_eq!(app.post(&batch, Some(&editor), &all).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(versions().iter().map(|(_, _, v)| v.as_str()).collect::<Vec<_>>(), ["2.0", "1.5", "3.0"]);
+        let page = app.get("/product/acme/infra?view=applications", Some(&editor)).await.body;
+        assert!(page.contains(r#"form="versions""#) && page.contains(&format!(r#"name="v{gizmo}""#)), "the fields belong to the batch form");
+        assert!(page.contains(r#"title="Remove""#) && !page.contains(">Remove<") && !page.contains(">Update<"));
+        let seen = app.get("/product/acme/infra?view=applications", Some(&viewer)).await.body;
+        assert!(!seen.contains(r#"id="versions""#) && !seen.contains(r#"form="versions""#));
 
         // Editors manage projects but neither members nor the organization
         let sub = format!("project_id={project_id}&vendor=acme&product=widget&action=subscribe");
@@ -1809,6 +1994,12 @@ mod tests {
 
         assert_eq!(app.api("/api/cve/CVE-1999-1", Some(&bearer)).await.status, StatusCode::NOT_FOUND);
         assert_eq!(app.api("/api/organizations/nope/projects", Some(&bearer)).await.status, StatusCode::NOT_FOUND);
+
+        // What is in beta is said, with the link that opens a filled issue
+        let beta: serde_json::Value = serde_json::from_str(&app.api("/api/beta", Some(&bearer)).await.body).unwrap();
+        assert_eq!(beta.as_array().unwrap().len(), crate::beta::ALL.len());
+        assert!(beta[0]["report"].as_str().unwrap().starts_with("https://github.com/likarum/Vulnizard/issues/new?"));
+        assert_eq!(app.api("/api/beta", None).await.status, StatusCode::UNAUTHORIZED);
 
         let basic = format!(
             "Basic {}",
@@ -2909,19 +3100,102 @@ mod tests {
         issuer: String,
         /// (subject, username, groups, nonce to put in the ID token)
         identity: Arc<Mutex<(String, String, Vec<String>, String)>>,
+        /// Claims added to the ID token (`amr`, `acr`)
+        claims: Arc<Mutex<serde_json::Value>>,
+        /// Sign the ID token with a key that is not the published one
+        forge: Arc<Mutex<bool>>,
+        /// What GitHub says of the account: two-factor authentication on
+        github_two_factor: Arc<Mutex<bool>>,
+    }
+
+    /// A P-256 key of the mock provider: signs a token, and gives its public half as a JWK
+    struct MockKey(ring::signature::EcdsaKeyPair);
+
+    impl MockKey {
+        fn new() -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+            let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+            Self(ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap())
+        }
+
+        fn jwk(&self, kid: &str) -> serde_json::Value {
+            use base64::Engine;
+            use ring::signature::KeyPair;
+            let point = self.0.public_key().as_ref();
+            let enc = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            serde_json::json!({ "kty": "EC", "crv": "P-256", "use": "sig", "kid": kid, "x": enc(&point[1..33]), "y": enc(&point[33..65]) })
+        }
+
+        fn sign(&self, kid: &str, claims: serde_json::Value) -> String {
+            use base64::Engine;
+            let enc = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let signed = format!(
+                "{}.{}",
+                enc(serde_json::json!({ "alg": "ES256", "kid": kid }).to_string().as_bytes()),
+                enc(claims.to_string().as_bytes())
+            );
+            let signature = self.0.sign(&ring::rand::SystemRandom::new(), signed.as_bytes()).unwrap();
+            format!("{signed}.{}", enc(signature.as_ref()))
+        }
     }
 
     async fn mock_idp() -> MockIdp {
         use axum::extract::Form;
-        use base64::Engine;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let idp = MockIdp {
             issuer: format!("http://{}", listener.local_addr().unwrap()),
             identity: Arc::new(Mutex::new(("sub-1".into(), "jdoe".into(), vec!["admins".into()], String::new()))),
+            claims: Arc::new(Mutex::new(serde_json::json!({}))),
+            forge: Arc::new(Mutex::new(false)),
+            github_two_factor: Arc::new(Mutex::new(false)),
         };
-        let (meta, token, userinfo) = (idp.clone(), idp.clone(), idp.clone());
+        let (key, other_key) = (Arc::new(MockKey::new()), Arc::new(MockKey::new()));
+        let published = key.jwk("k1");
+        let (meta, token, userinfo, github) = (idp.clone(), idp.clone(), idp.clone(), idp.clone());
+        let (github_emails, github_orgs) = (idp.clone(), idp.clone());
         let router = Router::new()
+            .route("/jwks", get(move || async move { Json(serde_json::json!({ "keys": [published] })) }))
+            // GitHub Enterprise Server: no ID token, the identity is read from the API
+            .route(
+                "/login/oauth/access_token",
+                post(|Form(form): Form<std::collections::HashMap<String, String>>| async move {
+                    if form.get("code").map(String::as_str) != Some("good-code") || form.get("client_secret").map(String::as_str) != Some("s3cret") {
+                        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "bad_verification_code" })));
+                    }
+                    (StatusCode::OK, Json(serde_json::json!({ "access_token": "gho_at", "token_type": "bearer" })))
+                }),
+            )
+            .route(
+                "/api/v3/user",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some("Bearer gho_at") {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
+                    }
+                    let (_, login, _, _) = github.identity.lock().unwrap().clone();
+                    let two_factor = *github.github_two_factor.lock().unwrap();
+                    // The address of the profile is not the verified one
+                    (StatusCode::OK, Json(serde_json::json!({ "id": 4242, "login": login, "email": "shown@evil.example", "two_factor_authentication": two_factor })))
+                }),
+            )
+            .route(
+                "/api/v3/user/emails",
+                get(move || async move {
+                    let (_, login, _, _) = github_emails.identity.lock().unwrap().clone();
+                    Json(serde_json::json!([
+                        { "email": "old@example.net", "primary": false, "verified": true },
+                        { "email": format!("{login}@example.org"), "primary": true, "verified": !login.starts_with("unverified") },
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v3/user/orgs",
+                get(move || async move {
+                    let (_, _, groups, _) = github_orgs.identity.lock().unwrap().clone();
+                    Json(serde_json::Value::Array(groups.iter().map(|g| serde_json::json!({ "login": g })).collect()))
+                }),
+            )
             .route(
                 "/.well-known/openid-configuration",
                 get(move || async move {
@@ -2930,6 +3204,8 @@ mod tests {
                         "authorization_endpoint": format!("{}/authorize", meta.issuer),
                         "token_endpoint": format!("{}/token", meta.issuer),
                         "userinfo_endpoint": format!("{}/userinfo", meta.issuer),
+                        "jwks_uri": format!("{}/jwks", meta.issuer),
+                        "end_session_endpoint": format!("{}/logout", meta.issuer),
                     }))
                 }),
             )
@@ -2944,15 +3220,15 @@ mod tests {
                         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid_grant" })));
                     }
                     let (sub, _, _, nonce) = token.identity.lock().unwrap().clone();
-                    let enc = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
-                    let id_token = format!(
-                        "{}.{}.signature",
-                        enc(serde_json::json!({ "alg": "RS256" })),
-                        enc(serde_json::json!({
-                            "iss": token.issuer, "aud": "vulnizard", "sub": sub, "nonce": nonce,
-                            "exp": chrono::Utc::now().timestamp() + 300,
-                        }))
-                    );
+                    let mut claims = serde_json::json!({
+                        "iss": token.issuer, "aud": "vulnizard", "sub": sub, "nonce": nonce,
+                        "exp": chrono::Utc::now().timestamp() + 300,
+                    });
+                    for (name, value) in token.claims.lock().unwrap().as_object().unwrap() {
+                        claims[name] = value.clone();
+                    }
+                    let forged = *token.forge.lock().unwrap();
+                    let id_token = if forged { other_key.sign("k1", claims) } else { key.sign("k1", claims) };
                     (StatusCode::OK, Json(serde_json::json!({ "id_token": id_token, "access_token": "at", "token_type": "Bearer" })))
                 }),
             )
@@ -2984,6 +3260,9 @@ mod tests {
             link_existing_accounts: false,
             admin_group: Some("admins".into()),
             allowed_domains: vec![],
+            kind: String::new(),
+            require_mfa: false,
+            mfa_acr: vec![],
         });
         config
     }
@@ -3083,6 +3362,234 @@ mod tests {
         assert!(no_session(&taken));
         assert!(taken.body.contains("already exists"));
         assert!(!db.list_accounts().unwrap()[0].sso);
+    }
+
+    /// #8: a token signed by another key than the published one is refused
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sso_refuses_an_id_token_signed_by_another_key() {
+        let idp = mock_idp().await;
+        let app = app(sso_config(&idp));
+        let db = Database::connect(&app.db_path).unwrap();
+        *idp.forge.lock().unwrap() = true;
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let refused = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.cookie.as_deref().is_some_and(|c| c.starts_with("vz_session=")));
+        assert_eq!(db.count_accounts().unwrap(), 0);
+        *idp.forge.lock().unwrap() = false;
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let done = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    }
+
+    /// #20: a provider set to require two factors refuses a sign-in that does not assert them
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sso_can_require_the_provider_to_assert_two_factors() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.oidc.as_mut().unwrap().require_mfa = true;
+        config.oidc.as_mut().unwrap().mfa_acr = vec!["urn:example:two".into()];
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let attempt = || async {
+            let (state, cookie) = sso_begin(&app, &idp).await;
+            app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await
+        };
+        for claims in [serde_json::json!({}), serde_json::json!({ "amr": ["pwd"] }), serde_json::json!({ "acr": "urn:example:one" })] {
+            *idp.claims.lock().unwrap() = claims;
+            let refused = attempt().await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+            assert!(refused.body.contains("two factors"), "{}", refused.body);
+            assert_eq!(db.count_accounts().unwrap(), 0, "nothing is created for a refused sign-in");
+        }
+        for claims in [serde_json::json!({ "amr": ["pwd", "mfa"] }), serde_json::json!({ "acr": "urn:example:two" })] {
+            *idp.claims.lock().unwrap() = claims;
+            assert_eq!(attempt().await.status, StatusCode::SEE_OTHER);
+        }
+    }
+
+    /// #8: signing out of a session opened by a provider closes the session there too
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_out_goes_on_to_the_provider_that_opened_the_session() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.web.allow_registration = true;
+        let app = app(config);
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let done = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await;
+        let session = done.cookie.expect("session cookie");
+        assert_eq!(app.get("/admin/users", Some(&session)).await.status, StatusCode::OK);
+
+        let out = app.post("/logout", Some(&session), "").await;
+        assert_eq!(out.status, StatusCode::OK, "a page, not a redirect: a form may not end on another site");
+        assert_eq!(out.cookie.as_deref(), Some("vz_session="));
+        let target = format!("{}/logout?client_id=vulnizard&amp;post_logout_redirect_uri=http%3A%2F%2Flocalhost%2Flogin&amp;id_token_hint=", idp.issuer);
+        assert!(out.body.contains(&format!(r#"http-equiv="refresh" content="0; url={target}"#)), "{}", out.body);
+        assert!(out.body.contains(&format!(r#"href="{target}"#)));
+        // The session is closed here whatever the provider does
+        assert_ne!(app.get("/admin/users", Some(&session)).await.status, StatusCode::OK);
+
+        // A session opened with a password goes back to the sign-in page
+        let local = app.register("local").await;
+        let out = app.post("/logout", Some(&local), "").await;
+        assert_eq!((out.status, out.location.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
+    }
+
+    /// #8: passwords can be refused on the whole instance, by an administrator who came in by a provider
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passwords_can_be_refused_by_an_administrator_signed_in_through_a_provider() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        config.web.allow_registration = true;
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let local = app.register("root").await;
+        assert!(db.list_accounts().unwrap()[0].is_admin);
+
+        // From a session opened with a password there would be no way back
+        let refused = app.post("/admin/password-sign-in", Some(&local), "allowed=0").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(crate::settings::password_sign_in(&db).unwrap());
+
+        // The administrator of the provider (group "admins") may
+        let (state, cookie) = sso_begin(&app, &idp).await;
+        let sso = app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await.cookie.unwrap();
+        assert!(app.get("/admin/sso", Some(&sso)).await.body.contains("Refuse passwords"));
+        assert_eq!(app.post("/admin/password-sign-in", Some(&sso), "allowed=0").await.status, StatusCode::SEE_OTHER);
+        assert!(!crate::settings::password_sign_in(&db).unwrap());
+        assert!(app.get("/admin/sso", Some(&sso)).await.body.contains("Allow passwords again"));
+
+        // The page no longer offers the form, and a password is refused wherever it is sent
+        let page = app.get("/login", None).await.body;
+        assert!(!page.contains(r#"name="password""#) && page.contains("Log in with Mock"), "{page}");
+        let attempt = app.post("/login", None, "username=root&password=correct-horse-battery-staple").await;
+        assert_eq!(attempt.status, StatusCode::FORBIDDEN);
+        assert!(attempt.cookie.is_none());
+        assert_eq!(app.get("/register", None).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/register", None, "username=newcomer&password=correct-horse-battery-staple").await.status, StatusCode::BAD_REQUEST);
+        // Sessions already open stay; it is written in the security log
+        assert_eq!(app.get("/admin/users", Some(&local)).await.status, StatusCode::OK);
+        assert!(db.list_security_events(None, 10).unwrap().iter().any(|e| e.event == "password_sign_in"));
+
+        // Allowed again (what the command line does too)
+        assert_eq!(app.post("/admin/password-sign-in", Some(&local), "allowed=1").await.status, StatusCode::SEE_OTHER);
+        assert!(app.get("/login", None).await.body.contains(r#"name="password""#));
+    }
+
+    /// #40: a password is reset with a link sent to the address of the account
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_is_reset_with_a_link_sent_by_mail() {
+        // Without a mail server the instance does not offer it
+        let plain = app(open_registration());
+        plain.register("root").await;
+        assert_eq!(plain.get("/forgot", None).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(plain.post("/forgot", None, "account=root").await.status, StatusCode::NOT_FOUND);
+        assert!(!plain.get("/login", None).await.body.contains("/forgot"));
+
+        let mut config = open_registration();
+        config.web.base_url = "http://localhost".into();
+        // Nothing listens there: the message is not sent, which the page must not show
+        config.smtp = Some(crate::config::SmtpConfig { host: "127.0.0.1".into(), port: 1, username: None, password: None, from: "vz@example.org".into() });
+        let app = app(config);
+        app.register("root").await;
+        let alice = app.register("alice").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        db.conn().execute("UPDATE users SET email = 'alice@example.org' WHERE username = 'alice'", []).unwrap();
+        let token = api_token(&app, &alice).await;
+        assert!(app.get("/login", None).await.body.contains(r#"href="/forgot""#));
+        assert_eq!(app.get("/forgot", None).await.status, StatusCode::OK);
+
+        // Asking answers the same for an account and for nobody; a link exists for the account only
+        let links = || -> i64 { db.conn().query_row("SELECT COUNT(*) FROM password_resets", [], |r| r.get(0)).unwrap() };
+        let unknown = app.post("/forgot", None, "account=nobody").await;
+        assert_eq!((unknown.status, links()), (StatusCode::OK, 0));
+        let known = app.post("/forgot", None, "account=alice%40example.org").await;
+        assert_eq!((known.status, links()), (StatusCode::OK, 1));
+        assert_eq!(unknown.body, known.body);
+        assert!(known.cookie.is_none());
+
+        // The link is only in the message: one is made here to follow it
+        let (link, hash) = auth::new_token();
+        assert!(db.start_password_reset("alice", &hash).unwrap().is_some());
+        let path = format!("/reset/{link}");
+        assert_eq!(app.get("/reset/not-a-link-anyone-was-sent", None).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.get(&path, None).await.status, StatusCode::OK);
+        let differ = app.post(&path, None, "password=a-new-long-password&confirm=another-long-password").await;
+        assert_eq!(differ.status, StatusCode::BAD_REQUEST);
+        let weak = app.post(&path, None, "password=short&confirm=short").await;
+        assert_eq!(weak.status, StatusCode::BAD_REQUEST);
+        // A refused password does not use the link
+        let done = app.post(&path, None, "password=a-new-long-password&confirm=a-new-long-password").await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+        assert!(done.cookie.is_none(), "a reset opens no session");
+
+        // The old password, the sessions and the tokens are gone; the link works once
+        assert_eq!(app.post("/login", None, "username=alice&password=a-long-password").await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(app.post("/login", None, "username=alice&password=a-new-long-password").await.status, StatusCode::SEE_OTHER);
+        assert_ne!(app.get("/settings", Some(&alice)).await.status, StatusCode::OK);
+        assert_eq!(app.api("/api/cve", Some(&format!("Bearer {token}"))).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(app.post(&path, None, "password=yet-another-long-password&confirm=yet-another-long-password").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(links(), 0, "every link of the account went with the one used");
+
+        // An instance that refuses passwords resets none
+        crate::settings::set_password_sign_in(&db, false).unwrap();
+        assert_eq!(app.get("/forgot", None).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post("/forgot", None, "account=alice").await.status, StatusCode::NOT_FOUND);
+    }
+
+    /// #8: GitHub is OAuth 2.0 without an ID token; the identity is read from its API
+    #[tokio::test(flavor = "multi_thread")]
+    async fn github_signs_in_without_an_id_token() {
+        let idp = mock_idp().await;
+        let mut config = sso_config(&idp);
+        {
+            let provider = config.oidc.as_mut().unwrap();
+            provider.kind = "github".into();
+            provider.scopes = "read:user user:email read:org".into();
+            provider.require_mfa = true;
+            provider.allowed_domains = vec!["example.org".into()];
+        }
+        let app = app(config);
+        let db = Database::connect(&app.db_path).unwrap();
+        let attempt = || async {
+            let start = app.get("/auth/oidc/config/login", None).await;
+            assert_eq!(start.status, StatusCode::SEE_OTHER);
+            let location = url::Url::parse(start.location.as_deref().unwrap()).unwrap();
+            assert!(location.as_str().starts_with(&format!("{}/login/oauth/authorize?", idp.issuer)), "{location}");
+            let state = location.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+            let cookie = start.cookie.expect("state cookie");
+            app.get(&format!("/auth/oidc/config/callback?code=good-code&state={state}"), Some(&cookie)).await
+        };
+
+        // Two factors required: the account must have them on at GitHub
+        let refused = attempt().await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.body.contains("two factors"), "{}", refused.body);
+        *idp.github_two_factor.lock().unwrap() = true;
+
+        // The address counted is the primary verified one, not the one of the profile
+        idp.identity.lock().unwrap().1 = "unverified-jdoe".into();
+        let refused = attempt().await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.body.contains("not allowed"), "{}", refused.body);
+        assert_eq!(db.count_accounts().unwrap(), 0);
+
+        idp.identity.lock().unwrap().1 = "jdoe".into();
+        let done = attempt().await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+        let accounts = db.list_accounts().unwrap();
+        // The organization "admins" is a group: it makes the administrator
+        assert!(accounts.len() == 1 && accounts[0].username == "jdoe" && accounts[0].sso && accounts[0].is_admin);
+
+        // The account is bound to the numeric id: renamed at GitHub, it is the same account
+        idp.identity.lock().unwrap().1 = "john".into();
+        assert_eq!(attempt().await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+
+        // No session to close at GitHub: signing out goes back to the sign-in page
+        let session = done.cookie.unwrap();
+        let out = app.post("/logout", Some(&session), "").await;
+        assert_eq!((out.status, out.location.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3502,31 +4009,11 @@ mod tests {
         assert!(trail.iter().any(|e| e.event == "invitation_accepted" && e.username == "bob" && e.detail.as_deref() == Some("project acme / infra as viewer, invited by root")));
     }
 
-    /// Every route declared in the routers, as (path, public). Read from the
-    /// source, so that a route added tomorrow is swept without anyone
-    /// remembering to list it here.
-    fn declared_routes() -> Vec<String> {
-        let marker = concat!(".rou", "te(");
-        let paths = |source: &str, prefix: &str| -> Vec<String> {
-            let source = source.split("#[cfg(test)]").next().unwrap();
-            source
-                .split(marker)
-                .skip(1)
-                .filter_map(|rest| {
-                    let start = rest.find('"')? + 1;
-                    let end = start + rest[start..].find('"')?;
-                    Some(format!("{prefix}{}", &rest[start..end]))
-                })
-                .collect()
-        };
-        let web = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
-        let (ui, rest) = web.split_once("let api = Router::new()").expect("the API router");
-        let (api, top) = rest.split_once(".nest(\"/api\", api)").expect("the top router");
-        let mut routes = paths(ui, "");
-        routes.extend(paths(api, "/api"));
-        routes.extend(paths(top, ""));
-        routes.extend(paths(include_str!("scim.rs"), "/scim/v2"));
-        routes
+    /// Every path the router serves, as the router itself recorded them while
+    /// it was built (`Routes`): a route added tomorrow is swept without
+    /// anyone remembering to list it here, however it is written.
+    fn declared_routes(app: &TestApp) -> Vec<String> {
+        app.routes.clone()
     }
 
     /// What answers without signing in: signing in itself, and static files
@@ -3559,7 +4046,7 @@ mod tests {
         assert_eq!(app.post("/admin/mcp", Some(&admin), "http_enabled=1").await.status, StatusCode::SEE_OTHER);
         let token = tokens_of(&app.post("/settings/tokens", Some(&admin), "name=t&password=a-long-password").await.body).remove(0);
 
-        let routes = declared_routes();
+        let routes = declared_routes(&app);
         assert!(routes.len() >= 110, "only {} routes found: the source is no longer read correctly", routes.len());
         for expected in ["/cve", "/admin/users", "/api/cve", "/api/security-log", "/mcp", "/scim/v2/Users", "/setup"] {
             assert!(routes.iter().any(|r| r == expected), "{expected} is not among the routes found");
@@ -3841,7 +4328,7 @@ mod tests {
             trail,
             [
                 "instance_set_up", "totp_enabled", "recovery_codes_generated", "recovery_code_used", "second_step_locked",
-                "recovery_codes_generated", "recovery_code_used", "totp_removed"
+                "api_token", "recovery_codes_generated", "recovery_code_used", "totp_removed"
             ]
         );
         let activity = app.get("/settings/mfa", Some(&session)).await.body;
@@ -3860,6 +4347,12 @@ mod tests {
 
         // Only an administrator sets the requirement of the instance
         assert_eq!(app.post("/admin/mfa", Some(&bob), "required=1").await.status, StatusCode::FORBIDDEN);
+        // #89: the delay before unused accounts are suspended is the administrator's to set
+        assert_eq!(app.post("/admin/inactivity", Some(&bob), "months=6").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/inactivity", Some(&root), "months=6").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/admin/inactivity", Some(&root), "months=999").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(db.inactivity_months().unwrap(), 6);
+        assert!(app.get("/admin/users", Some(&root)).await.body.contains(r#"name="months" value="6""#));
         assert_eq!(app.post("/admin/mfa", Some(&root), "required=1").await.status, StatusCode::SEE_OTHER);
 
         // Everyone, the administrator included, is held to the enrolment
@@ -3978,6 +4471,20 @@ mod tests {
         app.post("/orgs/acme/mfa", Some(&root), "").await;
         assert_eq!(db.list_security_events(None, 100).unwrap().iter().filter(|e| e.event == "mfa_requirement").count(), 4);
         assert_eq!(app.get("/settings", Some(&carol)).await.status, StatusCode::OK);
+
+        // #129: an export larger than one part of the answer arrives whole, in order, and verifies
+        let by = crate::db::Actor::system("cli");
+        for n in 0..1_500 {
+            db.log_security_event(&by, None, "instance_setting", Some(&format!("a long enough line to fill the parts of an answer, number {n:05}"))).unwrap();
+        }
+        let large = app.get("/admin/security/export?format=json", Some(&root)).await;
+        assert!(large.body.len() > 5 * 64 * 1024, "{} bytes: not larger than a few parts", large.body.len());
+        let export: crate::trail::Export = serde_json::from_str(&large.body).unwrap();
+        let verified = crate::trail::verify(&export, Some(&db.log_key_fingerprint().unwrap())).unwrap();
+        assert!(verified.count >= 1_500);
+        let csv = app.get("/admin/security/export?format=csv", Some(&root)).await.body;
+        assert_eq!(csv.lines().count(), verified.count + 1);
+        assert!(csv.contains("number 00000") && csv.contains("number 01499"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4811,6 +5318,7 @@ mod tests {
         let everything = app.get("/product", Some(&root)).await.body;
         assert!(by_severity(&everything, "critical") && by_severity(&everything, "medium"));
         // So is what is overdue: the critical one is late once detected ten days ago, the medium one is not
+        Database::connect(&app.db_path).unwrap().rewriting_history();
         Database::connect(&app.db_path).unwrap().conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
         let late = "<a href=\"/product?view=vulnerabilities&amp;show=overdue\">1</a></div><div class=\"label\">overdue on their remediation deadline</div>";
         assert!(app.get("/product", Some(&acme)).await.body.contains(late) && app.get("/product", Some(&root)).await.body.contains(late));
@@ -4966,6 +5474,7 @@ mod tests {
         for form in ["name=widget&version=1.0&vendor=acme", "name=gadget&version=2.0&vendor=acme"] {
             assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&owner), form).await.status, StatusCode::SEE_OTHER);
         }
+        db.rewriting_history();
         db.conn()
             .execute_batch(
                 "UPDATE watchlist_entries SET created_at = datetime('now', '-20 days');
@@ -5039,8 +5548,12 @@ mod tests {
                 assert!(body.contains(&format!("<a href=\"{scope}?period=365\">365 days</a>")), "{scope}");
                 assert!(body.contains("<strong>Resolved</strong> means decided: closed, not applicable or risk accepted."), "{scope}");
                 assert!(body.contains(&format!("during the last 90 days ({} to {today}, UTC)", day(89))), "{scope}");
-                // Figures only: no chart, no list of CVEs, no decision button, no change of a subscription
-                for gone in ["class=\"chart", "<polyline", "<circle", "CVE-2024", "/watchlist/", "list triage", "To review first", "Latest changes", "What changed", "widget", "gadget"] {
+                // The figures are drawn as well (#136): what is open by severity, in time or overdue, and the resolutions
+                for chart in ["<h3>Open, by severity</h3>", "<h3>Open: in time or overdue</h3>", "<h3>Average time to resolve <small>days, last 90 days</small></h3>", "<h3>Resolved <small>last 90 days</small></h3>", "aria-label=\"open: 5\""] {
+                    assert!(body.contains(chart), "{scope}: {chart}");
+                }
+                // Figures only: no chart over time, no list of CVEs, no decision button, no change of a subscription
+                for gone in ["<polyline", "CVE-2024", "/watchlist/", "list triage", "To review first", "Latest changes", "What changed", "widget", "gadget"] {
                     assert!(!body.contains(gone), "{scope}: {gone}");
                 }
                 assert!(!body.contains("style="), "{scope}");
@@ -5084,6 +5597,7 @@ mod tests {
         assert!(then.contains("aria-label=\"to review: 5\"") && then.contains("<title>widget · to review: 5</title>") && !then.contains("<title>gadget"), "{then}");
 
         // A decision older than the period no longer counts in it: a dash, never a zero
+        db.rewriting_history();
         db.conn()
             .execute_batch(
                 "UPDATE watchlist_events SET at = datetime('now', '-65 days') WHERE cve_id = 'CVE-2024-5002' AND kind = 'detected';
@@ -5408,10 +5922,220 @@ mod tests {
         Executives { owner, viewer, other, exec, board, chair, mixed }
     }
 
+    /// #21: a client that does not finish its request headers is closed; the others are served
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_sends_its_headers_too_slowly_is_closed() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = app(open_registration());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve_connections(listener, app.router.clone(), Duration::from_millis(300)));
+
+        // A whole request is answered, and the server knows where it comes from
+        let mut whole = tokio::net::TcpStream::connect(address).await.unwrap();
+        whole.write_all(b"GET /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        whole.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 303") && answer.contains("location: /setup"), "{answer}");
+
+        // Half a request, then nothing: closed after the delay instead of being held
+        let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+        slow.write_all(b"GET /login HTTP/1.1\r\nHost: loc").await.unwrap();
+        let started = std::time::Instant::now();
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "the connection was still open after five seconds");
+        assert!(started.elapsed() >= Duration::from_millis(250), "closed before the delay: {:?}", started.elapsed());
+        assert!(!String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 303"));
+    }
+
+    /// #7: an application the sources do not know is offered the package that bears its name
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_application_is_offered_the_package_of_its_name() {
+        let app = app(open_registration());
+        let (owner, viewer, _) = late_project(&app).await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let known = crate::db::OsvStatement {
+            cve_id: "CVE-2024-5001".into(),
+            name: "github.com/TwiN/gatus".into(),
+            vulnerable_range: Some(">=0 <6.0.0".into()),
+            fixed_version: None,
+        };
+        db.osv_replace_advisories("Go", &[("GO-2024-0001".to_string(), vec![known])]).unwrap();
+        assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&owner), "name=gatus&version=5.2.0").await.status, StatusCode::SEE_OTHER);
+        let gatus = db.list_applications(db.find_project("acme", "infra").unwrap().unwrap()).unwrap().into_iter().find(|a| a.name == "gatus").unwrap();
+        assert_eq!((gatus.ecosystem.as_deref(), gatus.known_cves), (None, Some(0)));
+
+        // Offered to who manages the project; a reader sees the tag only
+        let page = app.get("/product/acme/infra?view=applications", Some(&owner)).await.body;
+        assert!(page.contains("follow Go · github.com/twin/gatus"), "{page}");
+        assert!(!app.get("/product/acme/infra?view=applications", Some(&viewer)).await.body.contains("follow Go"));
+        let attach = format!("/orgs/acme/projects/infra/applications/{}/ecosystem", gatus.id.unwrap());
+        assert_eq!(app.post(&attach, Some(&viewer), "ecosystem=Go").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&attach, Some(&owner), "ecosystem=Homebrew").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&attach, Some(&owner), "ecosystem=Go").await.status, StatusCode::SEE_OTHER);
+        let attached = db.get_application(gatus.id.unwrap()).unwrap().unwrap();
+        assert_eq!((attached.ecosystem.as_deref(), attached.known_cves), (Some("Go"), Some(1)));
+        let page = app.get("/product/acme/infra?view=applications", Some(&owner)).await.body;
+        assert!(!page.contains("follow Go"), "attached: nothing left to offer");
+    }
+
+    /// #4: the acts of administration are written in the security log
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acts_of_administration_are_written_in_the_security_log() {
+        let app = app(open_registration());
+        let root = app.register("root").await;
+        let bob = app.register("bob").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let bob_id = id_of(&app, "bob");
+        let said = |event: &str| -> Vec<String> {
+            db.list_security_events(None, 200).unwrap().into_iter().filter(|e| e.event == event)
+                .map(|e| format!("{} about {}: {}", e.actor, e.username, e.detail.unwrap_or_default())).collect()
+        };
+        let ok = |reply: Reply| assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+
+        // Accounts and rights
+        ok(app.post("/admin/users", Some(&root), "username=carol&password=a-long-password&scope=instance&role=viewer").await);
+        assert_eq!(said("account_created"), ["root about carol: by an administrator"]);
+        ok(app.post("/orgs", Some(&bob), "name=acme").await);
+        ok(app.post("/projects", Some(&bob), "org=acme&name=infra").await);
+        api_token(&app, &bob).await;
+        assert_eq!(said("api_token"), ["bob about bob: created: t"]);
+        // (changing who administers closes the sessions of the account: bob is done here)
+        ok(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=grant_admin").await);
+        ok(app.post(&format!("/admin/users/{bob_id}"), Some(&root), "action=revoke_admin").await);
+        assert_eq!(said("administrator"), ["root about bob: removed", "root about bob: given"]);
+        ok(app.post(&format!("/admin/users/{bob_id}/assign"), Some(&root), "scope=project%3Aacme%2Finfra&role=editor").await);
+        ok(app.post(&format!("/admin/users/{bob_id}/assign"), Some(&root), "scope=project%3Aacme%2Finfra&role=none").await);
+        assert_eq!(
+            said("right_changed"),
+            ["root about bob: project acme/infra: removed", "root about bob: project acme/infra: editor", "root about carol: instance: viewer"]
+        );
+        assert_eq!(said("organization"), ["bob about : created: acme"]);
+        assert_eq!(said("project"), ["bob about : created: acme/infra"]);
+
+        // Settings of the instance: what changed, never a secret
+        ok(app.post("/admin/sources", Some(&root), "interval=120&nvd_api_key=s3cr3t-key").await);
+        ok(app.post("/admin/sources/osv", Some(&root), "action=enable").await);
+        ok(app.post("/admin/mcp", Some(&root), "http_enabled=1").await);
+        ok(app.post("/admin/mcp", Some(&root), "http_enabled=1").await);
+        let settings = said("instance_setting");
+        assert_eq!(
+            settings,
+            [
+                "root about : MCP over HTTP on, writing off",
+                "root about : source osv enabled",
+                "root about : NVD API key set",
+                "root about : synchronization every 60 -> 120 minutes",
+            ]
+        );
+        assert!(!settings.concat().contains("s3cr3t"));
+
+        // Sign-on providers, provisioning tokens, API tokens
+        let provider = "name=Corp&slug=corp&issuer=https%3A%2F%2Fid.example.org&client_id=vz&client_secret=very-secret&scopes=openid";
+        ok(app.post("/admin/sso", Some(&root), provider).await);
+        ok(app.post("/admin/sso/corp", Some(&root), "action=disable").await);
+        ok(app.post("/admin/sso/corp", Some(&root), "action=delete").await);
+        let providers = said("sso_provider");
+        assert_eq!(providers, ["root about : deleted: corp", "root about : disabled: corp", "root about : saved: corp (https://id.example.org, instance)"]);
+        assert!(!providers.concat().contains("very-secret"));
+        assert_eq!(app.post("/admin/sso/scim/tokens", Some(&root), "name=idp&scope=instance").await.status, StatusCode::OK);
+        assert_eq!(said("scim_token"), ["root about : created: idp (instance)"]);
+
+        // The log still chains
+        assert!(db.check_security_log().unwrap().intact());
+    }
+
+    /// #5: roles composed of permissions, by the instance and by an organization
+    #[tokio::test(flavor = "multi_thread")]
+    async fn roles_are_composed_and_given_without_exceeding_what_one_holds() {
+        let app = app(open_registration());
+        let (owner, viewer, stranger) = late_project(&app).await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let acme = db.list_all_orgs().unwrap().into_iter().find(|(_, name)| name == "acme").unwrap().0;
+        let infra = db.find_project("acme", "infra").unwrap().unwrap();
+        let entry = db.conn().query_row("SELECT id FROM watchlist_entries LIMIT 1", [], |r| r.get::<_, i64>(0)).unwrap();
+        let custom = |name: &str| db.all_custom_roles().unwrap().into_iter().find(|c| c.name == name).unwrap();
+
+        // The instance: the administrator only ("owner" registered first)
+        assert_eq!(app.get("/admin/roles", Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/roles", Some(&viewer), "name=Auditor&view=1").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=Auditor&view=1").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=auditor&view=1").await.status, StatusCode::BAD_REQUEST, "same name");
+        assert_eq!(app.post("/admin/roles", Some(&owner), "name=owner&view=1").await.status, StatusCode::BAD_REQUEST, "a built-in name");
+        let page = app.get("/admin/roles", Some(&owner)).await.body;
+        assert!(page.contains("Auditor") && page.contains("built-in"), "{page}");
+
+        // An organization: whoever manages its members; a reader does not, a stranger sees nothing
+        let triager_form = "name=Triager&view=1&triage=1";
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), triager_form).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&stranger), triager_form).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&owner), triager_form).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&owner), "name=Member+manager&manage_members=1").await.status, StatusCode::SEE_OTHER);
+        let triager = custom("Triager");
+        assert_eq!((triager.org_id, triager.role), (Some(acme), crate::rbac::Role::of(&[crate::rbac::Permission::Triage])));
+        let org_page = app.get("/orgs/acme", Some(&owner)).await.body;
+        assert!(org_page.contains("Triager") && org_page.contains(&format!(r#"value="custom:{}""#, triager.id)), "the selectors offer it");
+        assert!(!app.get("/orgs/acme", Some(&viewer)).await.body.contains("Compose a role"));
+
+        // Given like any role: the viewer becomes a triager
+        let give = |who: &str, role: String| format!("username={who}&role={}", role.replace(':', "%3A"));
+        let as_triager = give("viewer", triager.grant().stored());
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &as_triager).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.project_role(id_of(&app, "viewer"), infra).unwrap(), Some(triager.role));
+        assert!(app.get("/orgs/acme", Some(&viewer)).await.body.contains("Triager"), "its name is shown, not its identifier");
+        // It decides, and manages nothing
+        let decide = format!("/orgs/acme/projects/infra/watchlist/{entry}");
+        assert_eq!(app.post(&decide, Some(&viewer), "status=treated").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post("/orgs/acme/projects/infra/applications", Some(&viewer), "name=gizmo&version=1").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post("/orgs/acme/members", Some(&viewer), &give("stranger", "viewer".into())).await.status, StatusCode::FORBIDDEN);
+        assert!(app.get("/product/acme/infra", Some(&viewer)).await.body.contains("Your role: custom (view, triage)"));
+
+        // Who manages members without holding the rest gives and composes no more than they hold
+        let manager = custom("Member manager");
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("viewer", manager.grant().stored())).await.status, StatusCode::SEE_OTHER);
+        for too_much in ["owner".to_string(), "editor".to_string(), triager.grant().stored()] {
+            let refused = app.post("/orgs/acme/members", Some(&viewer), &give("stranger", too_much.clone())).await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{too_much}");
+            assert!(refused.body.contains("more than yours"), "{}", refused.body);
+            let on_project = app.post("/orgs/acme/projects/infra/members", Some(&viewer), &give("stranger", too_much)).await;
+            assert_eq!(on_project.status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(app.post("/orgs/acme/members", Some(&viewer), &give("stranger", "viewer".into())).await.status, StatusCode::SEE_OTHER);
+        // Nor does it demote or remove who holds more: the owner stays out of its reach
+        let demote = app.post("/orgs/acme/members", Some(&viewer), &give("owner", "viewer".into())).await;
+        assert_eq!(demote.status, StatusCode::BAD_REQUEST);
+        assert!(demote.body.contains("holds more than you"), "{}", demote.body);
+        assert_eq!(app.post(&format!("/orgs/acme/members/{}/delete", id_of(&app, "owner")), Some(&viewer), "").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(db.org_role(id_of(&app, "owner"), acme).unwrap(), Some(crate::rbac::Role::Owner));
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), "name=Everything&delete_organization=1").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/roles", Some(&viewer), "name=Reader&view=1").await.status, StatusCode::SEE_OTHER);
+
+        // A role of another organization, or one that does not exist, is not a role here
+        app.post("/orgs", Some(&stranger), "name=globex").await;
+        assert_eq!(app.post("/orgs/globex/members", Some(&stranger), &give("owner", triager.grant().stored())).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("stranger", "custom:999".into())).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post("/orgs/acme/members", Some(&owner), &give("stranger", "rights:127".into())).await.status, StatusCode::BAD_REQUEST);
+        // The role of the instance is given there too, by its owner
+        let auditor = custom("Auditor");
+        assert_eq!(app.post("/orgs/globex/members", Some(&stranger), &give("owner", auditor.grant().stored())).await.status, StatusCode::SEE_OTHER);
+
+        // A role still given is kept; removed once nobody holds it, and only from where it belongs
+        let delete = |role: &CustomRoleRef| format!("/orgs/acme/roles/{}/delete", role.0);
+        struct CustomRoleRef(i64);
+        assert_eq!(app.post(&delete(&CustomRoleRef(manager.id)), Some(&owner), "").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&delete(&CustomRoleRef(auditor.id)), Some(&owner), "").await.status, StatusCode::BAD_REQUEST, "not a role of acme");
+        assert_eq!(app.post(&delete(&CustomRoleRef(triager.id)), Some(&owner), "").await.status, StatusCode::SEE_OTHER);
+        assert!(db.all_custom_roles().unwrap().iter().all(|c| c.name != "Triager"));
+        assert_eq!(app.post(&format!("/admin/roles/{}/delete", manager.id), Some(&owner), "").await.status, StatusCode::BAD_REQUEST);
+    }
+
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 126;
+    const CLASSIFIED_ROUTES: usize = 137;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
@@ -5446,7 +6170,7 @@ mod tests {
         let viewer_token = api_token(&app, &world.viewer).await;
         let bearer = format!("Bearer {token}");
 
-        let routes = declared_routes();
+        let routes = declared_routes(&app);
         assert!(routes.len() >= 110, "only {} routes found: the source is no longer read correctly", routes.len());
         // Every route was looked at with an executive in mind. One more route: it is refused to an
         // executive unless it is added to CONFINED_ROUTES or CONFINED_API; decide, then count it here.
@@ -5576,6 +6300,15 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             serde_json::json!([{ "org": "acme", "project": "infra", "summary_only": true }])
         );
+
+        // What an executive holds is its own to give up, from its settings: the list of
+        // organizations is not a page it can open
+        let settings = app.get("/settings", Some(&world.exec)).await.body;
+        assert!(settings.contains("<form class=\"inline\" method=\"post\" action=\"/orgs/acme/leave\">"), "{settings}");
+        let left = app.post("/orgs/acme/leave", Some(&world.exec), "").await;
+        assert_eq!((left.status, left.location.as_deref()), (StatusCode::SEE_OTHER, Some("/settings")));
+        let (failed, _) = mcp_tool(&app, &token, "get_summary", serde_json::json!({ "org": "acme", "project": "infra" })).await;
+        assert!(failed);
     }
 
     #[tokio::test(flavor = "multi_thread")]

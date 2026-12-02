@@ -149,12 +149,18 @@ fn summary_period(days: Option<&str>) -> Result<i64, AppError> {
     }
 }
 
+/// The features not tried against the real thing (`crate::beta`), each with
+/// the link that opens a filled issue
+pub async fn beta(ApiUser(_): ApiUser) -> ApiResult {
+    Ok(Json(crate::beta::list()))
+}
+
 /// The projects the caller may ask the figures of: every project it holds a
 /// role on, executive included. Names and role only.
 pub async fn summary_projects(State(st): St, ApiUser(user): ApiUser) -> ApiResult {
     blocking(|| {
         let held = st.db()?.held_projects(user.id)?;
-        Ok(Json(json!(held.iter().map(|p| json!({ "org": p.org, "project": p.name, "role": p.role })).collect::<Vec<_>>())))
+        Ok(Json(json!(held.iter().map(|p| json!({ "org": p.org, "project": p.name, "role": crate::db::role_label(&Default::default(), &p.role) })).collect::<Vec<_>>())))
     })
 }
 
@@ -211,18 +217,19 @@ pub async fn report(
 }
 
 /// Signed export of the security log (instance administrators)
-pub async fn security_log(State(st): St, ApiUser(user): ApiUser) -> ApiResult {
+pub async fn security_log(State(st): St, ApiUser(user): ApiUser) -> Result<axum::response::Response, ApiError> {
     if !user.is_admin {
         return Err(AppError::Forbidden.into());
     }
-    blocking(|| Ok(Json(json!(st.db()?.export_security_log()?))))
+    Ok(super::admin::export_response(&st, super::admin::ExportOf::Security, crate::trail::ExportFormat::Json, None))
 }
 
 /// Signed export of the audit of decisions of an organization
-pub async fn audit_log(State(st): St, ApiUser(user): ApiUser, Path(org): Path<String>) -> ApiResult {
+pub async fn audit_log(State(st): St, ApiUser(user): ApiUser, Path(org): Path<String>) -> Result<axum::response::Response, ApiError> {
     blocking(|| {
         let db = st.db()?;
         let org = super::pages::load_org(&db, &user, &org)?;
-        Ok(Json(json!(db.export_audit_log(org.id, &org.name)?)))
+        let what = super::admin::ExportOf::Audit { org_id: org.id, org_name: org.name.clone() };
+        Ok(super::admin::export_response(&st, what, crate::trail::ExportFormat::Json, None))
     })
 }

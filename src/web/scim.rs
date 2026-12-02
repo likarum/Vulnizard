@@ -15,7 +15,7 @@ use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -897,8 +897,8 @@ async fn schema_get(State(st): St, ScimAuth(_): ScimAuth, Path(id): Path<String>
         .ok_or_else(ScimError::not_found)
 }
 
-pub fn router() -> Router<Arc<AppState>> {
-    Router::new()
+pub fn router() -> super::Routes<Arc<AppState>> {
+    super::Routes::new()
         .route("/ServiceProviderConfig", get(service_provider_config))
         .route("/ResourceTypes", get(resource_types_list))
         .route("/ResourceTypes/{name}", get(resource_type_get))
@@ -908,7 +908,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/Users/{id}", get(user_get).put(user_replace).patch(user_patch).delete(user_delete))
         .route("/Groups", get(groups_list).post(groups_create))
         .route("/Groups/{id}", get(group_get).put(group_replace).patch(group_patch).delete(group_delete))
-        .fallback(|| async { ScimError::not_found() })
+        .with(|router| router.fallback(|| async { ScimError::not_found() }))
 }
 
 #[cfg(test)]

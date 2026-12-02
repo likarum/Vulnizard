@@ -36,7 +36,8 @@ configuration file and apply without restart.
   for the rights at once), disable/enable, reset passwords, act on several users at a time. A disabled
   account loses its sessions, API tokens and logins at once; the last enabled administrator cannot be removed.
 - **Rights exist at three levels** — the whole instance, an organization (all its projects) or a single
-  project — with the same four roles; the highest one applies:
+  project — with the same four built-in roles, and those you compose (below). What an account
+  holds through several roles adds up:
 
   | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory | Manage members, delete |
   |---|---|---|---|---|---|
@@ -55,7 +56,25 @@ configuration file and apply without restart.
   forms through an invitation, the default role of a sign-on provider, the role of a provisioned
   group), by who may give viewer there.
 
-  - An account **whose every role is executive** is confined to the Overview: it also loses the
+  **Composed roles.** A role is a set of permissions: the figures (every role has them), read,
+  decide on CVEs, manage projects and applications, delete a project, manage members, delete the
+  organization. Besides the four built-in sets, an administrator composes roles for the whole
+  instance in *Admin → Roles*, and whoever manages the members of an organization composes roles
+  for that organization and its projects on its page — a role that decides without managing, one
+  that manages members and nothing else, and so on. A composed role is given wherever a built-in
+  one is: in the member forms and their invitations, in *Admin → Users*, to a provisioned group,
+  as the default role of a sign-on provider.
+  - A role of an organization gives nothing outside of it; giving it elsewhere is refused.
+  - **Nobody composes or gives more than they hold**, and nobody changes or removes the role of
+    someone who holds more: managing members is not a way above one's own role. Administrators of
+    the instance are not held to this.
+  - Changing a composed role changes at once what its holders may do. A role still given cannot
+    be removed: give another one first. Both are written in the security log.
+  - An organization keeps at least one member with the built-in role *owner*.
+  - Where a page shows what you hold and it is none of the built-in roles, it says what it adds
+    up to: `custom (view, triage)`. The API answers the same text in `role`.
+
+  - An account **whose every role is executive** — or, composed, only sees the figures — is confined to the Overview: it also loses the
     *CVE database* (CVEs, vendors, weaknesses), cannot create an organization or a project, and
     keeps its own *Settings* (password, two-step sign-in, API tokens, invitations) and signing out.
     The header still says when the database was last synchronized. An administrator is never
@@ -107,6 +126,24 @@ configuration file and apply without restart.
     given at the first sign-in. Accounts coming from a scoped provider can only hold rights inside that
     scope and can never be administrators.
   - A provider can also be declared in the configuration file (`[oidc]`, see `config.example.toml`).
+  - **The signature of the ID token is checked** against the keys the provider publishes
+    (`jwks_uri`), on top of its issuer, audience, expiry and nonce. A provider that publishes no keys
+    is still accepted, for what its token endpoint answers over TLS, and the log says so.
+  - **Signing out** of a session opened by a provider goes on to the provider, when it publishes
+    where a session is closed (`end_session_endpoint`); the session is closed here in any case.
+  - **GitHub** (and GitHub Enterprise Server) is not OpenID Connect: add it with the kind *GitHub*.
+    The identity is read from its API: the account is bound to the numeric id (a renamed login stays
+    the same account), the address is the primary verified one, and the organizations the token may
+    list are its groups (scope `read:org`). `github.com` is a public provider: allowed email domains
+    are required to create accounts.
+  - **Two factors asserted by the provider** (optional, per provider): a sign-in is refused unless
+    the ID token carries `"mfa"` in `amr`, or an `acr` listed for the provider; with GitHub, unless the
+    account has two-factor authentication on. Off by default: many providers say nothing.
+  - **Refusing passwords**: in *Admin → Single sign-on*, an administrator signed in through a
+    provider of the instance can refuse the sign-in with a password on the whole instance. The
+    sign-in page then only shows the providers and the passkey, nobody registers with a password, and
+    the API takes tokens only. Sessions already open stay. `vulnizard user password-sign-in on`, on the
+    server, allows passwords again when the provider is lost.
 
 - **SCIM 2.0** (`<web.base_url>/scim/v2`): your identity provider creates, updates and deactivates
   accounts and groups (Users, Groups, PATCH, filters, pagination). Tokens are created in
@@ -134,6 +171,23 @@ under its own name:
 | Suspend, resume | The account can no longer sign in, and its sessions and tokens stop working. Nothing of it is deleted: accounts are never deleted. | `vulnizard user suspend <name>`, `resume` |
 
 After a compromise, "reset everything" is the one that puts out whoever held the account.
+
+**Password reset by e-mail.** With a mail server in the configuration file (`[smtp]`) and
+`web.base_url` set, the sign-in page offers *Forgot your password?*. The link goes to the address
+of the account, works once and for 30 minutes, and is kept as a hash. Asking answers the same
+whether an account matches or not, and one account is sent at most three links an hour. Using the
+link replaces the password, closes the sessions and revokes the API tokens of the account, and is
+written in the security log; it opens no session, so a second factor is still asked at the next
+sign-in. Nothing is sent to an account without an address, to a suspended account, to an account
+of a sign-on provider, or when the address is shared by several accounts: an administrator resets
+those (*Admin → Users*, or `vulnizard user passwd <name>`).
+
+**Unused accounts.** *Admin → Users* sets a number of months after which an account that was not
+used is suspended (0, the default: never). Used means a sign-in, a session still open, an API
+token used through the API or the MCP, or a change of the account by an administrator. Accounts of
+a sign-on provider or of provisioning are left to it, and the last administrator able to sign in is
+never suspended. The suspension removes the API tokens of the account and is written in the
+security log; resuming the account gives it the whole delay again. The review runs every hour.
 
 Behind a reverse proxy with HTTPS, set `web.secure_cookies = true` and
 `web.base_url`; the proxy must forward the original `Host` header.
@@ -174,7 +228,11 @@ Accounts that sign in with a password can add a second step (*Settings → Two-s
   own** from the login page, without username or password: it requires the device and its PIN or
   biometrics, so it counts for both steps. Old security keys that cannot store accounts only serve
   as second step;
-- ten single-use **recovery codes**, given with the first factor and renewable.
+- ten single-use **recovery codes**, given with the first factor and renewable. They are stored
+  under a hash keyed with the key of the instance.
+
+Setting up an authenticator app asks for the password, and the key shown waits ten minutes for
+its first code: after that the setup starts again.
 
 It can be **required**:
 
@@ -189,12 +247,19 @@ It can be **required**:
 - Passkeys are bound to the host of `web.base_url`: browsers only allow them over HTTPS (or on
   `localhost`), never on a bare IP address. Otherwise only the authenticator app is offered.
 - Accounts that only sign in through SSO are not concerned: their second step belongs to the
-  identity provider.
+  identity provider. A provider can be set to refuse a sign-in it does not say was made with two
+  factors (see single sign-on above).
 - API tokens are not asked for a second step, but creating one asks for the password again.
   Signing in to the API with a password (HTTP Basic) is refused once a second factor is set or
   required by the instance.
 - Wrong passwords are counted per client address: someone failing on purpose locks themselves
   out, not the account's owner. Behind a reverse proxy, make it send `X-Forwarded-For`.
+  An account also stops accepting passwords after 100 wrong ones in ten minutes, whatever the
+  addresses they come from, until those ten minutes are over: this stops a guess spread over
+  many addresses. A browser that
+  already signed in to the account still gets in; a client that never did (the API with a
+  password, a new browser) waits. This is a choice: the lock is short, and the alternative
+  leaves spread guessing unbounded.
 - Lost device and no recovery code: an administrator removes the authenticator or the passkeys
   from the page of the account, or `vulnizard user remove-authenticator <username>` /
   `remove-passkeys` on the server (`reset-mfa` removes both, closes the sessions and revokes the
@@ -203,6 +268,14 @@ It can be **required**:
   removed, recovery codes generated or used, lock after too many wrong answers, reset, change of
   the requirement. Invitations are recorded there too: sent, accepted, declined, cancelled.
   Entries cannot be changed or removed.
+- The same log holds the **acts of administration**: accounts created (in the interface and on
+  the server), the administrator right given or removed, roles given, changed or removed at the
+  instance, on an organization or on a project, roles composed or removed, organizations and
+  projects created or deleted, sign-on providers saved, disabled or deleted, provisioning tokens
+  and the roles of provisioned groups, API tokens created or removed, password resets, accounts
+  suspended for not being used, and the settings of the instance (sources, synchronization
+  interval, NVD key set or removed, MCP, limits, deadlines, passwords refused). An entry says who
+  did it, about whom, and what changed; a key, a secret or a token is never written there.
 
 ## Logs that show tampering
 

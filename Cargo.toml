@@ -1,6 +1,6 @@
 [package]
 name = "vulnizard"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 default-run = "vulnizard"
 description = "Lightweight Vulnerability Intelligence Platform"
@@ -11,7 +11,7 @@ license = "MIT"
 tokio = { version = "1", features = ["full"] }
 
 # Database
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "gzip", "blocking"] }
@@ -36,7 +36,7 @@ anyhow = "1"
 flate2 = "1"
 csv = "1"
 regex = "1"
-zip = "2"
+zip = "9"
 indicatif = "0.17"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json", "matched-path"] }
 maud = { version = "0.27.0", features = ["axum"] }
@@ -50,7 +50,7 @@ percent-encoding = "2.3.2"
 rpassword = "7.5.5"
 url = "2.5.8"
 tar = "0.4.46"
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 glob = "0.3.4"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 hmac = "0.12"
@@ -58,6 +58,11 @@ sha1 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 chacha20poly1305 = "0.10"
+ring = "0.17"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

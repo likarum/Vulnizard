@@ -365,7 +365,7 @@ pub async fn tag_add(
             return Err(AppError::Bad("Tags may only contain letters, digits, '-', '_' and '.'".into()));
         }
         db.get_cve(&id)?.ok_or(AppError::NotFound)?;
-        db.add_tag(user.id, &id, &tag)?;
+        db.add_tag(user.id, &id, &tag).map_err(AppError::bad)?;
         Ok(redirect(format!("/cve/{}", enc(&id))))
     })
 }
@@ -790,6 +790,22 @@ pub(super) fn start_session_for(st: &AppState, db: &Database, user_id: i64, ttl_
         .into_response())
 }
 
+/// A session opened through a sign-on provider: it remembers which, to be
+/// closed there too at sign-out
+pub(super) fn start_session_from(
+    st: &AppState,
+    db: &Database,
+    user_id: i64,
+    ttl_secs: i64,
+    provider: &str,
+    id_token: Option<&str>,
+) -> ActionResult {
+    let (token, hash) = auth::new_token();
+    db.create_session(user_id, &hash, ttl_secs)?;
+    db.set_session_provider(&hash, provider, id_token)?;
+    Ok(([(header::SET_COOKIE, session_cookie(st, &token, ttl_secs))], Redirect::to("/")).into_response())
+}
+
 /// Self-registration is opt-in (`web.allow_registration`); otherwise accounts
 /// are created with `vulnizard user create`.
 fn registration_open(st: &AppState) -> bool {
@@ -804,13 +820,32 @@ pub(super) fn auth_page(
     sso: &[(String, String)],
     passkeys: bool,
 ) -> Markup {
+    auth_page_with(title, error, register, show_register_link, sso, passkeys, true, false)
+}
+
+/// The sign-in page. Without `password`, the instance refuses passwords: the
+/// form is not shown, only the providers and the passkey.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn auth_page_with(
+    title: &str,
+    error: Option<&str>,
+    register: bool,
+    show_register_link: bool,
+    sso: &[(String, String)],
+    passkeys: bool,
+    password: bool,
+    forgot: bool,
+) -> Markup {
     page(
         title,
         None,
         html! {
             h1 { (title) }
             @if let Some(e) = error { p.error { (e) } }
-            form.stack.card method="post" action=(if register { "/register" } else { "/login" }) {
+            @if !password {
+                p.muted { "This instance does not sign in with a password." }
+            }
+            @if password { form.stack.card method="post" action=(if register { "/register" } else { "/login" }) {
                 label { "Username" input type="text" name="username" required autofocus autocomplete="username"; }
                 @if register {
                     label { "Email (optional)" input type="email" name="email" autocomplete="email"; }
@@ -824,7 +859,7 @@ pub(super) fn auth_page(
                     p.muted { (auth::PASSWORD_RULES) }
                 }
                 button type="submit" { (title) }
-            }
+            } }
             @if !register {
                 @if passkeys {
                     form.stack id="passkey-signin" {
@@ -836,6 +871,9 @@ pub(super) fn auth_page(
                 @for (slug, name) in sso {
                     p { a.button href={ "/auth/oidc/" (enc(slug)) "/login" } { "Log in with " (name) } }
                 }
+            }
+            @if !register && password && forgot {
+                p { a href="/forgot" { "Forgot your password?" } }
             }
             @if !register && show_register_link {
                 p { "No account yet? " a href="/register" { "Register" } }
@@ -875,7 +913,11 @@ pub async fn login_form(State(st): St) -> ActionResult {
         if sso.is_empty() && st.db()?.setup_is_open()? {
             return Ok(Redirect::to("/setup").into_response());
         }
-        Ok(auth_page("Log in", None, false, registration_open(&st), &sso, super::mfa::passkeys_available(&st)).into_response())
+        let db = st.db()?;
+        let password = crate::settings::password_sign_in(&db)?;
+        let forgot = super::reset::available(&st, &db)?;
+        Ok(auth_page_with("Log in", None, false, password && registration_open(&st), &sso, super::mfa::passkeys_available(&st), password, forgot)
+            .into_response())
     })
 }
 
@@ -893,6 +935,22 @@ pub async fn login(
 ) -> ActionResult {
     blocking(|| {
         let db = st.db()?;
+        if !crate::settings::password_sign_in(&db)? {
+            return Ok((
+                axum::http::StatusCode::FORBIDDEN,
+                auth_page_with(
+                    "Log in",
+                    Some("Sign-in with a password is disabled on this instance."),
+                    false,
+                    false,
+                    &super::oidc::login_buttons(&st),
+                    super::mfa::passkeys_available(&st),
+                    false,
+                    false,
+                ),
+            )
+                .into_response());
+        }
         let username = form.username.trim();
         let from = match known_device(&db, &headers, username) {
             Some(mark) => Attempt::KnownDevice(mark),
@@ -908,7 +966,16 @@ pub async fn login(
             }
             None => Ok((
                 axum::http::StatusCode::UNAUTHORIZED,
-                auth_page("Log in", Some("Invalid username or password."), false, false, &super::oidc::login_buttons(&st), super::mfa::passkeys_available(&st)),
+                auth_page_with(
+                    "Log in",
+                    Some("Invalid username or password."),
+                    false,
+                    false,
+                    &super::oidc::login_buttons(&st),
+                    super::mfa::passkeys_available(&st),
+                    true,
+                    super::reset::available(&st, &db)?,
+                ),
             )
                 .into_response()),
         }
@@ -920,7 +987,7 @@ pub async fn register_form(State(st): St) -> ActionResult {
         if st.db()?.setup_is_open()? {
             return Ok(Redirect::to("/setup").into_response());
         }
-        if !registration_open(&st) {
+        if !registration_open(&st) || !crate::settings::password_sign_in(&st.db()?)? {
             return Err(AppError::Bad("Registration is disabled on this instance.".into()));
         }
         Ok(auth_page("Register", None, true, false, &[], false).into_response())
@@ -938,7 +1005,8 @@ pub struct RegisterForm {
 pub async fn register(State(st): St, Form(form): Form<RegisterForm>) -> ActionResult {
     blocking(|| {
         let db = st.db()?;
-        if !registration_open(&st) {
+        // An account registered here has a password and nothing else to sign in with
+        if !registration_open(&st) || !crate::settings::password_sign_in(&db)? {
             return Err(AppError::Bad("Registration is disabled on this instance.".into()));
         }
         // The first account is the administrator: it is not left to whoever registers
@@ -976,16 +1044,37 @@ pub async fn register(State(st): St, Form(form): Form<RegisterForm>) -> ActionRe
 }
 
 pub async fn logout(State(st): St, parts: axum::http::request::Parts) -> ActionResult {
-    blocking(|| {
-        if let Some(token) = super::session_token(&parts) {
-            st.db()?.delete_session(&auth::hash_token(&token))?;
-        }
-        Ok((
-            [(header::SET_COOKIE, session_cookie(&st, "", 0))],
-            Redirect::to("/login"),
-        )
-            .into_response())
-    })
+    // The session is closed here first, whatever its provider answers later
+    let opened_by = blocking(|| -> Result<Option<(String, Option<String>)>, AppError> {
+        let Some(token) = super::session_token(&parts) else { return Ok(None) };
+        let db = st.db()?;
+        let hash = auth::hash_token(&token);
+        let opened_by = db.session_provider(&hash)?;
+        db.delete_session(&hash)?;
+        Ok(opened_by)
+    })?;
+    let clear = [(header::SET_COOKIE, session_cookie(&st, "", 0))];
+    let at_provider = match &opened_by {
+        Some((slug, id_token)) => super::oidc::end_session_url(&st, slug, id_token.as_deref()).await,
+        None => None,
+    };
+    let Some(url) = at_provider else {
+        return Ok((clear, Redirect::to("/login")).into_response());
+    };
+    // Not a redirect: the page forbids its forms to end on another site
+    // (`form-action 'self'`), and a browser applies it to where a form is sent on to
+    Ok((
+        clear,
+        views::auth_notice(
+            "Signed out",
+            html! {
+                p { "You are signed out of Vulnizard. Your session at the identity provider is being closed too." }
+                p { a.btn href=(url) { "Continue" } " " a href="/login" { "Stay here" } }
+            },
+            Some(&url),
+        ),
+    )
+        .into_response())
 }
 
 // ==========================================
@@ -1002,6 +1091,28 @@ fn settings_page(db: &Database, user: &Account, new_token: Option<&str>, message
             h1 { "Settings" }
             @if let Some(m) = message { p { strong { (m) } } }
             (super::invitations::received_section(db, user)?)
+            // An account confined to the figures cannot open the list of organizations:
+            // what it holds there is given up from here
+            @if db.summary_only(user.id)? {
+                @let own = db.own_org_memberships(user.id)?;
+                @if !own.is_empty() {
+                    h2 { "Organizations" }
+                    table.list.fit {
+                        tbody {
+                            @for org in &own {
+                                tr {
+                                    td { (org) }
+                                    td.right {
+                                        form.inline method="post" action={ "/orgs/" (enc(org)) "/leave" } {
+                                            button.small.secondary type="submit" { "Leave" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             h2 { "API tokens" }
             @if let Some(token) = new_token {
@@ -1080,13 +1191,16 @@ pub async fn token_create(State(st): St, User(user): User, Form(form): Form<Toke
         }
         let (token, hash) = auth::new_token();
         db.create_api_token(user.id, name, &hash)?;
+        super::admin::trace(&db, &user, Some(user.id), "api_token", &format!("created: {name}"))?;
         settings_page(&db, &user, Some(&token), None)
     })
 }
 
 pub async fn token_delete(State(st): St, User(user): User, Path(id): Path<i64>) -> ActionResult {
     blocking(|| {
-        st.db()?.delete_api_token(user.id, id)?;
+        let db = st.db()?;
+        db.delete_api_token(user.id, id)?;
+        super::admin::trace(&db, &user, Some(user.id), "api_token", "removed")?;
         Ok(redirect("/settings".into()))
     })
 }
@@ -1173,7 +1287,7 @@ pub async fn orgs(State(st): St, User(user): User) -> HtmlResult {
                         @for o in &orgs {
                             tr {
                                 td { a href={ "/orgs/" (enc(&o.name)) } { (o.name) } }
-                                td { (o.role) }
+                                td { (views::held_role(&o.role)) }
                                 td.right {
                                     // A role held through the instance or a group is not one's own to give up
                                     @if own.contains(&o.name) {
@@ -1210,7 +1324,9 @@ pub async fn org_create(State(st): St, User(user): User, Form(form): Form<NameFo
         if !auth::valid_slug(name, 1, 64) {
             return Err(AppError::Bad("Name: letters, digits, '-', '_' or '.' only.".into()));
         }
-        st.db()?.create_org(name, user.id).map_err(AppError::bad)?;
+        let db = st.db()?;
+        db.create_org(name, user.id).map_err(AppError::bad)?;
+        super::admin::trace(&db, &user, None, "organization", &format!("created: {name}"))?;
         Ok(redirect(format!("/orgs/{}", enc(name))))
     })
 }
@@ -1220,11 +1336,12 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         let members = db.list_members(org.id)?;
+        let role_names = db.role_names()?;
         let projects = db.list_org_projects(org.id)?;
         let base = format!("/orgs/{}", enc(&org.name));
         let manage_members = org.can(Permission::ManageMembers);
         let requires_mfa = db.org_requires_mfa(org.id)?;
-        let audit_integrity = db.check_audit_log(org.id)?;
+        let audit_integrity = st.audit_integrity(&db, org.id)?;
         let fingerprint = db.log_key_fingerprint()?;
         Ok(views::layout(
             views::Nav::PRODUCTS,
@@ -1233,7 +1350,7 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
             html! {
                 p { a href="/orgs" { "← Organizations" } }
                 h1 { (org.name) }
-                p.muted { "Your role: " (org.role) }
+                p.muted { "Your role: " (views::held_role(&org.role)) }
 
                 h2 { "Audit of decisions" }
                 p.muted { "Every decision taken on the CVEs of this organization's projects — who, when, why — as one chained log." }
@@ -1276,14 +1393,10 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                                     @if manage_members {
                                         form.inline method="post" action={ (base) "/members" } {
                                             input type="hidden" name="username" value=(m.username);
-                                            select name="role" {
-                                                @for role in Role::ALL {
-                                                    option value=(role.as_str()) selected[m.role == role.as_str()] { (role.as_str()) }
-                                                }
-                                            }
+                                            select name="role" { (super::roles::options(&db, Some(org.id), &m.role)?) }
                                             " " button.small.secondary type="submit" { "Change" }
                                         }
-                                    } @else { (m.role) }
+                                    } @else { (crate::db::role_label(&role_names, &m.role)) }
                                 }
                                 td.right {
                                     @if manage_members {
@@ -1314,14 +1427,11 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                 @if manage_members {
                     form.row method="post" action={ (base) "/members" } {
                         input type="text" name="username" placeholder="username" required;
-                        select name="role" {
-                            @for role in Role::ALL.iter().rev() {
-                                option value=(role.as_str()) selected[*role == Role::Viewer] { (role.as_str()) }
-                            }
-                        }
+                        select name="role" { (super::roles::options(&db, Some(org.id), "viewer")?) }
                         button type="submit" { "Invite" }
                     }
                     (super::invitations::pending_section(&db, crate::db::Scope::Organization(org.id), &base)?)
+                    (super::roles::org_section(&db, &org)?)
                 }
                 @if org.can(Permission::DeleteOrganization) {
                     h2 { "Danger zone" }
@@ -1349,6 +1459,7 @@ pub async fn org_delete(
             return Err(AppError::Bad("Confirmation does not match the organization name.".into()));
         }
         db.delete_org(org.id)?;
+        super::admin::trace(&db, &user, None, "organization", &format!("deleted: {}", org.name))?;
         Ok(redirect("/orgs".into()))
     })
 }
@@ -1373,7 +1484,7 @@ pub async fn member_add(
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         require(&org, Permission::ManageMembers)?;
-        let role = Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role".into()))?;
+        let role = super::roles::granted(&db, &form.role, Some(org.id), super::roles::held_by(&user, &org))?;
         let name = super::invitations::typed_name(&form.username)?;
         let page = format!("/orgs/{}", enc(&org.name));
         let Some(member) = db.list_members(org.id)?.into_iter().find(|m| m.username.eq_ignore_ascii_case(name)) else {
@@ -1382,7 +1493,10 @@ pub async fn member_add(
         if !db.may_hold_right(member.user_id, crate::db::Scope::Organization(org.id))? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
-        db.add_member(org.id, &member.username, role.as_str()).map_err(AppError::bad)?;
+        super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        db.add_member(org.id, &member.username, &role.stored()).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        super::admin::trace(&db, &user, Some(member.user_id), "right_changed", &format!("organization {}: {given}", org.name))?;
         Ok(redirect(page))
     })
 }
@@ -1396,7 +1510,11 @@ pub async fn member_remove(
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
         require(&org, Permission::ManageMembers)?;
+        if let Some(member) = db.list_members(org.id)?.into_iter().find(|m| m.user_id == user_id) {
+            super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        }
         db.remove_member(org.id, user_id).map_err(AppError::bad)?;
+        super::admin::trace(&db, &user, Some(user_id), "right_changed", &format!("organization {}: removed", org.name))?;
         Ok(redirect(format!("/orgs/{}", enc(&org.name))))
     })
 }
@@ -1411,7 +1529,9 @@ pub async fn org_audit_export(
     blocking(|| {
         let db = st.db()?;
         let org = load_org(&db, &user, &org)?;
-        super::admin::export_response(&db.export_audit_log(org.id, &org.name)?, &q.format, &format!("audit-{}", org.name))
+        let format = super::admin::export_format(&q.format)?;
+        let what = super::admin::ExportOf::Audit { org_id: org.id, org_name: org.name.clone() };
+        Ok(super::admin::export_response(&st, what, format, Some(&format!("audit-{}", org.name))))
     })
 }
 

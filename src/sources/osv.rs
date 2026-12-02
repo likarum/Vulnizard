@@ -194,7 +194,7 @@ fn parse_archive(data: &[u8], ecosystem: &str) -> Result<(Advisories, Option<Dat
     let mut content = String::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if !file.name().ends_with(".json") {
+        if !file.name().is_ok_and(|name| name.ends_with(".json")) {
             continue;
         }
         content.clear();
@@ -211,7 +211,7 @@ fn parse_archive(data: &[u8], ecosystem: &str) -> Result<(Advisories, Option<Dat
         }
         let statements = statements_of(&advisory, ecosystem);
         if !statements.is_empty() {
-            let id = if advisory.id.is_empty() { file.name().trim_end_matches(".json").to_string() } else { advisory.id.clone() };
+            let id = if advisory.id.is_empty() { file.name()?.trim_end_matches(".json").to_string() } else { advisory.id.clone() };
             advisories.push((id, statements));
         }
     }

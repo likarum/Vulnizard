@@ -319,7 +319,7 @@ fn render(
         html! {
             div.head {
                 h1 { (heading) " " span.muted { "— " (title) } }
-                @if let Some((org, _)) = &scope.project { span.muted { "Your role: " (org.role) } }
+                @if let Some((org, _)) = &scope.project { span.muted { "Your role: " (views::held_role(&org.role)) } }
             }
             (body)
         },
@@ -529,6 +529,8 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
             }))
         }
 
+        (overview_charts(&f, last))
+
         h2 { "By severity" }
         table.list.fit.totals {
             (views::columns("- num num kind num", true))
@@ -565,6 +567,47 @@ fn overview(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> R
             }
         }
     })
+}
+
+/// The figures of the Overview, drawn: nothing here that the tiles and the
+/// table do not say, and nothing read beyond what they read
+fn overview_charts(f: &crate::deadlines::Figures, last: &str) -> Markup {
+    let (open, overdue, resolved, took) = (f.open.bands(), f.overdue.bands(), f.resolved.bands(), f.resolved_avg_days.bands());
+    if f.open.total == 0 && f.resolved.total == 0 {
+        return html! {};
+    }
+    let per_severity = |value: &dyn Fn(usize) -> i64| -> Vec<Segment> {
+        charts::SEVERITIES.iter().enumerate().map(|(i, (_, label, color))| Segment::new(*label, value(i), *color)).collect()
+    };
+    let in_time = [Segment::new("In time", 0, "st-closed"), Segment::new("Overdue", 0, "sev-critical")];
+    let deadlines: Vec<(String, Vec<Segment>)> = charts::SEVERITIES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label, _))| {
+            (label.to_string(), vec![Segment::new("In time", *open[i] - *overdue[i], "st-closed"), Segment::new("Overdue", *overdue[i], "sev-critical")])
+        })
+        .collect();
+    let single = |values: Vec<Segment>| -> Vec<(String, Vec<Segment>)> { values.into_iter().map(|s| (s.label.clone(), vec![s])).collect() };
+    html! {
+        div.charts.figures {
+            div.card {
+                h3 { "Open, by severity" }
+                (charts::donut(&per_severity(&|i| *open[i]), "open"))
+            }
+            div.card {
+                h3 { "Open: in time or overdue" }
+                (charts::stacked_rows(&deadlines, &in_time))
+            }
+            div.card {
+                h3 { "Average time to resolve " small { "days, last " (last) } }
+                (charts::stacked_rows(&single(per_severity(&|i| took[i].map_or(0, |days| days.round() as i64))), &[]))
+            }
+            div.card {
+                h3 { "Resolved " small { "last " (last) } }
+                (charts::stacked_rows(&single(per_severity(&|i| *resolved[i])), &[]))
+            }
+        }
+    }
 }
 
 // ==========================================
@@ -844,7 +887,7 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
 
 /// "+" button at the top of a view, opening the form that adds to it. A
 /// `details` element: it opens without JavaScript.
-fn add_button(label: &str, form: Markup) -> Markup {
+pub(super) fn add_button(label: &str, form: Markup) -> Markup {
     html! {
         details.add {
             summary { span.plus aria-hidden="true" { "+" } (label) }
@@ -956,6 +999,13 @@ fn applications(
                 a href={ (current_path()) (if current_path().contains('?') { "&" } else { "?" }) "show=quiet" } { "Show them" }
             }
         }
+        // The version fields and the save buttons of the table all belong to this form, which
+        // holds nothing else: one field saved alone or every changed one, by the same request
+        @if let (true, Some((org, project))) = (manage, &scope.project) {
+            form #versions method="post" action={ "/orgs/" (enc(&org.name)) "/projects/" (enc(&project.name)) "/applications/versions" } {
+                input type="hidden" name="back" value=(back);
+            }
+        }
         table.list.fit {
             // Without the right to change them there is no version field and no button: their columns shrink
             (views::columns(if manage { "name - version - project kind act" } else { "name - kind - project kind check" }, scope.all()))
@@ -964,7 +1014,15 @@ fn applications(
                     (listing.th("name", "Application")) (listing.th("vendor", "Vendor")) (listing.th("version", "Version"))
                     (listing.th("group", "Group / sources"))
                     @if scope.all() { (listing.th("project", "Project")) }
-                    (listing.th("review", "To review")) th {}
+                    (listing.th("review", "To review"))
+                    th.right {
+                        // The first button of the form: the one Enter presses in a version field
+                        @if manage && apps.iter().any(|app| app.group.is_empty()) {
+                            button.icon.labelled type="submit" form="versions" title="Update every version changed in the list" {
+                                (views::icon("save")) " all"
+                            }
+                        }
+                    }
                 }
             }
             tbody {
@@ -975,11 +1033,8 @@ fn applications(
                         td { (app.vendor.as_deref().unwrap_or("—")) }
                         td {
                             @if manage && app.group.is_empty() {
-                                form.inline method="post" action={ (base) "/version" } {
-                                    input type="hidden" name="back" value=(back);
-                                    input type="text" name="version" value=[app.version.as_deref()] size="12" maxlength="64" required;
-                                    " " button.small.secondary type="submit" { "Update" }
-                                }
+                                input type="text" form="versions" name={ "v" (app.id) } value=[app.version.as_deref()] size="12" maxlength="64"
+                                    required aria-label={ "Version of " (app.name) };
                             } @else { (app.version.as_deref().unwrap_or("—")) }
                         }
                         td {
@@ -995,15 +1050,30 @@ fn applications(
                             (app.untreated)
                             @if app.known_cves == Some(0) {
                                 " " span.tag.warn title="No source holds a CVE under this name: nothing can be matched. Check the product name and vendor against the CVE database, or give the package ecosystem." { "unknown to the sources" }
+                                // The advisories of the package ecosystems may know it: one click attaches it
+                                @if manage && app.group.is_empty() && app.ecosystem.is_none() {
+                                    @for candidate in db.package_candidates(&app.name)? {
+                                        form.inline.candidate method="post" action={ (base) "/ecosystem" } {
+                                            input type="hidden" name="back" value=(back);
+                                            input type="hidden" name="ecosystem" value=(candidate.ecosystem);
+                                            button.small.secondary type="submit"
+                                                title={ "Follow the advisories of the " (candidate.ecosystem) " package " (candidate.package) " (" (candidate.cves) " CVE" @if candidate.cves != 1 { "s" } " known). Check that it is the software you run." } {
+                                                "follow " (candidate.ecosystem) " · " (candidate.package)
+                                            }
+                                        }
+                                    }
+                                }
                             } @else if let (0, Some(known)) = (app.untreated, app.known_cves) {
                                 " " span.muted title="CVEs the sources hold under this name, whatever the version" { "of " (known) " known" }
                             }
                         }
-                        td.right {
+                        td.right.icons {
                             @if manage && app.group.is_empty() {
+                                button.icon type="submit" form="versions" name="only" value=(app.id)
+                                    title="Update the version" aria-label={ "Update the version of " (app.name) } { (views::icon("save")) }
                                 form.inline method="post" action={ (base) "/delete" } {
                                     input type="hidden" name="back" value=(back);
-                                    button.small.danger type="submit" { "Remove" }
+                                    button.icon.danger type="submit" title="Remove" aria-label={ "Remove " (app.name) } { (views::icon("trash")) }
                                 }
                             }
                         }
@@ -1352,7 +1422,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                 i.event.project,
                 charts::status_label(&i.status),
                 i.event.actor,
-                i.event.comment.as_deref().unwrap_or("")
+                i.event.justification()
             )
         },
         |i, column| match column {
@@ -1485,7 +1555,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                             td { (status_badge(&item.status)) }
                             td.nowrap { (e.at) }
                             td { (actor_cell(e)) }
-                            td { (e.comment.as_deref().unwrap_or("")) }
+                            td { (e.justification()) }
                         }
                     }
                     @if state.is_empty() { tr { td colspan="8" .muted { "Nothing was tracked at that date." } } }
@@ -1550,7 +1620,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                 e.project,
                 e.actor,
                 charts::status_label(e.status.as_deref().unwrap_or("")),
-                e.comment.as_deref().unwrap_or("")
+                e.justification()
             )
         },
         |e, column| match column {
@@ -1619,7 +1689,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                             td.nowrap { (views::cvss_badge(e.cvss)) }
                             td { (e.app_name) " " span.muted { (e.app_version.as_deref().unwrap_or("")) } }
                             @if scope.all() { td { (project_cell(e)) } }
-                            td { (e.comment.as_deref().unwrap_or("")) }
+                            td { (e.justification()) }
                         }
                     }
                     @if decisions.is_empty() { tr { td colspan="8" .muted { "No decision of this kind yet." } } }
@@ -1640,6 +1710,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
     };
     let notifications = super::notifications::project_section(db, config, org, project, new_kind)?;
     let mut members = db.list_project_members(project.id)?;
+    let role_names = db.role_names()?;
     if !org.can(crate::rbac::Permission::ManageMembers) {
         // Who holds a role on the whole instance is not a reader's business
         members.retain(|m| m.level != "instance");
@@ -1658,7 +1729,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
                 @for m in &members {
                     tr {
                         td { (m.username) }
-                        td { (m.role) }
+                        td { (crate::db::role_label(&role_names, &m.role)) }
                         td {
                             @match m.level.as_str() {
                                 "project" => { "this project" }
@@ -1681,9 +1752,7 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
         @if org.can(Permission::ManageMembers) {
             form.row method="post" action={ (base) "/members" } {
                 input type="text" name="username" placeholder="username" required;
-                select name="role" {
-                    @for role in Role::ALL.iter().rev() { option value=(role.as_str()) selected[*role == Role::Viewer] { (role.as_str()) } }
-                }
+                select name="role" { (super::roles::options(db, Some(org.id), "viewer")?) }
                 button type="submit" { "Invite to this project" }
             }
             (super::invitations::pending_section(db, crate::db::Scope::Project(project.id), &base)?)

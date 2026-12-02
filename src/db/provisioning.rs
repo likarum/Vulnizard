@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::Database;
-use crate::rbac::Role;
+
 
 const PROVISIONING_SCHEMA: &str = r#"
 ALTER TABLE users ADD COLUMN origin_scope TEXT NOT NULL DEFAULT 'instance'
@@ -226,7 +226,7 @@ impl Database {
         Scope::from_parts(&level, id).ok_or_else(|| anyhow!("invalid account origin"))
     }
 
-    fn project_org(&self, project_id: i64) -> Result<Option<i64>> {
+    pub(super) fn project_org(&self, project_id: i64) -> Result<Option<i64>> {
         Ok(self
             .conn()
             .query_row("SELECT organization_id FROM projects WHERE id = ?1", params![project_id], |r| r.get(0))
@@ -314,7 +314,8 @@ impl Database {
         let scope = row.and_then(|(level, id)| Scope::from_parts(&level, id));
         if scope.is_some() {
             self.conn().execute(
-                "UPDATE scim_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1",
+                "UPDATE scim_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1
+                 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))",
                 params![token_hash],
             )?;
         }
@@ -676,7 +677,9 @@ impl Database {
 
     /// Gives a role to the members of a group. The right must be inside the
     /// scope the group belongs to.
-    pub fn set_group_role(&self, group_id: i64, target: Scope, role: Role) -> Result<()> {
+    pub fn set_group_role(&self, group_id: i64, target: Scope, role: impl Into<crate::rbac::Grant>) -> Result<()> {
+        let role = role.into();
+        super::custom_roles::check_grant(self.conn(), role, self.org_of_scope(target)?)?;
         let (level, id): (String, Option<i64>) = self
             .conn()
             .query_row("SELECT scope, scope_id FROM scim_groups WHERE id = ?1", params![group_id], |r| {
@@ -694,7 +697,7 @@ impl Database {
         )?;
         self.conn().execute(
             "INSERT INTO scim_group_roles (group_id, level, target_id, role) VALUES (?1, ?2, ?3, ?4)",
-            params![group_id, target.level(), target.id(), role.as_str()],
+            params![group_id, target.level(), target.id(), role.stored()],
         )?;
         Ok(())
     }
@@ -742,6 +745,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rbac::Role;
 
     fn setup() -> (Database, i64, i64, i64, i64) {
         let db = Database::open_in_memory().unwrap();

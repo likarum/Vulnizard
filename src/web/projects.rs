@@ -50,7 +50,7 @@ fn project_table(projects: &[crate::db::ProjectSummary], listing: &views::Listin
                         td { (p.applications) }
                         td { (p.subscriptions) }
                         td.nowrap { (p.last_report.as_deref().unwrap_or("—")) }
-                        td { (p.role) }
+                        td { (views::held_role(&p.role)) }
                     }
                 }
                 @if projects.is_empty() { tr { td colspan="6" .muted { "No project yet." } } }
@@ -117,7 +117,7 @@ pub async fn projects(State(st): St, User(user): User) -> HtmlResult {
     })
 }
 
-fn create_project(db: &Database, user_id: i64, org: &Org, form: &NameForm) -> ActionResult {
+fn create_project(db: &Database, user: &crate::db::Account, org: &Org, form: &NameForm) -> ActionResult {
     require(org, Permission::ManageProjects)?;
     let name = form.name.trim();
     if !auth::valid_slug(name, 1, 64) {
@@ -127,8 +127,9 @@ fn create_project(db: &Database, user_id: i64, org: &Org, form: &NameForm) -> Ac
     if description.is_some_and(|d| d.chars().count() > 200) {
         return Err(AppError::Bad("Description: 200 characters at most.".into()));
     }
-    db.create_org_project(org.id, user_id, name, description)
+    db.create_org_project(org.id, user.id, name, description)
         .map_err(AppError::bad)?;
+    super::admin::trace(db, user, None, "project", &format!("created: {}/{name}", org.name))?;
     Ok(redirect(product_url(Some((&org.name, name)), "applications")))
 }
 
@@ -143,7 +144,7 @@ pub async fn project_create_any(State(st): St, User(user): User, Form(form): For
     blocking(|| {
         let db = st.db()?;
         let org = db.get_org(&form.org, user.id)?.ok_or(AppError::NotFound)?;
-        create_project(&db, user.id, &org, &form.project)
+        create_project(&db, &user, &org, &form.project)
     })
 }
 
@@ -156,7 +157,7 @@ pub async fn project_create(
     blocking(|| {
         let db = st.db()?;
         let org = db.get_org(&org, user.id)?.ok_or(AppError::NotFound)?;
-        create_project(&db, user.id, &org, &form)
+        create_project(&db, &user, &org, &form)
     })
 }
 
@@ -337,6 +338,91 @@ pub async fn application_version(
     })
 }
 
+/// The versions typed in the list of applications, saved by one request:
+/// the fields are named `v<id>`. With `only`, the one application whose
+/// button was pressed; without, every application whose version changed.
+/// Everything is checked before anything is written.
+pub async fn application_versions(
+    State(st): St,
+    User(user): User,
+    Path((org, project)): Path<(String, String)>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::ManageProjects)?;
+        let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+        let only = match field("only") {
+            Some(id) => Some(id.parse::<i64>().map_err(|_| AppError::Bad("Invalid application.".into()))?),
+            None => None,
+        };
+        let mut changes: Vec<(Application, String)> = Vec::new();
+        for (key, value) in &fields {
+            let Some(app_id) = key.strip_prefix('v').and_then(|id| id.parse::<i64>().ok()) else { continue };
+            if only.is_some_and(|only| only != app_id) || changes.iter().any(|(app, _)| app.id == Some(app_id)) {
+                continue;
+            }
+            let app = project_application(&db, &project, app_id)?;
+            let version = value.trim();
+            if version.is_empty() || version.len() > 64 {
+                return Err(AppError::Bad(format!("Invalid version for {}.", app.name)));
+            }
+            if app.version.as_deref() == Some(version) {
+                continue;
+            }
+            // A version another entry of the same name already has, or is given in this request
+            if db.get_application_by_name(project.id, &app.name, Some(version))?.is_some()
+                || changes.iter().any(|(other, wanted)| other.name == app.name && wanted == version)
+            {
+                return Err(AppError::Bad(format!("{} is already tracked with version {version}.", app.name)));
+            }
+            changes.push((app, version.to_string()));
+        }
+        let actor = Actor::user(user.id, &user.username);
+        for (app, version) in &changes {
+            if let Some(app_id) = app.id {
+                db.change_application_version(app_id, version, &actor)?;
+            }
+        }
+        Ok(redirect(back_or(
+            field("back").unwrap_or_default(),
+            product_url(Some((&org.name, &project.name)), "applications"),
+        )))
+    })
+}
+
+#[derive(Deserialize)]
+pub struct EcosystemForm {
+    #[serde(default)]
+    ecosystem: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// Attaches an application added by hand to a package ecosystem (#7): the
+/// advisories of the package of its name are matched from then on. Empty, it
+/// is detached.
+pub async fn application_ecosystem(
+    State(st): St,
+    User(user): User,
+    Path((org, project, app_id)): Path<(String, String, i64)>,
+    Form(form): Form<EcosystemForm>,
+) -> ActionResult {
+    blocking(|| {
+        let db = st.db()?;
+        let (org, project) = load_project(&db, &user, &org, &project)?;
+        require(&org, Permission::ManageProjects)?;
+        let app = project_application(&db, &project, app_id)?;
+        if !app.group.is_empty() {
+            return Err(AppError::Bad("This application is reported by an inventory source, which says what it is.".into()));
+        }
+        let ecosystem = Some(form.ecosystem.trim()).filter(|e| !e.is_empty());
+        db.set_application_ecosystem(app_id, ecosystem).map_err(AppError::bad)?;
+        Ok(redirect(back_or(&form.back, product_url(Some((&org.name, &project.name)), "applications"))))
+    })
+}
+
 pub async fn application_delete(
     State(st): St,
     User(user): User,
@@ -371,6 +457,7 @@ pub async fn project_delete(
             return Err(AppError::Bad("Confirmation does not match the project name.".into()));
         }
         db.delete_project_by_id(project.id, &Actor::user(user.id, &user.username))?;
+        super::admin::trace(&db, &user, None, "project", &format!("deleted: {}/{}", org.name, project.name))?;
         Ok(redirect("/projects".into()))
     })
 }
@@ -422,7 +509,7 @@ pub async fn project_member_set(
         let db = st.db()?;
         let (org, project) = load_project(&db, &user, &org, &project)?;
         require(&org, Permission::ManageMembers)?;
-        let role = crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
+        let role = super::roles::granted(&db, &form.role, Some(org.id), super::roles::held_by(&user, &org))?;
         let name = super::invitations::typed_name(&form.username)?;
         let scope = crate::db::Scope::Project(project.id);
         let page = product_url(Some((&org.name, &project.name)), "settings");
@@ -436,7 +523,10 @@ pub async fn project_member_set(
         if !db.may_hold_right(member.user_id, scope)? {
             return Err(AppError::Bad("This account belongs to another project or organization.".into()));
         }
-        db.set_project_member(project.id, member.user_id, role)?;
+        super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        db.set_project_member(project.id, member.user_id, role).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        super::admin::trace(&db, &user, Some(member.user_id), "right_changed", &format!("project {}/{}: {given}", org.name, project.name))?;
         Ok(redirect(page))
     })
 }
@@ -450,7 +540,11 @@ pub async fn project_member_remove(
         let db = st.db()?;
         let (org, project) = load_project(&db, &user, &org, &project)?;
         require(&org, Permission::ManageMembers)?;
+        if let Some(member) = db.list_project_members(project.id)?.into_iter().find(|m| m.level == "project" && m.user_id == user_id) {
+            super::roles::may_change(&db, &member.role, org.id, super::roles::held_by(&user, &org))?;
+        }
         db.remove_project_member(project.id, user_id)?;
+        super::admin::trace(&db, &user, Some(user_id), "right_changed", &format!("project {}/{}: removed", org.name, project.name))?;
         Ok(redirect(product_url(Some((&org.name, &project.name)), "settings")))
     })
 }

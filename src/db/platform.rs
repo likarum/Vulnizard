@@ -144,6 +144,8 @@ pub struct Account {
 pub struct Org {
     pub id: i64,
     pub name: String,
+    /// What the account holds there, as the access views give it (`Role::parse` reads it)
+    #[serde(serialize_with = "super::custom_roles::serialize_held")]
     pub role: String,
 }
 
@@ -584,6 +586,7 @@ impl Database {
     }
 
     pub fn create_api_token(&self, user_id: i64, name: &str, token_hash: &str) -> Result<()> {
+        self.check_token_limit(user_id)?;
         self.conn().execute(
             "INSERT INTO api_tokens (user_id, name, token_hash) VALUES (?1, ?2, ?3)",
             params![user_id, name, token_hash],
@@ -634,7 +637,9 @@ impl Database {
             .optional()?;
         if account.is_some() {
             self.conn().execute(
-                "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1",
+                // To the minute: a token used by every request of a client writes once a minute
+                "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_hash = ?1
+                 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))",
                 params![token_hash],
             )?;
         }
@@ -653,6 +658,7 @@ impl Database {
             return Err(anyhow!("This account cannot create organizations"));
         }
         let tx = self.write_tx()?;
+        self.check_organization_limit(owner_id)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM organizations WHERE name = ?1 COLLATE NOCASE)",
             params![name],
@@ -684,7 +690,7 @@ impl Database {
             "SELECT o.id, o.name, {role} FROM organizations o
              JOIN org_access a ON a.organization_id = o.id
              WHERE a.user_id = ?1 ORDER BY o.name",
-            role = super::roles::role_of("a.rank")
+            role = super::roles::role_of("a.perms")
         ))?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -708,7 +714,7 @@ impl Database {
                     "SELECT o.id, o.name, {role} FROM organizations o
                      JOIN org_access a ON a.organization_id = o.id
                      WHERE o.name = ?1 AND a.user_id = ?2",
-                    role = super::roles::role_of("a.rank")
+                    role = super::roles::role_of("a.perms")
                 ),
                 params![name, user_id],
                 |r| {
@@ -757,7 +763,7 @@ impl Database {
             )
             .optional()?;
         let user_id = user_id.ok_or_else(|| anyhow!("Unknown user"))?;
-        let role = Role::parse(role).ok_or_else(|| anyhow!("Unknown role"))?;
+        let role = crate::rbac::Grant::parse(role).ok_or_else(|| anyhow!("Unknown role"))?;
         grant_org_role(&tx, org_id, user_id, role)?;
         tx.commit()?;
         Ok(())
@@ -795,6 +801,7 @@ impl Database {
         name: &str,
         description: Option<&str>,
     ) -> Result<i64> {
+        self.check_project_limit(org_id)?;
         let exists: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1 AND (organization_id = ?2 OR user_id = ?3))",
             params![name, org_id, user_id],
@@ -889,7 +896,7 @@ impl Database {
             .query_row(
                 &format!(
                     "SELECT {role} FROM project_summary_access pa WHERE pa.project_id = ?1 AND pa.user_id = ?2",
-                    role = super::roles::role_of("pa.rank")
+                    role = super::roles::role_of("pa.perms")
                 ),
                 params![project_id, user_id],
                 |r| r.get(0),
@@ -903,11 +910,13 @@ impl Database {
 /// transaction of the caller: refused, for the caller to roll back, when it
 /// would leave the organization without an owner. The one way a member form
 /// or an accepted invitation gives a role.
-pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: i64, role: Role) -> Result<()> {
+pub(super) fn grant_org_role(conn: &rusqlite::Connection, org_id: i64, user_id: i64, role: impl Into<crate::rbac::Grant>) -> Result<()> {
+    let role = role.into();
+    super::custom_roles::check_grant(conn, role, Some(org_id))?;
     conn.execute(
         "INSERT INTO memberships (organization_id, user_id, role) VALUES (?1, ?2, ?3)
          ON CONFLICT(organization_id, user_id) DO UPDATE SET role = excluded.role",
-        params![org_id, user_id, role.as_str()],
+        params![org_id, user_id, role.stored()],
     )?;
     let owners: i64 = conn.query_row(
         "SELECT COUNT(*) FROM memberships m JOIN users u ON u.id = m.user_id
@@ -1170,8 +1179,29 @@ fn notification_matches(n: &Notification, change: &ChangeRow) -> bool {
 // Tags
 // ==========================================
 
+/// Tags an account may put on one CVE, and in all (#124): what one account
+/// stores is bounded
+pub const MAX_TAGS_PER_CVE: i64 = 20;
+pub const MAX_TAGS_PER_ACCOUNT: i64 = 5_000;
+
 impl Database {
     pub fn add_tag(&self, user_id: i64, cve_id: &str, tag: &str) -> Result<()> {
+        let (on_cve, in_all, already): (i64, i64, bool) = self.conn().query_row(
+            "SELECT (SELECT COUNT(*) FROM cve_tags WHERE user_id = ?1 AND cve_id = ?2),
+                    (SELECT COUNT(*) FROM cve_tags WHERE user_id = ?1),
+                    EXISTS (SELECT 1 FROM cve_tags WHERE user_id = ?1 AND cve_id = ?2 AND tag = ?3)",
+            params![user_id, cve_id, tag],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if already {
+            return Ok(());
+        }
+        if on_cve >= MAX_TAGS_PER_CVE {
+            return Err(anyhow!("A CVE holds at most {MAX_TAGS_PER_CVE} of your tags"));
+        }
+        if in_all >= MAX_TAGS_PER_ACCOUNT {
+            return Err(anyhow!("An account holds at most {MAX_TAGS_PER_ACCOUNT} tags: remove some first"));
+        }
         self.conn().execute(
             "INSERT OR IGNORE INTO cve_tags (user_id, cve_id, tag) VALUES (?1, ?2, ?3)",
             params![user_id, cve_id, tag],
@@ -1779,6 +1809,15 @@ mod tests {
         stub.epss_score = Some(0.1);
         db.upsert_cve(&stub).unwrap();
         db.add_tag(alice, "CVE-2023-0201", "todo").unwrap();
+        // #124: bounded per CVE; the same tag again is not one more
+        for n in 1..MAX_TAGS_PER_CVE {
+            db.add_tag(alice, "CVE-2023-0201", &format!("t{n}")).unwrap();
+        }
+        db.add_tag(alice, "CVE-2023-0201", "todo").unwrap();
+        assert!(db.add_tag(alice, "CVE-2023-0201", "one-too-many").unwrap_err().to_string().contains("at most 20"));
+        for n in 1..MAX_TAGS_PER_CVE {
+            db.remove_tag(alice, "CVE-2023-0201", &format!("t{n}")).unwrap();
+        }
         db.rebuild_catalog().unwrap();
 
 

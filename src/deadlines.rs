@@ -491,6 +491,8 @@ impl<'a> Tracks<'a> {
         let policies = self.policies;
         let track = self.tracks.entry(e.entry_id).or_insert_with(|| {
             let delay_days = policies.of_org(&e.org).days(e.cvss, e.kev);
+            // An entry found again keeps the deadline of its first detection
+            let detected = e.since.as_deref().and_then(day_of).unwrap_or(day);
             EntryTrack {
                 entry_id: e.entry_id,
                 org: e.org.clone(),
@@ -499,9 +501,9 @@ impl<'a> Tracks<'a> {
                 cve_id: e.cve_id.clone(),
                 cvss: e.cvss,
                 kev: e.kev,
-                detected: day,
+                detected,
                 delay_days,
-                due: day + Duration::days(i64::from(delay_days)),
+                due: detected + Duration::days(i64::from(delay_days)),
                 open: Vec::new(),
                 status: None,
                 decided: None,
@@ -815,6 +817,8 @@ mod tests {
             automatic: false,
             project_deleted: false,
             comment: None,
+            until: None,
+            since: None,
             cvss,
             kev: false,
         }

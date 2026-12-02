@@ -61,11 +61,28 @@ pub fn hashed_fields(log: &str) -> &'static [&'static str] {
     }
 }
 
+/// Fields of an entry that exist only where they mean something, hashed when
+/// set. Audit: `until`, the last day an accepted risk holds; `since`, the
+/// first detection an entry found again keeps its deadline from.
+pub fn optional_fields(log: &str) -> &'static [&'static str] {
+    match log {
+        SECURITY => &[],
+        _ => &["until", "since"],
+    }
+}
+
 /// Hash of an entry given the hash of the previous one (empty for the first):
 /// SHA-256 of the previous hash, a line feed, and the JSON array of the
 /// hashed fields in order, as serialized by `serde_json` (no spaces).
 pub fn link(log: &str, previous: &str, entry: &Value) -> String {
-    let fields: Vec<Value> = hashed_fields(log).iter().map(|f| entry.get(*f).cloned().unwrap_or(Value::Null)).collect();
+    let mut fields: Vec<Value> = hashed_fields(log).iter().map(|f| entry.get(*f).cloned().unwrap_or(Value::Null)).collect();
+    // A field added to the record since is hashed where it is set, with its name: the
+    // entries written before it existed, and those that do not carry it, hash as before
+    for name in optional_fields(log) {
+        if let Some(value) = entry.get(*name).filter(|v| !v.is_null()) {
+            fields.push(serde_json::json!([name, value]));
+        }
+    }
     let mut hasher = Sha256::new();
     hasher.update(previous.as_bytes());
     hasher.update(b"\n");
@@ -78,9 +95,21 @@ pub fn signed_message(log: &str, scope: &str, count: usize, head: &str, exported
     format!("{FORMAT}|{log}|{scope}|{count}|{head}|{exported_at}")
 }
 
+/// A new key: 32 bytes of the system generator; the few values that are not
+/// a scalar of the curve are drawn again
+pub fn new_signing_key() -> SigningKey {
+    loop {
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        if let Ok(key) = SigningKey::from_slice(&bytes) {
+            return key;
+        }
+    }
+}
+
 pub fn public_key_of(key: &SigningKey) -> String {
     use base64::Engine;
-    B64.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+    B64.encode(key.verifying_key().to_sec1_point(false).as_bytes())
 }
 
 /// Short identifier of a public key, to compare with the one the
@@ -90,6 +119,7 @@ pub fn fingerprint(public_key: &str) -> String {
 }
 
 /// Builds the signed export of entries already chained
+#[cfg(test)]
 pub fn sign_export(key: &SigningKey, log: &str, scope: &str, entries: Vec<Value>) -> Export {
     use base64::Engine;
     let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -183,30 +213,114 @@ pub fn verify(export: &Export, expected_key: Option<&str>) -> Result<Verified, S
     })
 }
 
-/// The same entries as CSV, for reading in a spreadsheet. The CSV carries the
-/// hashes but is not the verifiable format: use the JSON export for that.
-pub fn to_csv(export: &Export) -> String {
-    let mut columns: Vec<&str> = hashed_fields(&export.log).to_vec();
-    columns.push("chain");
-    let cell = |value: &Value| -> String {
-        let text = match value {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        // Spreadsheets run cells starting with these as formulas
-        let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text };
-        format!("\"{}\"", text.replace('"', "\"\""))
-    };
-    let mut out = columns.join(",");
-    out.push('\n');
-    for entry in &export.entries {
-        let row: Vec<String> = columns.iter().map(|c| cell(entry.get(*c).unwrap_or(&Value::Null))).collect();
-        out.push_str(&row.join(","));
-        out.push('\n');
-    }
-    out
+/// Format of an export written as text
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// The signed, verifiable export
+    Json,
+    /// The entries as a table (hashes included, not verifiable by itself)
+    Csv,
 }
+
+/// An export written entry by entry as it is read: what is held is the text
+/// of the export, never the entries as values next to it. The JSON has the
+/// fields of `Export` (one entry per line); its signature comes last, once
+/// the count and the head are known.
+#[cfg(test)]
+pub struct ExportText {
+    pub text: String,
+}
+
+#[cfg(test)]
+pub fn write_export<E>(
+    key: &SigningKey,
+    log: &str,
+    scope: &str,
+    format: ExportFormat,
+    entries: impl Iterator<Item = Result<Value, E>>,
+) -> Result<ExportText, E> {
+    let mut text = String::new();
+    write_export_into(key, log, scope, format, entries, &mut |part| {
+        text.push_str(part);
+        true
+    })?;
+    Ok(ExportText { text })
+}
+
+/// Writes an export part by part to whoever reads it (`out`), and gives the
+/// moment it is dated. Nothing of the log is held beyond the entry being
+/// written: an export of any size is sent as it is read. `out` answers false
+/// when nobody reads any more; the writing then stops.
+pub fn write_export_into<E>(
+    key: &SigningKey,
+    log: &str,
+    scope: &str,
+    format: ExportFormat,
+    entries: impl Iterator<Item = Result<Value, E>>,
+    out: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, E> {
+    use base64::Engine;
+    let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let text_of = |value: &str| Value::from(value).to_string();
+    let mut columns: Vec<&str> = hashed_fields(log).to_vec();
+    columns.extend(optional_fields(log));
+    columns.push("chain");
+    let start = match format {
+        ExportFormat::Json => format!(
+            "{{\"format\":{},\"log\":{},\"scope\":{},\"exported_at\":{},\"entries\":[",
+            text_of(FORMAT),
+            text_of(log),
+            text_of(scope),
+            text_of(&exported_at)
+        ),
+        ExportFormat::Csv => format!("{}\n", columns.join(",")),
+    };
+    if !out(&start) {
+        return Ok(exported_at);
+    }
+    let (mut count, mut head) = (0usize, String::new());
+    for entry in entries {
+        let entry = entry?;
+        head = entry.get("chain").and_then(Value::as_str).unwrap_or("").to_string();
+        let line = match format {
+            ExportFormat::Json => format!("{}{entry}", if count == 0 { "\n" } else { ",\n" }),
+            ExportFormat::Csv => {
+                let row: Vec<String> = columns.iter().map(|c| csv_cell(entry.get(*c).unwrap_or(&Value::Null))).collect();
+                format!("{}\n", row.join(","))
+            }
+        };
+        if !out(&line) {
+            return Ok(exported_at);
+        }
+        count += 1;
+    }
+    if format == ExportFormat::Json {
+        let signature: Signature = key.sign(signed_message(log, scope, count, &head, &exported_at).as_bytes());
+        let signature = ExportSignature {
+            algorithm: "ES256".to_string(),
+            public_key: public_key_of(key),
+            value: B64.encode(signature.to_bytes()),
+        };
+        out(&format!(
+            "\n],\"count\":{count},\"head\":{},\"signature\":{}}}\n",
+            text_of(&head),
+            serde_json::to_string(&signature).unwrap_or_default()
+        ));
+    }
+    Ok(exported_at)
+}
+
+fn csv_cell(value: &Value) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    // Spreadsheets run cells starting with these as formulas
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text };
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -226,7 +340,7 @@ mod tests {
     }
 
     fn sample() -> (SigningKey, Export) {
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = new_signing_key();
         let entries = chained(
             SECURITY,
             (1..=3)
@@ -270,7 +384,7 @@ mod tests {
         assert!(!broken(&|e| e.exported_at = "2020-01-01T00:00:00Z".into()).is_empty());
         assert!(!broken(&|e| e.count = 4).is_empty());
         // Rewritten and chained again, but signed by someone else: valid in itself, another key
-        let other = SigningKey::random(&mut rand::rngs::OsRng);
+        let other = new_signing_key();
         let mut entries = export.entries.clone();
         entries[1]["actor"] = json!("mallory");
         let forged = sign_export(&other, SECURITY, "instance", chained(SECURITY, entries));
@@ -281,12 +395,12 @@ mod tests {
 
     #[test]
     fn csv_is_readable_and_inert_in_a_spreadsheet() {
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = new_signing_key();
         let entries = chained(
             SECURITY,
             vec![json!({ "id": 1, "at": "2026-01-01 00:00:00", "actor_id": null, "actor": "=cmd|' /C calc'!A0", "user_id": 2, "username": "a \"b\"", "event": "x", "detail": "line, with comma" })],
         );
-        let csv = to_csv(&sign_export(&key, SECURITY, "instance", entries));
+        let csv = write_export(&key, SECURITY, "instance", ExportFormat::Csv, entries.into_iter().map(Ok::<_, std::convert::Infallible>)).unwrap().text;
         let mut lines = csv.lines();
         assert_eq!(lines.next().unwrap(), "id,at,actor_id,actor,user_id,username,event,detail,chain");
         let row = lines.next().unwrap();

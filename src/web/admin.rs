@@ -19,6 +19,21 @@ pub(super) fn require_admin(user: &Account) -> Result<(), AppError> {
     }
 }
 
+/// Writes an act of administration in the security log (#4): who did it,
+/// about which account when it is about one, and what
+pub(super) fn trace(db: &crate::db::Database, by: &Account, about: Option<i64>, event: &str, detail: &str) -> Result<(), AppError> {
+    db.log_security_event(&crate::db::Actor::user(by.id, &by.username), about, event, Some(detail))?;
+    Ok(())
+}
+
+/// "organization acme", "project acme / infra" or "instance", for the log
+fn place(db: &crate::db::Database, scope: crate::db::Scope) -> String {
+    match scope {
+        crate::db::Scope::Instance => "instance".to_string(),
+        other => db.scope_name(other).unwrap_or_else(|_| "?".to_string()),
+    }
+}
+
 pub(super) fn admin_tabs(active: &str) -> maud::Markup {
     views::tabs(&[
         ("/admin", "Status", active == "status"),
@@ -27,6 +42,7 @@ pub(super) fn admin_tabs(active: &str) -> maud::Markup {
         ("/admin/deadlines", "Deadlines", active == "deadlines"),
         ("/admin/mcp", "MCP", active == "mcp"),
         ("/admin/users", "Users", active == "users"),
+        ("/admin/roles", "Roles", active == "roles"),
         ("/admin/sso", "Single sign-on", active == "sso"),
         ("/admin/security", "Security log", active == "security"),
     ])
@@ -173,7 +189,7 @@ fn scope_choices(db: &crate::db::Database) -> Result<Vec<(String, String)>, AppE
 
 /// Gives, changes or removes (`role` = None) a right at one of the three levels.
 /// `scope` is a value of [`scope_choices`].
-fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option<crate::rbac::Role>) -> Result<(), AppError> {
+fn apply_right(db: &crate::db::Database, by: &Account, user_id: i64, scope: &str, role: Option<crate::rbac::Grant>) -> Result<(), AppError> {
     use crate::db::Scope;
     let bad = || AppError::Bad("Unknown organization or project.".into());
     // An account coming from a project or an organization never gets a right outside it
@@ -186,12 +202,12 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
     };
     if scope == "instance" {
         allowed(Scope::Instance)?;
-        db.set_instance_role(user_id, role).map_err(AppError::bad)?;
+        db.set_instance_grant(user_id, role).map_err(AppError::bad)?;
     } else if let Some(org) = scope.strip_prefix("organization:") {
         let (org_id, _) = db.list_all_orgs()?.into_iter().find(|(_, name)| name == org).ok_or_else(bad)?;
         allowed(Scope::Organization(org_id))?;
         match role {
-            Some(role) => db.set_org_member(org_id, user_id, role)?,
+            Some(role) => db.set_org_member(org_id, user_id, role).map_err(AppError::bad)?,
             None => {
                 db.remove_org_member(org_id, user_id)?;
             }
@@ -200,7 +216,7 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
         let project_id = db.find_project(org, project)?.ok_or_else(bad)?;
         allowed(Scope::Project(project_id))?;
         match role {
-            Some(role) => db.set_project_member(project_id, user_id, role)?,
+            Some(role) => db.set_project_member(project_id, user_id, role).map_err(AppError::bad)?,
             None => {
                 db.remove_project_member(project_id, user_id)?;
             }
@@ -208,7 +224,11 @@ fn apply_right(db: &crate::db::Database, user_id: i64, scope: &str, role: Option
     } else {
         return Err(bad());
     }
-    Ok(())
+    let given = match role {
+        Some(role) => crate::db::role_label(&db.role_names()?, &role.stored()),
+        None => "removed".to_string(),
+    };
+    trace(db, by, Some(user_id), "right_changed", &format!("{}: {given}", scope.replacen(':', " ", 1)))
 }
 
 fn scope_select(choices: &[(String, String)], with_none: bool) -> maud::Markup {
@@ -220,16 +240,28 @@ fn scope_select(choices: &[(String, String)], with_none: bool) -> maud::Markup {
     }
 }
 
-fn role_select(with_remove: bool) -> maud::Markup {
-    html! {
+/// Every role an administrator may give. A role composed by an
+/// organization only works there: giving it elsewhere is refused.
+fn role_select(db: &crate::db::Database, with_remove: bool) -> Result<maud::Markup, AppError> {
+    let composed = db.all_custom_roles()?;
+    Ok(html! {
         select name="role" {
             // Viewer stays the role offered first; executive, below it, is a choice to make
             @for role in crate::rbac::Role::ALL.iter().rev() {
                 option value=(role.as_str()) selected[*role == crate::rbac::Role::Viewer] { (role.as_str()) " — " (role.description()) }
             }
+            @if !composed.is_empty() {
+                optgroup label="Composed roles" {
+                    @for custom in &composed {
+                        option value=(custom.grant().stored()) {
+                            (custom.name) @if let Some(org) = &custom.org { " (" (org) " only)" } " — " (super::roles::said(custom.role))
+                        }
+                    }
+                }
+            }
             @if with_remove { option value="none" { "remove this right" } }
         }
-    }
+    })
 }
 
 pub async fn users(
@@ -261,6 +293,7 @@ pub async fn users(
         );
         let adding = q.new.is_some();
         let requires_mfa = db.instance_requires_mfa()?;
+        let inactivity_months = db.inactivity_months()?;
         Ok(layout(
             Nav::Admin,
             "Users",
@@ -277,6 +310,20 @@ pub async fn users(
                     }
                     button.small.secondary type="submit" { "Save" }
                 }
+                form.row method="post" action="/admin/inactivity" {
+                    label {
+                        "Suspend an account not used for "
+                        input type="number" name="months" value=(inactivity_months) min="0" max=(crate::db::MAX_INACTIVITY_MONTHS);
+                        " months (0: never)"
+                    }
+                    button.small.secondary type="submit" { "Save" }
+                    (views::beta(&crate::beta::INACTIVITY))
+                    (views::info(html! {
+                        "Used: a sign-in, a session still open, an API token used (API or MCP), or a change by an administrator. "
+                        "Accounts of a sign-on provider or of provisioning are left to it, and the last administrator is never suspended. "
+                        "A suspended account loses its API tokens; resume it from its page."
+                    }))
+                }
 
                 @if adding {
                     h2 { "Add a user" }
@@ -286,7 +333,7 @@ pub async fn users(
                         label { "Initial password (at least " (auth::MIN_PASSWORD_LEN) " characters)" input type="password" name="password" required autocomplete="new-password"; }
                         label.check { input type="checkbox" name="admin" value="1"; " Administrator of the instance (users, settings, sources)" }
                         label { "First right" (scope_select(&choices, true)) }
-                        label { "Role" (role_select(false)) }
+                        label { "Role" (role_select(&db, false)?) }
                         p.muted { "More rights can be added afterwards from the user's page." }
                         div.row {
                             button type="submit" { "Create user" }
@@ -317,7 +364,7 @@ pub async fn users(
                             option value="revoke_admin" { "Remove administrator" }
                         }
                         (scope_select(&choices, false))
-                        (role_select(true))
+                        (role_select(&db, true)?)
                         button type="submit" { "Apply" }
                         span.muted.selection-count {}
                     }
@@ -399,7 +446,7 @@ pub async fn user_create(State(st): St, User(user): User, Form(form): Form<NewUs
             "" => None,
             scope => Some((
                 scope,
-                crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?,
+                crate::rbac::Grant::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?,
             )),
         };
         let db = st.db()?;
@@ -412,8 +459,9 @@ pub async fn user_create(State(st): St, User(user): User, Form(form): Form<NewUs
         let id = db
             .create_account(username, email, &hash, !form.admin.is_empty())
             .map_err(AppError::bad)?;
+        trace(&db, &user, Some(id), "account_created", if form.admin.is_empty() { "by an administrator" } else { "by an administrator, as an administrator" })?;
         if let Some((scope, role)) = right {
-            apply_right(&db, id, scope, Some(role))?;
+            apply_right(&db, &user, id, scope, Some(role))?;
         }
         Ok(redirect(format!("/admin/users/{id}")))
     })
@@ -438,8 +486,8 @@ fn account_action(db: &crate::db::Database, caller: &Account, id: i64, action: &
     let by = crate::db::Actor::user(caller.id, &caller.username);
     let log = |event: &str, detail: Option<&str>| db.log_security_event(&by, Some(id), event, detail);
     match action {
-        "grant_admin" => db.set_admin(id, true),
-        "revoke_admin" => db.set_admin(id, false),
+        "grant_admin" => db.set_admin(id, true).and_then(|_| log("administrator", Some("given"))),
+        "revoke_admin" => db.set_admin(id, false).and_then(|_| log("administrator", Some("removed"))),
         // Suspended, never deleted: the account and what it did stay
         "disable" => db.set_disabled(id, true).and_then(|_| log("account_suspended", None)),
         "enable" => db.set_disabled(id, false).and_then(|_| log("account_resumed", None)),
@@ -476,6 +524,22 @@ pub async fn user_action(
 }
 
 /// Requires (or not) a second factor from every local account of the instance
+#[derive(Deserialize)]
+pub struct InactivityForm {
+    months: u32,
+}
+
+/// Months without use after which an account is suspended (0: never)
+pub async fn inactivity(State(st): St, User(user): User, Form(form): Form<InactivityForm>) -> ActionResult {
+    require_admin(&user)?;
+    blocking(|| {
+        st.db()?
+            .set_inactivity_months(form.months, &crate::db::Actor::user(user.id, &user.username))
+            .map_err(AppError::bad)?;
+        Ok(redirect("/admin/users".into()))
+    })
+}
+
 pub async fn mfa_requirement(
     State(st): St,
     User(user): User,
@@ -521,27 +585,81 @@ pub(super) fn log_integrity(check: &crate::db::ChainCheck, fingerprint: &str, ex
 }
 
 /// A log export as a download
-pub(super) fn export_response(export: &crate::trail::Export, format: &str, name: &str) -> Result<axum::response::Response, AppError> {
+pub(super) fn export_format(format: &str) -> Result<crate::trail::ExportFormat, AppError> {
+    match format {
+        "csv" => Ok(crate::trail::ExportFormat::Csv),
+        "json" | "" => Ok(crate::trail::ExportFormat::Json),
+        _ => Err(AppError::Bad("Unknown format: json or csv.".into())),
+    }
+}
+
+/// A log export as a download. The text was written while the log was read:
+/// it is handed over as it is.
+/// A log to export
+pub(super) enum ExportOf {
+    Security,
+    Audit { org_id: i64, org_name: String },
+}
+
+/// How much of an export waits to be sent before the reading of the log waits too
+const EXPORT_PART_BYTES: usize = 64 * 1024;
+
+/// Answers an export as it is read (#129): the log is read aside, on a
+/// connection of its own, and sent part by part; the server holds a few
+/// parts at most, whatever the size of the log. With `download`, a file to
+/// save under that name; without, the JSON document of the API. A reading
+/// that fails cuts the answer short: the document is then incomplete, and
+/// unsigned.
+pub(super) fn export_response(
+    st: &std::sync::Arc<super::AppState>,
+    what: ExportOf,
+    format: crate::trail::ExportFormat,
+    download: Option<&str>,
+) -> axum::response::Response {
+    use axum::body::{Body, Bytes};
     use axum::http::header;
     use axum::response::IntoResponse;
-    let (body, content_type, extension) = match format {
-        "csv" => (crate::trail::to_csv(export), "text/csv; charset=utf-8", "csv"),
-        "json" | "" => (
-            serde_json::to_string_pretty(export).map_err(anyhow::Error::from)?,
-            "application/json",
-            "json",
-        ),
-        _ => return Err(AppError::Bad("Unknown format: json or csv.".into())),
+
+    let (parts, waiting) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let db_path = st.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut pending = String::new();
+        let written = (|| -> anyhow::Result<()> {
+            let db = crate::db::Database::connect(&db_path)?;
+            let mut out = |part: &str| {
+                pending.push_str(part);
+                pending.len() < EXPORT_PART_BYTES || parts.blocking_send(Ok(Bytes::from(std::mem::take(&mut pending)))).is_ok()
+            };
+            match &what {
+                ExportOf::Security => db.export_security_into(format, &mut out)?,
+                ExportOf::Audit { org_id, org_name } => db.export_audit_into(*org_id, org_name, format, &mut out)?,
+            };
+            Ok(())
+        })();
+        let last = match written {
+            Ok(()) => Ok(Bytes::from(pending)),
+            Err(e) => {
+                tracing::error!("export interrupted: {e:#}");
+                Err(std::io::Error::other("the export could not be read to its end"))
+            }
+        };
+        let _ = parts.blocking_send(last);
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(waiting, |mut waiting| async move {
+        waiting.recv().await.map(|part| (part, waiting))
+    }));
+    let (content_type, extension) = match format {
+        crate::trail::ExportFormat::Csv => ("text/csv; charset=utf-8", "csv"),
+        crate::trail::ExportFormat::Json => ("application/json", "json"),
     };
-    let day = export.exported_at.get(..10).unwrap_or("export");
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"vulnizard-{name}-{day}.{extension}\"")),
-        ],
-        body,
-    )
-        .into_response())
+    let mut response = ([(header::CONTENT_TYPE, content_type)], body).into_response();
+    if let Some(name) = download {
+        let day = chrono::Utc::now().format("%Y-%m-%d");
+        if let Ok(value) = header::HeaderValue::from_str(&format!("attachment; filename=\"vulnizard-{name}-{day}.{extension}\"")) {
+            response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -552,7 +670,10 @@ pub struct ExportQuery {
 
 pub async fn security_log_export(State(st): St, User(user): User, Query(q): Query<ExportQuery>) -> ActionResult {
     require_admin(&user)?;
-    blocking(|| export_response(&st.db()?.export_security_log()?, &q.format, "security-log"))
+    blocking(|| {
+        let format = export_format(&q.format)?;
+        Ok(export_response(&st, ExportOf::Security, format, Some("security-log")))
+    })
 }
 
 /// Trail of account security events (second factors, requirement)
@@ -611,13 +732,13 @@ pub async fn users_bulk(
         if action == "assign" {
             let role = match field("role") {
                 "none" => None,
-                name => Some(crate::rbac::Role::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
+                name => Some(crate::rbac::Grant::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
             };
             let scope = field("scope");
             for id in &ids {
                 // Unknown ids are ignored
                 if db.get_account(*id)?.is_some() {
-                    apply_right(&db, *id, scope, role)?;
+                    apply_right(&db, &user, *id, scope, role)?;
                     done += 1;
                 }
             }
@@ -639,6 +760,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
         let db = st.db()?;
         let account = db.list_accounts()?.into_iter().find(|a| a.id == id).ok_or(AppError::NotFound)?;
         let rights = db.user_assignments(id)?;
+        let role_names = db.role_names()?;
         let choices = scope_choices(&db)?;
         let me = account.id == user.id;
         let mfa = db.mfa_status(id)?;
@@ -714,7 +836,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                                         _ => { span.muted { "every organization and project" } }
                                     }
                                 }
-                                td { (r.role) }
+                                td { (crate::db::role_label(&role_names, &r.role)) }
                                 td.right {
                                     form.inline method="post" action={ "/admin/users/" (id) "/assign" } {
                                         input type="hidden" name="scope" value=(scope);
@@ -729,7 +851,7 @@ pub async fn user_detail(State(st): St, User(user): User, Path(id): Path<i64>) -
                 }
                 form.row method="post" action={ "/admin/users/" (id) "/assign" } {
                     (scope_select(&choices, false))
-                    (role_select(false))
+                    (role_select(&db, false)?)
                     button type="submit" { "Give this right" }
                 }
                 p.muted { "A project right gives access to that project only: the user neither sees nor manages the others." }
@@ -780,9 +902,9 @@ pub async fn user_assign(
         db.get_account(id)?.ok_or(AppError::NotFound)?;
         let role = match form.role.as_str() {
             "none" => None,
-            name => Some(crate::rbac::Role::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
+            name => Some(crate::rbac::Grant::parse(name).ok_or_else(|| AppError::Bad("Unknown role.".into()))?),
         };
-        apply_right(&db, id, &form.scope, role)?;
+        apply_right(&db, &user, id, &form.scope, role)?;
         Ok(redirect(format!("/admin/users/{id}")))
     })
 }
@@ -963,12 +1085,18 @@ pub async fn sources_settings(State(st): St, User(user): User, Form(form): Form<
             return Err(AppError::Bad("Invalid API key.".into()));
         }
         let db = st.db()?;
+        let before = settings::effective(&st.config, &db)?.web.sync_interval_minutes;
         settings::set_sync_interval(&db, form.interval)?;
-        let _ = &st;
+        if before != form.interval {
+            trace(&db, &user, None, "instance_setting", &format!("synchronization every {before} -> {} minutes", form.interval))?;
+        }
+        // The key itself is never written in the log
         if !form.clear_nvd_api_key.is_empty() {
             settings::set_nvd_api_key(&db, "")?;
+            trace(&db, &user, None, "instance_setting", "NVD API key removed")?;
         } else if !key.is_empty() {
             settings::set_nvd_api_key(&db, key)?;
+            trace(&db, &user, None, "instance_setting", "NVD API key set")?;
         }
         Ok(redirect("/admin/sources".into()))
     })
@@ -987,8 +1115,14 @@ pub async fn source_action(
     blocking(|| {
         let db = st.db()?;
         match form.action.as_str() {
-            "enable" => settings::set_source_enabled(&st.config, &db, &source, true)?,
-            "disable" => settings::set_source_enabled(&st.config, &db, &source, false)?,
+            "enable" => {
+                settings::set_source_enabled(&st.config, &db, &source, true)?;
+                trace(&db, &user, None, "instance_setting", &format!("source {source} enabled"))?;
+            }
+            "disable" => {
+                settings::set_source_enabled(&st.config, &db, &source, false)?;
+                trace(&db, &user, None, "instance_setting", &format!("source {source} disabled"))?;
+            }
             "sync" => {
                 return Ok(match st.request_sync(&db, Some(source.clone()), user.id) {
                     Ok(_) => flash_redirect(&st, "/admin/sources", &format!("Synchronization of {source} requested.")),
@@ -1139,13 +1273,13 @@ pub struct McpForm {
 pub async fn mcp_save(State(st): St, User(user): User, Form(form): Form<McpForm>) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        settings::set_mcp(
-            &st.db()?,
-            settings::McpSettings {
-                http_enabled: !form.http_enabled.is_empty(),
-                allow_write: !form.allow_write.is_empty(),
-            },
-        )?;
+        let db = st.db()?;
+        let wanted = settings::McpSettings { http_enabled: !form.http_enabled.is_empty(), allow_write: !form.allow_write.is_empty() };
+        if settings::mcp(&db)? != wanted {
+            settings::set_mcp(&db, wanted)?;
+            let said = |on: bool| if on { "on" } else { "off" };
+            trace(&db, &user, None, "instance_setting", &format!("MCP over HTTP {}, writing {}", said(wanted.http_enabled), said(wanted.allow_write)))?;
+        }
         Ok(redirect("/admin/mcp".into()))
     })
 }
@@ -1177,6 +1311,8 @@ fn preset(key: &str) -> Option<(&'static str, &'static str, &'static str, &'stat
             "openid email profile",
         )),
         "gitlab" => Some(("GitLab", "gitlab", "https://gitlab.com", "openid email profile")),
+        // Not OpenID Connect: OAuth 2.0, the identity is read from the API
+        "github" => Some(("GitHub", "github", "https://github.com", "read:user user:email read:org")),
         _ => None,
     }
 }
@@ -1188,7 +1324,7 @@ pub(super) fn is_public_issuer(issuer: &str) -> bool {
         return false;
     };
     match url.host_str() {
-        Some("accounts.google.com") | Some("gitlab.com") => true,
+        Some("accounts.google.com") | Some("gitlab.com") | Some("github.com") => true,
         Some("login.microsoftonline.com") => ["/common", "/consumers", "/organizations"]
             .iter()
             .any(|shared| url.path().starts_with(shared)),
@@ -1255,11 +1391,14 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
             return scim_page(&st, &db, &user, None, q.new.is_some());
         }
         let providers = db.list_sso_providers()?;
+        let role_names = db.role_names()?;
+        let password_allowed = settings::password_sign_in(&db)?;
         let from_config = st.config.oidc.as_ref().map(Provider::from_config);
         let editing = q.edit.as_deref().and_then(|slug| providers.iter().find(|p| p.slug == slug));
         let preset = q.preset.as_deref().and_then(preset);
         // The form only shows when a provider is being added or edited
         let show_form = editing.is_some() || preset.is_some() || q.new.is_some();
+        let github_form = editing.is_some_and(|p| p.kind == crate::db::ProviderKind::GitHub) || q.preset.as_deref() == Some("github");
         let (name, slug, issuer, scopes) = match (editing, preset) {
             (Some(p), _) => (p.name.as_str(), p.slug.as_str(), p.issuer.as_str(), p.scopes.as_str()),
             (None, Some((name, slug, issuer, scopes))) => (name, slug, issuer, scopes),
@@ -1277,7 +1416,7 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                     td { (p.issuer) div.muted { "Redirect URI: " code { (super::oidc::redirect_uri(&st, &p.slug)) } } }
                     td {
                         (scope_text(p.scope, &p.scope_label))
-                        @if let Some(role) = &p.default_role { div.muted { "default role: " (role) } }
+                        @if let Some(role) = &p.default_role { div.muted { "default role: " (crate::db::role_label(&role_names, role)) } }
                     }
                     td {
                         @if p.allowed_domains.is_empty() { span.muted { "any" } } @else { (p.allowed_domains.join(", ")) }
@@ -1287,7 +1426,11 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                         @if p.link_existing_accounts { ", links local accounts" }
                         @if let Some(group) = &p.admin_group { ", admins: " code { (group) } }
                     }
-                    td { @if p.enabled { "enabled" } @else { span.muted { "disabled" } } }
+                    td {
+                        @if p.enabled { "enabled" } @else { span.muted { "disabled" } }
+                        @if p.kind == crate::db::ProviderKind::GitHub { div.muted { "GitHub (OAuth 2.0)" } }
+                        @if p.require_mfa { div.muted { "two factors required" } }
+                    }
                     td.right.actions {
                         @if p.from_config {
                             span.muted { "configuration file" }
@@ -1316,8 +1459,12 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                 (admin_tabs("sso"))
                 (sso_tabs(false))
                 p.muted {
+                    "Checked signature of the ID token, GitHub, sign-out at the provider, two factors required: "
+                    (views::beta(&crate::beta::SSO))
+                }
+                p.muted {
                     "Any OpenID Connect provider can be added: your own identity provider (Pocket-ID, Keycloak, Authentik, "
-                    "Entra ID…) or a public one such as Google. A provider belongs to the whole instance, an organization or a "
+                    "Entra ID…) or a public one such as Google; GitHub, which is not OpenID Connect, has its own kind. A provider belongs to the whole instance, an organization or a "
                     "single project: the accounts it creates only exist there, and only instance accounts can hold instance rights."
                 }
                 div.scroll {
@@ -1335,16 +1482,41 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                 }
 
                 @if !show_form {
+                    h2 { "Sign-in with a password" }
+                    @if password_allowed {
+                        p.muted {
+                            "Accounts with a password sign in with it. Refused, the instance is entered through the providers above "
+                            "(and passkeys); nobody registers with a password, and the API takes tokens only. "
+                            "On the server, " code { "vulnizard user password-sign-in on" } " allows it again."
+                        }
+                        form.inline method="post" action="/admin/password-sign-in" {
+                            input type="hidden" name="allowed" value="0";
+                            button.small.danger type="submit" { "Refuse passwords" }
+                        }
+                    } @else {
+                        p { strong { "Refused: " } "the instance is entered through its providers." }
+                        form.inline method="post" action="/admin/password-sign-in" {
+                            input type="hidden" name="allowed" value="1";
+                            button.small type="submit" { "Allow passwords again" }
+                        }
+                    }
                     p { strong { "Add a provider: " } }
                     div.chips {
                         a href="/admin/sso?new=1" { "Generic OpenID Connect" }
-                        @for (key, label) in [("google", "Google"), ("microsoft", "Microsoft Entra ID"), ("gitlab", "GitLab")] {
+                        @for (key, label) in [("google", "Google"), ("microsoft", "Microsoft Entra ID"), ("gitlab", "GitLab"), ("github", "GitHub")] {
                             a href={ "/admin/sso?preset=" (key) } { (label) }
                         }
                     }
                 } @else {
                     h2 { @if let Some(p) = editing { "Edit " (p.name) } @else { "Add a provider" } }
                     form.stack.card method="post" action="/admin/sso" {
+                        label {
+                            "Kind"
+                            select name="kind" {
+                                option value="oidc" selected[!github_form] { "OpenID Connect" }
+                                option value="github" selected[github_form] { "GitHub or GitHub Enterprise Server (OAuth 2.0)" }
+                            }
+                        }
                         label { "Button label" input type="text" name="name" value=(name) maxlength="40" required; }
                         label {
                             "Identifier (used in the redirect URI)"
@@ -1369,6 +1541,17 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                                         (role.as_str()) " — " (role.description())
                                     }
                                 }
+                                @let composed = db.all_custom_roles()?;
+                                @if !composed.is_empty() {
+                                    optgroup label="Composed roles" {
+                                        @for custom in &composed {
+                                            @let value = custom.grant().stored();
+                                            option value=(value) selected[editing.is_some_and(|p| p.default_role.as_deref() == Some(value.as_str()))] {
+                                                (custom.name) @if let Some(org) = &custom.org { " (" (org) " only)" }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         label { "Issuer URL" input type="url" name="issuer" value=(issuer) required placeholder="https://id.example.org"; }
@@ -1391,8 +1574,21 @@ pub async fn sso(State(st): St, User(user): User, Query(q): Query<SsoQuery>) -> 
                             " Link to the local account with the same username (trusted providers only)"
                         }
                         label {
-                            "Administrators group (optional, from the “groups” claim; instance providers only)"
+                            "Administrators group (optional, from the “groups” claim, or a GitHub organization; instance providers only)"
                             input type="text" name="admin_group" value=[editing.and_then(|p| p.admin_group.as_deref())];
+                        }
+                        label.check {
+                            input type="checkbox" name="require_mfa" value="1" checked[editing.is_some_and(|p| p.require_mfa)];
+                            " Refuse a sign-in the provider does not say was made with two factors"
+                        }
+                        label {
+                            "Authentication contexts that count as two factors (optional " code { "acr" } " values, comma-separated)"
+                            input type="text" name="mfa_acr" value=[editing.map(|p| p.mfa_acr.join(", "))];
+                        }
+                        p.muted {
+                            "Two factors are recognized when the ID token carries " code { "\"mfa\"" } " in its " code { "amr" }
+                            " claim, or one of the " code { "acr" } " values above; with GitHub, when the account has two-factor "
+                            "authentication on. Many providers say nothing: check with one account before requiring it."
                         }
                         div.row {
                             button type="submit" { @if editing.is_some() { "Save" } @else { "Add provider" } }
@@ -1421,6 +1617,7 @@ fn scim_page(
 ) -> HtmlResult {
     let tokens = db.list_scim_tokens()?;
     let groups = db.scim_all_groups()?;
+    let role_names = db.role_names()?;
     let choices = scope_choices(db)?;
     let endpoint = format!("{}/scim/v2", st.config.web.base_url.trim_end_matches('/'));
     let mut group_rows = Vec::new();
@@ -1511,7 +1708,7 @@ fn scim_page(
                             td {
                                 @for role in roles {
                                     form.row method="post" action={ "/admin/sso/scim/groups/" (group.id) "/roles/" (role.id) "/delete" } {
-                                        span { strong { (role.role) } " on " (role.label) }
+                                        span { strong { (crate::db::role_label(&role_names, &role.role)) } " on " (role.label) }
                                         button.small.danger type="submit" { "Remove" }
                                     }
                                 }
@@ -1519,9 +1716,7 @@ fn scim_page(
                                     select name="scope" {
                                         @for (value, label) in &choices { option value=(value) { (label) } }
                                     }
-                                    select name="role" {
-                                        @for role in crate::rbac::Role::ALL.iter().rev() { option value=(role.as_str()) selected[*role == crate::rbac::Role::Viewer] { (role.as_str()) } }
-                                    }
+                                    (role_select(db, false)?)
                                     button.small type="submit" { "Give" }
                                 }
                             }
@@ -1552,6 +1747,7 @@ pub async fn scim_token_create(State(st): St, User(user): User, Form(form): Form
         let scope = parse_scope(&db, &form.scope)?;
         let (token, hash) = auth::new_token();
         db.create_scim_token(name, &hash, scope)?;
+        trace(&db, &user, None, "scim_token", &format!("created: {name} ({})", place(&db, scope)))?;
         scim_page(&st, &db, &user, Some(&token), false)
     })
 }
@@ -1559,7 +1755,9 @@ pub async fn scim_token_create(State(st): St, User(user): User, Form(form): Form
 pub async fn scim_token_delete(State(st): St, User(user): User, Path(id): Path<i64>) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        st.db()?.delete_scim_token(id)?;
+        let db = st.db()?;
+        db.delete_scim_token(id)?;
+        trace(&db, &user, None, "scim_token", &format!("removed: token {id}"))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1580,8 +1778,10 @@ pub async fn scim_group_role_set(
     blocking(|| {
         let db = st.db()?;
         let scope = parse_scope(&db, &form.scope)?;
-        let role = crate::rbac::Role::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
+        let role = crate::rbac::Grant::parse(&form.role).ok_or_else(|| AppError::Bad("Unknown role.".into()))?;
         db.set_group_role(group_id, scope, role).map_err(AppError::bad)?;
+        let given = crate::db::role_label(&db.role_names()?, &role.stored());
+        trace(&db, &user, None, "group_role", &format!("group {group_id}: {given} on {}", place(&db, scope)))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1593,9 +1793,11 @@ pub async fn scim_group_role_remove(
 ) -> ActionResult {
     require_admin(&user)?;
     blocking(|| {
-        if !st.db()?.remove_group_role(group_id, role_id)? {
+        let db = st.db()?;
+        if !db.remove_group_role(group_id, role_id)? {
             return Err(AppError::NotFound);
         }
+        trace(&db, &user, None, "group_role", &format!("group {group_id}: a role removed"))?;
         Ok(redirect("/admin/sso?tab=scim".into()))
     })
 }
@@ -1621,6 +1823,12 @@ pub struct ProviderForm {
     scope: String,
     #[serde(default)]
     default_role: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    require_mfa: String,
+    #[serde(default)]
+    mfa_acr: String,
 }
 
 pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<ProviderForm>) -> ActionResult {
@@ -1634,7 +1842,11 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
         };
         let default_role = match form.default_role.as_str() {
             "" => None,
-            name => Some(crate::rbac::Role::parse(name).ok_or_else(|| bad("Unknown role."))?.as_str().to_string()),
+            name => {
+                let grant = crate::rbac::Grant::parse(name).ok_or_else(|| bad("Unknown role."))?;
+                db.resolve_grant(grant, db.org_of_scope(scope)?).map_err(|_| bad("This role cannot be given there."))?;
+                Some(grant.stored())
+            }
         };
         let provider = Provider {
             slug: form.slug.trim().to_lowercase(),
@@ -1654,7 +1866,14 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             scope,
             scope_label: String::new(),
             default_role,
+            kind: crate::db::ProviderKind::parse(&form.kind).ok_or_else(|| bad("Unknown kind of provider."))?,
+            require_mfa: !form.require_mfa.is_empty(),
+            mfa_acr: crate::db::normalize_acr(&form.mfa_acr),
         };
+        let github = provider.kind == crate::db::ProviderKind::GitHub;
+        if provider.mfa_acr.len() > 20 || provider.mfa_acr.iter().any(|acr| acr.len() > 200) {
+            return Err(bad("Invalid authentication context value."));
+        }
         if !auth::valid_slug(&provider.slug, 1, 32) || provider.slug == CONFIG_PROVIDER {
             return Err(bad("Identifier: letters, digits, '-', '_' or '.' (\"config\" is reserved)."));
         }
@@ -1665,7 +1884,10 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             return Err(bad("Invalid client ID or secret."));
         }
         super::oidc::check_issuer(&provider.issuer).map_err(|_| bad("The issuer must be an https URL."))?;
-        if !provider.scopes.split(' ').any(|s| s == "openid") || provider.scopes.len() > 300 {
+        if provider.scopes.len() > 300 {
+            return Err(bad("Too many scopes."));
+        }
+        if !github && !provider.scopes.split(' ').any(|s| s == "openid") {
             return Err(bad("Scopes must include \"openid\"."));
         }
         if provider.allowed_domains.iter().any(|d| !d.contains('.') || d.len() > 100) || provider.allowed_domains.len() > 50 {
@@ -1682,6 +1904,71 @@ pub async fn sso_save(State(st): St, User(user): User, Form(form): Form<Provider
             ));
         }
         db.save_sso_provider(&provider).map_err(AppError::bad)?;
+        // What a provider lets in is said; its secret never is
+        trace(
+            &db,
+            &user,
+            None,
+            "sso_provider",
+            &format!(
+                "saved: {} ({}, {}{}{})",
+                provider.slug,
+                provider.issuer,
+                place(&db, provider.scope),
+                if provider.auto_create { ", creates accounts" } else { "" },
+                if provider.require_mfa { ", two factors required" } else { "" }
+            ),
+        )?;
+        Ok(redirect("/admin/sso".into()))
+    })
+}
+
+#[derive(Deserialize)]
+pub struct PasswordSignInForm {
+    #[serde(default)]
+    allowed: String,
+}
+
+/// Allows or refuses the sign-in with a password. It is only refused by an
+/// administrator who is signed in through a provider of the instance at that
+/// moment: one who could not come back that way would lock everybody out.
+pub async fn password_sign_in(
+    State(st): St,
+    User(user): User,
+    parts: axum::http::request::Parts,
+    Form(form): Form<PasswordSignInForm>,
+) -> ActionResult {
+    require_admin(&user)?;
+    blocking(|| {
+        let db = st.db()?;
+        let allowed = form.allowed == "1";
+        if !allowed {
+            let through = super::session_token(&parts)
+                .map(|token| db.session_provider(&auth::hash_token(&token)))
+                .transpose()?
+                .flatten()
+                .map(|(slug, _)| slug);
+            let of_instance = |slug: &str| {
+                super::oidc::enabled_providers(&st, &db)
+                    .map(|providers| providers.iter().any(|p| p.slug == slug && p.scope == crate::db::Scope::Instance))
+            };
+            if !through.as_deref().map(of_instance).transpose()?.unwrap_or(false) {
+                return Err(AppError::Bad(
+                    "Sign in through a single sign-on provider of the instance first: refusing passwords from a session \
+                     opened with one would leave you no way back."
+                        .into(),
+                ));
+            }
+        }
+        if settings::password_sign_in(&db)? != allowed {
+            settings::set_password_sign_in(&db, allowed)?;
+            db.log_security_event(
+                &crate::db::Actor::user(user.id, &user.username),
+                None,
+                "password_sign_in",
+                Some(if allowed { "allowed" } else { "refused" }),
+            )?;
+        }
         Ok(redirect("/admin/sso".into()))
     })
 }
@@ -1704,6 +1991,7 @@ pub async fn sso_action(
         if !found {
             return Err(AppError::NotFound);
         }
+        trace(&db, &user, None, "sso_provider", &format!("{}d: {slug}", form.action))?;
         Ok(redirect("/admin/sso".into()))
     })
 }

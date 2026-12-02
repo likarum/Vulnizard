@@ -222,13 +222,47 @@ header.top .user { display: flex; flex-wrap: wrap; justify-content: flex-end; ga
 header.top .user a { padding: 4px 10px; border-radius: 6px; color: var(--text); }
 header.top .user a:hover { background: var(--bg); text-decoration: none; }
 header.top .user a.active { background: var(--bg); font-weight: 600; color: var(--accent); }
+/* Actions of the header shown as icons: the name is in the title and the accessible name */
+svg.icon { display: block; }
+header.top a.icon, header.top button.icon, label.menu-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: none; color: var(--text); cursor: pointer;
+}
+/* The same in a list: save and remove */
+table.list button.icon {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; vertical-align: middle;
+  padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); cursor: pointer; font-size: 13px;
+}
+table.list button.icon svg.icon { width: 16px; height: 16px; }
+table.list button.icon.labelled { padding: 3px 8px; font-weight: 400; }
+table.list button.icon:hover { color: var(--accent); border-color: var(--accent); }
+table.list button.icon.danger { color: var(--danger); }
+table.list button.icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+table.list td.icons { white-space: nowrap; }
+/* A package the advisories know under the name of an application */
+form.inline.candidate { display: block; margin-top: 4px; }
+form.inline.candidate button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.list td.icons form.inline { display: inline; margin-left: 4px; }
+header.top a.icon:hover, header.top button.icon:hover, label.menu-btn:hover { background: var(--bg); color: var(--accent); border-color: var(--accent); }
+header.top a.icon.active { color: var(--accent); border-color: var(--accent); }
+header.top .sync button.icon { color: var(--muted); padding: 3px; border: none; }
+header.top .sync svg.icon { width: 15px; height: 15px; }
 /* Invitations waiting for an answer */
 header.top .user a.invited { border: 1px solid var(--accent); color: var(--accent); font-size: 13px; padding: 2px 9px; }
 
 .sync { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 
 /* Two visibly separate sides: what I run (products) / reference information */
+header.top { position: relative; }
 header.top .zones { display: flex; flex-wrap: wrap; border-top: 1px solid var(--border); }
+/* Wide enough: the views follow the two menus on the same line, as one zone */
+.menu-panel { display: contents; }
+.zone.product.head { flex: none; padding-right: 0; }
+.zone.product.views { padding-left: 6px; }
+/* The button of the menu exists only where the views are folded away (see below) */
+.menu-toggle { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+label.menu-btn { display: none; margin-left: auto; }
+.menu-toggle:focus-visible + label.menu-btn { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Tight enough for the products side to hold on one row in a 1280 px window,
    with both menus and every view */
 .zone { display: flex; flex-wrap: wrap; align-items: center; gap: 1px; padding: 6px 10px 9px 24px; }
@@ -399,6 +433,16 @@ table.dense col.who { width: 11%; }
 table.dense col.app { width: 14%; }
 table.dense col.project { width: 10%; }
 .scroll { overflow-x: auto; }
+
+/* A feature not tried against the real thing: the word and an icon, a link to a filled issue */
+.beta {
+  display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 7px;
+  border-radius: 999px; border: 1px solid var(--badge-medium); background: var(--badge-medium); color: var(--badge-medium-ink);
+  font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; text-decoration: none;
+  vertical-align: middle; white-space: nowrap;
+}
+.beta .icon { width: 12px; height: 12px; }
+.beta:hover, .beta:focus { filter: brightness(1.08); text-decoration: none; }
 
 /* A small "i" that shows a note in a bubble under the pointer, on keyboard focus and on touch */
 .info { position: relative; display: inline-block; margin-left: 6px; vertical-align: middle; }
@@ -603,6 +647,8 @@ form.stack input[type="checkbox"], form.stack input[type="radio"] { width: auto;
 /* ---------- charts ---------- */
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 8px; }
 .charts .card { margin: 0; }
+/* The four charts of the Overview: two by two, one column on a phone */
+@media (min-width: 761px) { .charts.figures { grid-template-columns: repeat(2, 1fr); } }
 .card h3 { margin: 0 0 10px; font-size: 14px; }
 .card h3 small { font-weight: 400; color: var(--muted); }
 .chart svg { max-width: 100%; height: auto; display: block; }
@@ -738,6 +784,31 @@ footer.bottom {
 footer.bottom a { color: var(--muted); text-decoration: underline; }
 footer.bottom a:hover { color: var(--accent); }
 
+/* ---------- Not wide enough for the whole menu ----------
+   When the views do not hold on one line with the two menus (filter.js
+   measures it and sets `folded`), they fold with the CVE database behind a
+   three-line button and unroll as one vertical menu over the page. Without
+   the script nothing folds: the menu takes the lines it needs. */
+header.top.folded label.menu-btn { display: inline-flex; }
+header.top.folded .zone.product.head { flex: 1; flex-wrap: nowrap; padding-right: 24px; }
+header.top.folded .menu-panel {
+  display: none;
+  position: absolute; left: 0; right: 0; top: 100%; z-index: 40;
+  flex-direction: column;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 14px 28px rgba(0, 0, 0, 0.28);
+}
+header.top.folded:has(.menu-toggle:checked) .menu-panel { display: flex; }
+header.top.folded:has(.menu-toggle:checked) label.menu-btn { color: var(--accent); border-color: var(--accent); }
+header.top.folded .menu-panel .zone {
+  display: flex; flex: none; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px;
+  margin: 0; padding: 8px 14px 10px; box-shadow: none; border-left: none;
+}
+header.top.folded .menu-panel .zone.info { border-top: 1px solid var(--border); }
+header.top.folded .menu-panel .zone a { padding: 8px 10px; font-size: 15px; }
+header.top.folded .menu-panel .zone-label { margin: 2px 0 4px 10px; }
+
 /* ---------- Narrow screens (phones) ----------
    The layout is the desktop one made to fit: navigation on single scrolling
    lines, forms in one column, and tables shown as one card per row. */
@@ -753,20 +824,10 @@ footer.bottom a:hover { color: var(--accent); }
 
   header.top .bar { padding: 8px 12px; gap: 6px 12px; }
   header.top .user { margin-left: 0; width: 100%; justify-content: flex-end; }
-  header.top .zones { flex-direction: column; flex-wrap: nowrap; }
-  .zone, .zone.product {
-    flex: none;
-    flex-wrap: nowrap;
-    min-width: 0;
-    max-width: 100%;
-    overflow-x: auto;
-    padding: 6px 12px 8px;
-    scrollbar-width: none;
-  }
-  .zone::-webkit-scrollbar { display: none; }
-  .zone.info { border-left: none; border-top: 1px solid var(--border); }
+  .zone.product.head { padding: 6px 12px 8px; }
+  header.top.folded .zone.product.head { padding-right: 12px; }
   .zone-label { flex: none; }
-  details.menu { flex: none; }
+  details.menu { flex: none; min-width: 0; }
   /* Two menus side by side: a long name is cut so that the second one stays in sight */
   details.menu summary { min-width: 0; max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   details.menu ul { position: fixed; left: 12px; right: 12px; top: auto; min-width: 0; }

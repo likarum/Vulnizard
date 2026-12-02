@@ -1,4 +1,5 @@
 mod auth;
+mod beta;
 mod changes;
 mod completions;
 mod config;
@@ -264,6 +265,12 @@ enum UserAction {
     Suspend { username: String },
     /// Resume a suspended web account
     Resume { username: String },
+    /// Allow (`on`) or refuse (`off`) the sign-in with a password on the whole
+    /// instance. `on` is the way back when the sign-on provider is lost.
+    PasswordSignIn {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -841,7 +848,8 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
                 anyhow::bail!("Username: 3 to 32 letters, digits, '-', '_' or '.'");
             }
             let hash = auth::hash_password(&read_password(password_stdin, &username)?)?;
-            db.create_account(&username, email.as_deref(), &hash, admin)?;
+            let id = db.create_account(&username, email.as_deref(), &hash, admin)?;
+            db.log_security_event(&db::Actor::system("cli"), Some(id), "account_created", Some(if admin { "on the server, as an administrator" } else { "on the server" }))?;
             println!("Account '{}' created{}", username, if admin { " (admin)" } else { "" });
         }
         // Each command is one operation on the account, recorded under its own name
@@ -891,6 +899,14 @@ fn cmd_user(db: &Database, action: UserAction) -> Result<()> {
             db.set_disabled(id, true)?;
             db.log_security_event(&db::Actor::system("cli"), Some(id), "account_suspended", None)?;
             println!("'{name}' is suspended: it can no longer sign in (nothing of it is deleted)");
+        }
+        UserAction::PasswordSignIn { state } => {
+            let allowed = state == "on";
+            if settings::password_sign_in(db)? != allowed {
+                settings::set_password_sign_in(db, allowed)?;
+                db.log_security_event(&db::Actor::system("cli"), None, "password_sign_in", Some(if allowed { "allowed" } else { "refused" }))?;
+            }
+            println!("Sign-in with a password is {}", if allowed { "allowed" } else { "refused: accounts sign in through the providers" });
         }
         UserAction::Resume { username } => {
             let (id, name) = web_account(db, &username)?;

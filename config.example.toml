@@ -71,3 +71,6 @@ allow_private_webhooks = false
 # link_existing_accounts = false     # link to the local account of the same username (trusted providers only)
 # admin_group = "vulnizard-admins"   # members of this group are administrators (synced at each login)
 # allowed_domains = ["example.org"]  # only verified emails of these domains may sign in
+# kind = "oidc"                     # "github" for GitHub or GitHub Enterprise Server (issuer: https://github.com)
+# require_mfa = false                # refuse a sign-in the provider does not say was made with two factors
+# mfa_acr = []                       # acr values that count as two factors, besides amr holding "mfa"

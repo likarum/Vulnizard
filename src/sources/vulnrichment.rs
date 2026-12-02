@@ -19,6 +19,8 @@ const METADATA_KEY_LAST_SYNC: &str = "vulnrichment_last_sync";
 
 pub struct VulnrichmentSource {
     client: reqwest::blocking::Client,
+    /// Where the commits of the repository are listed (a local server in tests)
+    commits_url: String,
 }
 
 impl VulnrichmentSource {
@@ -39,7 +41,7 @@ impl VulnrichmentSource {
             .build()
             .expect("Failed to create HTTP client");
 
-        Self { client }
+        Self { client, commits_url: GITHUB_API_COMMITS.to_string() }
     }
 
     /// Full sync: streams the repository tarball and reads the CVE files as
@@ -92,8 +94,9 @@ impl VulnrichmentSource {
         // Fetch commits since last sync
         let commits_url = format!(
             "{}?since={}&per_page=100",
-            GITHUB_API_COMMITS,
-            since.to_rfc3339()
+            self.commits_url,
+            // "Z", not "+00:00": a plus sign in a query reads as a space
+            since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         );
 
         tracing::debug!("Fetching commits since {}", since);
@@ -130,7 +133,10 @@ impl VulnrichmentSource {
 
         if commits.is_empty() {
             println!("  No new commits since last sync");
-            return Ok(result);
+            // The source was asked: it waits its day again. Without the date,
+            // every cycle asked the API anew for as long as nothing was pushed.
+            db.set_metadata(METADATA_KEY_LAST_SYNC, &Utc::now().to_rfc3339())?;
+            return Ok(SyncResult::unchanged());
         }
 
         // Get modified CVE files from each commit
@@ -145,7 +151,7 @@ impl VulnrichmentSource {
             }
 
             // Get commit details to see modified files
-            let commit_url = format!("{}/{}", GITHUB_API_COMMITS, commit.sha);
+            let commit_url = format!("{}/{}", self.commits_url, commit.sha);
 
             let commit_response = self
                 .client
@@ -288,7 +294,7 @@ impl VulnrichmentSource {
     fn get_latest_commit_sha(&self) -> Result<Option<String>> {
         let response = self
             .client
-            .get(format!("{}?per_page=1", GITHUB_API_COMMITS))
+            .get(format!("{}?per_page=1", self.commits_url))
             .header("Accept", "application/vnd.github.v3+json")
             .send()?;
 
@@ -456,6 +462,31 @@ struct SsvcData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::testserver::{Answer, Server};
+
+    /// #81: a pass that finds no new commit is recorded, so that the next
+    /// cycles wait instead of asking the API again
+    #[test]
+    fn a_pass_without_new_commits_is_dated() {
+        let server = Server::start(|_| Answer::ok("[]"));
+        let db = Database::open_in_memory().unwrap();
+        db.set_metadata(METADATA_KEY_LAST_COMMIT, "abc").unwrap();
+        let mut source = VulnrichmentSource::new();
+        source.commits_url = format!("{}/commits", server.url);
+        let since = Utc::now() - chrono::Duration::days(2);
+
+        let result = source.incremental_sync(&db, since).unwrap();
+        assert!(result.unchanged && result.total() == 0);
+        let asked = server.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].path.contains("since=") && asked[0].path.ends_with("Z&per_page=100"), "{}", asked[0].path);
+        assert!(db.get_metadata(METADATA_KEY_LAST_SYNC).unwrap().is_some(), "the pass is dated");
+
+        // Asked again within the day by a cycle: it is skipped without a request
+        let opts = SyncOptions::new(12).with_last_sync(Some(Utc::now()));
+        assert!(source.sync(&db, &opts).unwrap().skipped);
+        assert_eq!(server.asked().len(), 1);
+    }
 
     #[test]
     fn test_extract_cve_id_from_path() {

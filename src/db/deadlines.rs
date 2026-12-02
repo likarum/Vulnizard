@@ -110,6 +110,23 @@ impl Database {
         Ok(true)
     }
 
+    /// The last changes of the delays that apply to an organization — its own
+    /// and those of the instance — most recent first: (when, what, who). Read
+    /// from the security log, where each change is written.
+    pub fn delay_changes(&self, org_name: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
+        let own = format!("organization {org_name}: ");
+        let mut stmt = self.conn().prepare(
+            "SELECT at, detail, actor FROM security_events
+             WHERE event = 'remediation_delays'
+               AND (substr(detail, 1, 10) = 'instance: ' OR substr(detail, 1, length(?1)) = ?1)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![own, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Delays of the instance and of every organization, read at once: what
     /// a list or a count spanning several organizations resolves each entry
     /// with ([`Policies::deadline`], [`crate::deadlines::tracks`]).
@@ -175,7 +192,7 @@ impl Database {
         let policies = self.deadline_policies()?;
         let mut tally = Tally::new(today, period_days);
         let mut stmt = self.conn().prepare(&format!(
-            "SELECT o.name, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), first.at, said.status, said.at, g.removed
+            "SELECT o.name, c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), COALESCE(first.since, first.at), said.status, said.at, g.removed
              FROM (
                  SELECT e.entry_id,
                         MIN(e.id) AS first_id,
@@ -279,6 +296,7 @@ mod tests {
     /// Makes everything recorded so far ten days old
     fn ten_days_ago(db: &Database) {
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-10 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-10 days')", []).unwrap();
     }
 
@@ -438,6 +456,11 @@ mod tests {
         assert!(db.set_org_delay_override(acme, &DelayOverride::default(), &actor).unwrap());
         assert_eq!(db.org_delays(acme).unwrap().critical, 3);
 
+        // The organization reads its own changes and those of the instance, and no other's
+        let changes = db.delay_changes("acme", 10).unwrap();
+        assert!(changes.len() >= 2 && changes.iter().all(|(_, detail, _)| detail.starts_with("organization acme: ") || detail.starts_with("instance: ")), "{changes:?}");
+        assert!(db.delay_changes("ac", 10).unwrap().iter().all(|(_, detail, _)| detail.starts_with("instance: ")));
+
         // Every change is in the security log, with who made it (latest first)
         let logged: Vec<_> = db
             .list_security_events(None, 100)
@@ -496,6 +519,7 @@ mod tests {
         }
         // Detected 20 days ago: the two critical ones are 13 days late, the exploited high one 6
         db.conn().execute("UPDATE watchlist_entries SET created_at = datetime('now', '-20 days')", []).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime('now', '-20 days')", []).unwrap();
 
         let all = db.figures(Some(alice), None, None, 90).unwrap();
@@ -558,6 +582,7 @@ mod tests {
         assert_eq!((removed.open.total, removed.overdue.total, removed.overdue_days), (0, 0, Lateness::default()));
         assert_eq!((removed.resolved, removed.resolved_avg_days), (decided.resolved, decided.resolved_avg_days));
         // Out of the period, a decision is not counted: an average of nothing is not a zero
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime(at, '-40 days')", []).unwrap();
         let month = db.figures(Some(alice), Some(elsewhere), None, 30).unwrap();
         assert_eq!((month.resolved.total, month.resolved_avg_days.total, month.resolved_avg_days.critical), (0, None, None));
@@ -572,6 +597,7 @@ mod tests {
         again.id = Some(db.create_application(&again).unwrap());
         db.scan_app_for_cves(&again).unwrap();
         db.set_watchlist_status(infra, entry(infra, "CVE-2024-8002"), CveStatus::Treated, &actor, None).unwrap();
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET at = datetime(at, '-3 days') WHERE kind = 'detected'", []).unwrap();
         let today = chrono::Utc::now().date_naive();
         let mut compared = 0;

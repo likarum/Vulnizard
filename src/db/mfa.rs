@@ -93,6 +93,7 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("second_step_locked", "Second step locked after too many wrong answers"),
     ("mfa_reset", "Two-step sign-in reset"),
     ("password_reset", "Password reset by an administrator"),
+    ("password_reset_email", "Password reset with a link sent by e-mail"),
     ("account_reset", "Account reset: new password, second factors, sessions and tokens removed"),
     ("account_suspended", "Account suspended"),
     ("account_resumed", "Account resumed"),
@@ -102,7 +103,22 @@ pub const SECURITY_EVENTS: &[(&str, &str)] = &[
     ("invitation_declined", "Invitation declined"),
     ("invitation_cancelled", "Invitation cancelled"),
     ("remediation_delays", "Remediation deadlines changed"),
+    ("account_limits", "Limits of accounts and organizations changed"),
+    ("password_sign_in", "Sign-in with a password allowed or refused"),
+    ("inactivity_delay", "Delay before unused accounts are suspended changed"),
     ("project_limits", "Limits of a project changed"),
+    ("account_created", "Account created"),
+    ("administrator", "Administrator right given or removed"),
+    ("right_changed", "Role given, changed or removed"),
+    ("sso_provider", "Sign-on provider added, changed or removed"),
+    ("scim_token", "Provisioning token created or removed"),
+    ("group_role", "Role of a provisioned group given or removed"),
+    ("api_token", "API token created or removed"),
+    ("instance_setting", "Setting of the instance changed"),
+    ("organization", "Organization created or deleted"),
+    ("project", "Project created or deleted"),
+    ("role_defined", "Role composed or changed"),
+    ("role_removed", "Composed role removed"),
 ];
 
 #[derive(Debug, Clone)]
@@ -206,6 +222,8 @@ const MAX_PENDING_PASSKEY_LOGINS: i64 = 10_000;
 const KEY_REQUIRE_MFA: &str = "setting.require_mfa";
 /// Wrong codes accepted before the pending check is dropped
 pub const MAX_MFA_ATTEMPTS: i64 = 5;
+/// Minutes the key of an authenticator shown at enrolment waits for its first code
+pub const PENDING_TOTP_MINUTES: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct PasskeyInfo {
@@ -276,7 +294,7 @@ impl Database {
             };
             for (row, value) in rows {
                 if !value.is_empty() && !crate::secrets::is_sealed(&value) {
-                    tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {id} = ?2"), params![self.seal(&value), row])?;
+                    tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {id} = ?2"), params![self.seal(&super::place::of(table, column, row), &value), row])?;
                     sealed += 1;
                 }
             }
@@ -284,7 +302,7 @@ impl Database {
         let key = "setting.nvd_api_key";
         let value: Option<String> = tx.query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
         if let Some(value) = value.filter(|v| !v.is_empty() && !crate::secrets::is_sealed(v)) {
-            tx.execute("UPDATE metadata SET value = ?1 WHERE key = ?2", params![self.seal(&value), key])?;
+            tx.execute("UPDATE metadata SET value = ?1 WHERE key = ?2", params![self.seal(&super::metadata_place(key), &value), key])?;
             sealed += 1;
         }
         tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '21')", [])?;
@@ -544,9 +562,55 @@ impl Database {
             "INSERT INTO mfa_totp (user_id, secret) VALUES (?1, ?2)
              ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, last_step = 0, created_at = datetime('now')
              WHERE mfa_totp.confirmed = 0",
-            params![user_id, self.seal(secret)],
+            params![user_id, self.seal(&super::place::totp(user_id), secret)],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Removes the key of an enrolment started more than `PENDING_TOTP_MINUTES`
+    /// ago and never confirmed. True when one was removed.
+    pub fn expire_pending_totp(&self, user_id: i64) -> Result<bool> {
+        let removed = self.conn().execute(
+            &format!(
+                "DELETE FROM mfa_totp WHERE user_id = ?1 AND confirmed = 0
+                 AND created_at < datetime('now', '-{PENDING_TOTP_MINUTES} minutes')"
+            ),
+            params![user_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// What is stored of a recovery code: a hash keyed with the key of the
+    /// instance, so that the table alone does not allow the codes to be
+    /// searched for (they are short). `k1:` tells it from the plain hash kept
+    /// before schema v37.
+    pub fn recovery_code_hash(&self, code: &str) -> String {
+        self.keyed_recovery_hash(&crate::auth::hash_token(code))
+    }
+
+    fn keyed_recovery_hash(&self, plain_hash: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.key).expect("a key of any length is accepted");
+        mac.update(b"vulnizard recovery code\n");
+        mac.update(plain_hash.as_bytes());
+        format!("k1:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// v37: the recovery codes already stored are keyed in place (their plain
+    /// hash is what the keyed one is taken over, so no code changes)
+    pub(super) fn migrate_recovery_codes(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        let plain: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, code_hash FROM mfa_recovery_codes WHERE code_hash NOT LIKE 'k1:%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+            rows
+        };
+        for (id, hash) in plain {
+            tx.execute("UPDATE mfa_recovery_codes SET code_hash = ?2 WHERE id = ?1", params![id, self.keyed_recovery_hash(&hash)])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '37')", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// (secret, confirmed, last accepted step)
@@ -560,7 +624,7 @@ impl Database {
             )
             .optional()?;
         stored
-            .map(|(secret, confirmed, last_step)| Ok((self.unseal(&secret)?, confirmed, last_step)))
+            .map(|(secret, confirmed, last_step)| Ok((self.unseal(&super::place::totp(user_id), &secret)?, confirmed, last_step)))
             .transpose()
     }
 
@@ -689,6 +753,25 @@ impl Database {
     pub fn set_mfa_pending_state(&self, token_hash: &str, state: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE mfa_pending SET state = ?2 WHERE token_hash = ?1", params![token_hash, state])?;
         Ok(())
+    }
+
+    /// Takes one of the attempts a pending check allows, before the answer is
+    /// looked at. False when none is left.
+    pub fn count_mfa_attempt(&self, token_hash: &str) -> Result<bool> {
+        let taken = self.conn().execute(
+            "UPDATE mfa_pending SET attempts = attempts + 1 WHERE token_hash = ?1 AND attempts < ?2",
+            params![token_hash, MAX_MFA_ATTEMPTS],
+        )?;
+        Ok(taken > 0)
+    }
+
+    /// Drops a pending check whose attempts are all taken. True when it was dropped.
+    pub fn drop_spent_mfa_pending(&self, token_hash: &str) -> Result<bool> {
+        let dropped = self.conn().execute(
+            "DELETE FROM mfa_pending WHERE token_hash = ?1 AND attempts >= ?2",
+            params![token_hash, MAX_MFA_ATTEMPTS],
+        )?;
+        Ok(dropped > 0)
     }
 
     /// Counts a wrong answer; the check is dropped after too many. Returns
@@ -836,6 +919,45 @@ mod tests {
         assert!(db.must_enrol_mfa(alice).unwrap());
         assert!(db.accept_totp_step(alice, 10).unwrap());
         assert!(db.mfa_required(alice).unwrap() && !db.must_enrol_mfa(alice).unwrap());
+    }
+
+    #[test]
+    fn recovery_codes_are_keyed_and_a_pending_enrolment_expires() {
+        let db = Database::open_in_memory().unwrap();
+        let alice = db.create_account("alice", None, "h", false).unwrap();
+        // As stored before v37: the plain hash of each code
+        let plain = crate::auth::hash_token("ABCD-EFGH");
+        db.replace_recovery_codes(alice, &[plain.clone()]).unwrap();
+        db.conn().execute("UPDATE metadata SET value = '36' WHERE key = 'schema_version'", []).unwrap();
+        db.migrate_recovery_codes().unwrap();
+        db.migrate_recovery_codes().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 37);
+        // The code still works, once; the table no longer holds its plain hash
+        let stored: String = db.conn().query_row("SELECT code_hash FROM mfa_recovery_codes", [], |r| r.get(0)).unwrap();
+        assert!(stored.starts_with("k1:") && !stored.contains(&plain));
+        assert!(!db.use_recovery_code(alice, &plain).unwrap());
+        assert!(db.use_recovery_code(alice, &db.recovery_code_hash("ABCD-EFGH")).unwrap());
+        assert!(!db.use_recovery_code(alice, &db.recovery_code_hash("ABCD-EFGH")).unwrap());
+
+        // A key shown at enrolment waits ten minutes for its first code, not for ever
+        assert!(db.begin_totp(alice, "SECRET").unwrap());
+        assert!(!db.expire_pending_totp(alice).unwrap());
+        db.conn().execute("UPDATE mfa_totp SET created_at = datetime('now', '-11 minutes')", []).unwrap();
+        assert!(db.expire_pending_totp(alice).unwrap());
+        assert!(db.totp(alice).unwrap().is_none());
+        // A confirmed one is never removed by this
+        assert!(db.begin_totp(alice, "SECRET").unwrap());
+        assert!(db.accept_totp_step(alice, 5).unwrap());
+        db.conn().execute("UPDATE mfa_totp SET created_at = datetime('now', '-11 minutes')", []).unwrap();
+        assert!(!db.expire_pending_totp(alice).unwrap());
+
+        // The attempts of a pending check are taken before the answer is looked at
+        db.create_mfa_pending("pending", alice, "login", None, 300).unwrap();
+        for _ in 0..MAX_MFA_ATTEMPTS {
+            assert!(db.count_mfa_attempt("pending").unwrap());
+        }
+        assert!(!db.count_mfa_attempt("pending").unwrap());
+        assert!(db.drop_spent_mfa_pending("pending").unwrap());
     }
 
     #[test]

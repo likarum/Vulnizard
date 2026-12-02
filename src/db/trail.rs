@@ -9,7 +9,9 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::db::Database;
-use crate::trail::{self, Export};
+#[cfg(test)]
+use crate::trail::Export;
+use crate::trail;
 
 const TRAIL_SCHEMA: &str = r#"
 ALTER TABLE security_events ADD COLUMN chain TEXT;
@@ -42,6 +44,14 @@ impl ChainCheck {
     }
 }
 
+/// Where a check of a chain stopped: enough to go on from there
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainTip {
+    pub last_id: i64,
+    pub head: String,
+    pub entries: usize,
+}
+
 fn security_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?,
@@ -59,7 +69,7 @@ fn security_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 const SECURITY_COLUMNS: &str = "id, at, actor_id, actor, user_id, username, event, detail, chain";
 
 fn audit_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let mut entry = json!({
         "id": r.get::<_, i64>(0)?,
         "organization_id": r.get::<_, i64>(1)?,
         "project": r.get::<_, String>(2)?,
@@ -74,7 +84,14 @@ fn audit_entry(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "actor": r.get::<_, String>(11)?,
         "comment": r.get::<_, Option<String>>(12)?,
         "chain": r.get::<_, Option<String>>(13)?,
-    }))
+    });
+    // Present only where set: an entry without them is what it was before they existed
+    for (name, column) in [("until", 14), ("since", 15)] {
+        if let Some(value) = r.get::<_, Option<String>>(column)? {
+            entry[name] = value.into();
+        }
+    }
+    Ok(entry)
 }
 
 const AUDIT_COLUMNS: &str =
@@ -111,6 +128,18 @@ impl Database {
         self.seal_security_events()?;
         self.seal_audit_events()?;
         Ok(())
+    }
+
+    /// The columns of an audit entry. While an older database is being
+    /// brought up to date, the fields added since (v36) are not there yet:
+    /// no event carries them.
+    fn audit_columns(&self) -> Result<String> {
+        let recent: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('watchlist_events') WHERE name = 'since')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(format!("{AUDIT_COLUMNS}, {}", if recent { "until, since" } else { "NULL, NULL" }))
     }
 
     /// True once the tables carry their chain column (false while an older
@@ -161,7 +190,7 @@ impl Database {
         let pending: Vec<Value> = {
             let mut stmt = self
                 .conn()
-                .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE chain IS NULL ORDER BY id"))?;
+                .prepare(&format!("SELECT {} FROM watchlist_events WHERE chain IS NULL ORDER BY id", self.audit_columns()?))?;
             let rows = stmt.query_map([], audit_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
@@ -189,21 +218,7 @@ impl Database {
         Ok(())
     }
 
-    fn security_entries(&self) -> Result<Vec<Value>> {
-        self.seal_security_events()?;
-        let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
-        let rows = stmt.query_map([], security_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
 
-    fn audit_entries(&self, org_id: i64) -> Result<Vec<Value>> {
-        self.seal_audit_events()?;
-        let mut stmt = self
-            .conn()
-            .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id"))?;
-        let rows = stmt.query_map(params![org_id], audit_entry)?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
 
     /// Whether the stored security log still chains from its first entry
     pub fn check_security_log(&self) -> Result<ChainCheck> {
@@ -214,13 +229,91 @@ impl Database {
     }
 
     /// Whether the stored audit of an organization still chains from its first entry
+    #[cfg(test)]
     pub fn check_audit_log(&self, org_id: i64) -> Result<ChainCheck> {
         self.seal_audit_events()?;
         let mut stmt = self
             .conn()
-            .prepare(&format!("SELECT {AUDIT_COLUMNS} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id"))?;
+            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
         let rows = stmt.query_map(params![org_id], audit_entry)?;
         check(trail::AUDIT, rows)
+    }
+
+    /// The security log as the text of an export, written as it is read
+    #[cfg(test)]
+    pub fn export_security_text(&self, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        let mut text = String::new();
+        self.export_security_into(format, &mut |part| {
+            text.push_str(part);
+            true
+        })?;
+        Ok(trail::ExportText { text })
+    }
+
+    /// The security log as an export, sent part by part as it is read
+    pub fn export_security_into(&self, format: trail::ExportFormat, out: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        self.seal_security_events()?;
+        let key = self.log_signing_key()?;
+        let mut stmt = self.conn().prepare(&format!("SELECT {SECURITY_COLUMNS} FROM security_events ORDER BY id"))?;
+        let rows = stmt.query_map([], security_entry)?;
+        Ok(trail::write_export_into(&key, trail::SECURITY, "instance", format, rows, out)?)
+    }
+
+    /// The audit of an organization as the text of an export, written as it is read
+    #[cfg(test)]
+    pub fn export_audit_text(&self, org_id: i64, org_name: &str, format: trail::ExportFormat) -> Result<trail::ExportText> {
+        let mut text = String::new();
+        self.export_audit_into(org_id, org_name, format, &mut |part| {
+            text.push_str(part);
+            true
+        })?;
+        Ok(trail::ExportText { text })
+    }
+
+    /// The audit of an organization as an export, sent part by part as it is read
+    pub fn export_audit_into(&self, org_id: i64, org_name: &str, format: trail::ExportFormat, out: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        self.seal_audit_events()?;
+        let key = self.log_signing_key()?;
+        let mut stmt = self
+            .conn()
+            .prepare(&format!("SELECT {} FROM watchlist_events WHERE organization_id = ?1 ORDER BY id", self.audit_columns()?))?;
+        let rows = stmt.query_map(params![org_id], audit_entry)?;
+        Ok(trail::write_export_into(&key, trail::AUDIT, &format!("organization:{org_name}"), format, rows, out)?)
+    }
+
+    /// Whether the audit of an organization chains, checked from where a
+    /// previous check stopped (`tip`: the last entry it saw, and its hash)
+    /// or from the first entry. Returns the check — entries counted from the
+    /// start — and, when the chain holds, the new tip.
+    pub fn check_audit_log_from(&self, org_id: i64, tip: Option<&ChainTip>) -> Result<(ChainCheck, Option<ChainTip>)> {
+        self.seal_audit_events()?;
+        let (after, previous, seen) = match tip {
+            Some(tip) => (tip.last_id, tip.head.clone(), tip.entries),
+            None => (0, String::new(), 0),
+        };
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {} FROM watchlist_events WHERE organization_id = ?1 AND id > ?2 ORDER BY id",
+            self.audit_columns()?
+        ))?;
+        let mut rows = stmt.query(params![org_id, after])?;
+        let (mut previous, mut count, mut last_id) = (previous, seen, after);
+        let mut broken_at = None;
+        while let Some(row) = rows.next()? {
+            let entry = audit_entry(row)?;
+            count += 1;
+            if broken_at.is_some() {
+                continue;
+            }
+            let stored = entry.get("chain").and_then(Value::as_str).unwrap_or("");
+            if trail::link(trail::AUDIT, &previous, &entry) != stored {
+                broken_at = Some((count, entry["id"].as_i64().unwrap_or(0)));
+            } else {
+                previous = stored.to_string();
+                last_id = entry["id"].as_i64().unwrap_or(last_id);
+            }
+        }
+        let tip = broken_at.is_none().then(|| ChainTip { last_id, head: previous, entries: count });
+        Ok((ChainCheck { entries: count, broken_at }, tip))
     }
 
     /// Key that signs the exports of this instance, created on first use
@@ -229,7 +322,7 @@ impl Database {
             let bytes = hex::decode(stored).map_err(|_| anyhow!("invalid log signing key"))?;
             return SigningKey::from_slice(&bytes).map_err(|_| anyhow!("invalid log signing key"));
         }
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::trail::new_signing_key();
         self.set_secret(KEY_SIGNING, &hex::encode(key.to_bytes()))?;
         Ok(key)
     }
@@ -240,14 +333,15 @@ impl Database {
     }
 
     /// Signed export of the whole security log
+    #[cfg(test)]
     pub fn export_security_log(&self) -> Result<Export> {
-        Ok(trail::sign_export(&self.log_signing_key()?, trail::SECURITY, "instance", self.security_entries()?))
+        Ok(serde_json::from_str(&self.export_security_text(trail::ExportFormat::Json)?.text)?)
     }
 
     /// Signed export of the whole audit of an organization
+    #[cfg(test)]
     pub fn export_audit_log(&self, org_id: i64, org_name: &str) -> Result<Export> {
-        let scope = format!("organization:{org_name}");
-        Ok(trail::sign_export(&self.log_signing_key()?, trail::AUDIT, &scope, self.audit_entries(org_id)?))
+        Ok(serde_json::from_str(&self.export_audit_text(org_id, org_name, trail::ExportFormat::Json)?.text)?)
     }
 }
 
@@ -328,6 +422,7 @@ mod tests {
         assert!(export.entries.iter().all(|e| e["organization_id"] == acme));
 
         // Rewriting who decided is detected, in that organization only
+        db.rewriting_history();
         db.conn().execute("UPDATE watchlist_events SET actor = 'someone-else' WHERE kind = 'status'", []).unwrap();
         assert_eq!(db.check_audit_log(acme).unwrap().broken_at.map(|(position, _)| position), Some(2));
         assert!(db.check_audit_log(other).unwrap().intact());

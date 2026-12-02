@@ -535,6 +535,24 @@ pub async fn admin(
                             min=(crate::db::ProjectLimits::SUBSCRIPTIONS.start()) max=(crate::db::ProjectLimits::SUBSCRIPTIONS.end());
                     }
                     p.muted { "Every destination of a project is one more send at each of its events, and every subscription is matched at each synchronization: the limits keep one project from slowing down the others. What a project already holds beyond a lowered limit stays." }
+                    @let created = db.account_limits()?;
+                    h3 { "Limits of accounts and organizations" }
+                    label {
+                        "Organizations an account may own"
+                        input type="number" name="max_organizations" required value=(created.organizations)
+                            min=(crate::db::AccountLimits::ORGANIZATIONS.start()) max=(crate::db::AccountLimits::ORGANIZATIONS.end());
+                    }
+                    label {
+                        "Projects an organization may hold"
+                        input type="number" name="max_projects" required value=(created.projects)
+                            min=(crate::db::AccountLimits::PROJECTS.start()) max=(crate::db::AccountLimits::PROJECTS.end());
+                    }
+                    label {
+                        "API tokens an account may hold"
+                        input type="number" name="max_tokens" required value=(created.tokens)
+                            min=(crate::db::AccountLimits::TOKENS.start()) max=(crate::db::AccountLimits::TOKENS.end());
+                    }
+                    p.muted { "What already exists beyond a lowered limit stays; no more can be added." }
                     button type="submit" { "Save" }
                 }
             },
@@ -826,6 +844,13 @@ pub struct DeliveryForm {
     max_destinations: String,
     #[serde(default)]
     max_subscriptions: String,
+    /// Limits of accounts and organizations; absent: left as they are
+    #[serde(default)]
+    max_organizations: String,
+    #[serde(default)]
+    max_projects: String,
+    #[serde(default)]
+    max_tokens: String,
 }
 
 pub async fn admin_delivery(State(st): St, User(user): User, Form(form): Form<DeliveryForm>) -> ActionResult {
@@ -839,6 +864,15 @@ pub async fn admin_delivery(State(st): St, User(user): User, Form(form): Form<De
                 subscriptions: number(&form.max_subscriptions)?,
             };
             db.set_project_limits(&limits, &crate::db::Actor::user(user.id, &user.username)).map_err(AppError::bad)?;
+        }
+        if !form.max_organizations.is_empty() || !form.max_projects.is_empty() || !form.max_tokens.is_empty() {
+            let number = |value: &str| value.trim().parse::<i64>().map_err(|_| AppError::Bad("The limits are whole numbers.".into()));
+            let limits = crate::db::AccountLimits {
+                organizations: number(&form.max_organizations)?,
+                projects: number(&form.max_projects)?,
+                tokens: number(&form.max_tokens)?,
+            };
+            db.set_account_limits(&limits, &crate::db::Actor::user(user.id, &user.username)).map_err(AppError::bad)?;
         }
         crate::settings::set_private_webhooks(&db, !form.allow_private.is_empty())?;
         Ok(flash_redirect(&st, "/admin/notifications?tab=delivery", "Delivery settings saved."))

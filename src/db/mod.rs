@@ -7,19 +7,26 @@ use std::path::Path;
 mod acceptance;
 mod access;
 mod admin_ops;
+mod append_only;
+mod bound;
+mod custom_roles;
 mod deadlines;
 mod destinations;
 mod distro;
 mod executive;
+mod inactivity;
 mod inventory;
 mod invitations;
 mod keys;
 mod lifecycle;
+mod limits;
 mod mfa;
 mod osv;
 mod overdue;
 mod platform;
 mod provisioning;
+mod record;
+mod reset;
 mod roles;
 mod setup;
 mod sso;
@@ -27,12 +34,15 @@ mod tracked;
 mod trail;
 pub use acceptance::*;
 pub use access::*;
+pub use custom_roles::*;
 pub use destinations::*;
 pub use distro::*;
 pub use executive::*;
+pub use inactivity::MAX_INACTIVITY_MONTHS;
 pub use inventory::*;
 pub use invitations::*;
 pub use lifecycle::*;
+pub use limits::*;
 pub use mfa::*;
 pub use osv::*;
 pub use overdue::*;
@@ -42,6 +52,7 @@ pub use trail::*;
 pub use setup::SetupClosed;
 pub use platform::*;
 pub use provisioning::*;
+pub use reset::*;
 
 use crate::changes::{self, Snapshot};
 use crate::extraction;
@@ -248,6 +259,43 @@ fn register_functions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A duration as the log says it: "0.4 s", "36.2 s", "3 min 05 s"
+fn elapsed(since: std::time::Instant) -> String {
+    let seconds = since.elapsed().as_secs_f64();
+    if seconds < 60.0 {
+        format!("{seconds:.1} s")
+    } else {
+        format!("{} min {:02} s", seconds as u64 / 60, seconds as u64 % 60)
+    }
+}
+
+/// The version of the schema this build brings a database to
+#[cfg(test)]
+pub const SCHEMA_VERSION: i64 = 42;
+
+/// One step of a schema upgrade, timed: when it is left with the version
+/// reached, the log says so and how long it took. A step that fails says
+/// nothing here; its error does.
+struct UpgradeStep<'a> {
+    db: &'a Database,
+    version: i32,
+    started: std::time::Instant,
+}
+
+impl<'a> UpgradeStep<'a> {
+    fn begin(db: &'a Database, version: i32) -> Self {
+        Self { db, version, started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for UpgradeStep<'_> {
+    fn drop(&mut self) {
+        if self.db.schema_version().is_ok_and(|v| v >= self.version as i64) {
+            tracing::info!("Database schema at v{} after {}", self.version, elapsed(self.started));
+        }
+    }
+}
+
 impl Database {
     /// Get a reference to the underlying connection (for watchlist module)
     pub fn conn(&self) -> &Connection {
@@ -263,15 +311,43 @@ impl Database {
     }
 }
 
+/// Where a sealed value is stored: what it is sealed with, so that it is
+/// refused anywhere else (`crate::secrets`). The seed of an authenticator
+/// names its account; the other values name their column: their row is not
+/// known yet when they are sealed.
+pub(crate) mod place {
+    pub const DESTINATION: &str = "destinations.config";
+    pub const INVENTORY_SOURCE: &str = "inventory_sources.config";
+    pub const CLIENT_SECRET: &str = "oidc_providers.client_secret";
+    pub const ID_TOKEN: &str = "sessions.sso_id_token";
+
+    pub fn totp(user_id: i64) -> String {
+        format!("mfa_totp.secret:{user_id}")
+    }
+
+    /// The place of a value of one of the sealed columns, from its row
+    pub fn of(table: &str, column: &str, row: i64) -> String {
+        match table {
+            "mfa_totp" => totp(row),
+            _ => format!("{table}.{column}"),
+        }
+    }
+}
+
+/// The place of a secret kept in the settings table
+pub(crate) fn metadata_place(key: &str) -> String {
+    format!("metadata.{key}")
+}
+
 impl Database {
     /// Encrypts a secret for storage
-    pub(crate) fn seal(&self, plain: &str) -> String {
-        crate::secrets::seal(&self.key, plain)
+    pub(crate) fn seal(&self, place: &str, plain: &str) -> String {
+        crate::secrets::seal(&self.key, place, plain)
     }
 
     /// Reads a stored secret back (values stored before encryption are returned as they are)
-    pub(crate) fn unseal(&self, stored: &str) -> Result<String> {
-        crate::secrets::open(&self.key, stored)
+    pub(crate) fn unseal(&self, place: &str, stored: &str) -> Result<String> {
+        crate::secrets::open(&self.key, place, stored)
     }
 
     /// Runs writes as one unit: a transaction taken for writing at once when
@@ -307,11 +383,11 @@ impl Database {
 
     /// A secret kept in the settings table
     pub fn get_secret(&self, key: &str) -> Result<Option<String>> {
-        self.get_metadata(key)?.map(|stored| self.unseal(&stored)).transpose()
+        self.get_metadata(key)?.map(|stored| self.unseal(&metadata_place(key), &stored)).transpose()
     }
 
     pub fn set_secret(&self, key: &str, value: &str) -> Result<()> {
-        self.set_metadata(key, &self.seal(value))
+        self.set_metadata(key, &self.seal(&metadata_place(key), value))
     }
 
     /// Ouvre ou crée la base de données
@@ -365,7 +441,21 @@ impl Database {
     }
 
     /// Vérifie et met à jour le schéma si nécessaire
+    /// Brings the schema to the current version. Each step says when it
+    /// begins and, once the version is reached, how long it took; a last line
+    /// says the upgrade is over, so that the log tells a migration still
+    /// running from one that is done.
     fn ensure_schema_updated(&self) -> Result<()> {
+        let (before, started) = (self.schema_version().unwrap_or(1), std::time::Instant::now());
+        self.run_schema_upgrades()?;
+        let after = self.schema_version().unwrap_or(before);
+        if after != before {
+            tracing::info!("Database schema upgraded from v{before} to v{after} in {}: the database is ready", elapsed(started));
+        }
+        Ok(())
+    }
+
+    fn run_schema_upgrades(&self) -> Result<()> {
         // Get current schema version
         let schema_version: i32 = self.conn.query_row(
             "SELECT COALESCE(CAST(value AS INTEGER), 1) FROM metadata WHERE key = 'schema_version'",
@@ -376,6 +466,7 @@ impl Database {
         // Migration v1 -> v2: affected_products_normalized table
         if schema_version < 2 {
             tracing::info!("Upgrading database schema to v2");
+            let _step = UpgradeStep::begin(self, 2);
             self.conn.execute_batch(r#"
                 CREATE TABLE IF NOT EXISTS affected_products_normalized (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -398,6 +489,7 @@ impl Database {
         // Migration v2 -> v3: enrichment columns + affected_packages table
         if schema_version < 3 {
             tracing::info!("Upgrading database schema to v3 (enrichment fields)");
+            let _step = UpgradeStep::begin(self, 3);
             self.conn.execute_batch(r#"
                 ALTER TABLE cves ADD COLUMN exploit_public INTEGER DEFAULT 0;
                 ALTER TABLE cves ADD COLUMN exploit_urls TEXT DEFAULT '[]';
@@ -430,6 +522,7 @@ impl Database {
         // Migration v3 -> v4: watchlist tables
         if schema_version < 4 {
             tracing::info!("Upgrading database schema to v4 (watchlist tables)");
+            let _step = UpgradeStep::begin(self, 4);
             self.conn.execute_batch(r#"
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -510,6 +603,7 @@ impl Database {
         // Migration v4 -> v5: SSVC columns (Vulnrichment)
         if schema_version < 5 {
             tracing::info!("Upgrading database schema to v5 (SSVC columns)");
+            let _step = UpgradeStep::begin(self, 5);
             self.conn.execute_batch(r#"
                 ALTER TABLE cves ADD COLUMN ssvc_exploitation TEXT;
                 ALTER TABLE cves ADD COLUMN ssvc_automatable TEXT;
@@ -527,96 +621,112 @@ impl Database {
         // Migration v5 -> v6: web platform (accounts, organizations, change tracking)
         if schema_version < 6 {
             tracing::info!("Upgrading database schema to v6 (web platform)");
+            let _step = UpgradeStep::begin(self, 6);
             self.migrate_platform()?;
         }
 
         // Migration v6 -> v7: roles (owner/editor/viewer), account status, SSO
         if schema_version < 7 {
             tracing::info!("Upgrading database schema to v7 (roles, SSO)");
+            let _step = UpgradeStep::begin(self, 7);
             self.migrate_access()?;
         }
 
         // Migration v7 -> v8: watchlist lifecycle (accepted status, event log)
         if schema_version < 8 {
             tracing::info!("Upgrading database schema to v8 (watchlist lifecycle)");
+            let _step = UpgradeStep::begin(self, 8);
             self.migrate_lifecycle()?;
         }
 
         // Migration v8 -> v9: SSO providers managed from the UI
         if schema_version < 9 {
             tracing::info!("Upgrading database schema to v9 (SSO providers)");
+            let _step = UpgradeStep::begin(self, 9);
             self.migrate_sso()?;
         }
 
         // Migration v9 -> v10: decision history outlives deleted projects
         if schema_version < 10 {
             tracing::info!("Upgrading database schema to v10 (durable history)");
+            let _step = UpgradeStep::begin(self, 10);
             self.migrate_history()?;
         }
 
         // Migration v10 -> v11: ntfy notification type
         if schema_version < 11 {
             tracing::info!("Upgrading database schema to v11 (ntfy notifications)");
+            let _step = UpgradeStep::begin(self, 11);
             self.migrate_notifications()?;
         }
 
         // Migration v11 -> v12: rights at instance, organization and project level
         if schema_version < 12 {
             tracing::info!("Upgrading database schema to v12 (three levels of rights)");
+            let _step = UpgradeStep::begin(self, 12);
             self.migrate_roles()?;
         }
 
         // Migration v12 -> v13: notification destinations
         if schema_version < 13 {
             tracing::info!("Upgrading database schema to v13 (notification destinations)");
+            let _step = UpgradeStep::begin(self, 13);
             self.migrate_destinations()?;
         }
 
         // Migration v13 -> v14: scoped identity (SSO per scope, SCIM)
         if schema_version < 14 {
             tracing::info!("Upgrading database schema to v14 (scoped identity, SCIM)");
+            let _step = UpgradeStep::begin(self, 14);
             self.migrate_provisioning()?;
         }
 
         // Migration v14 -> v15: inventory sources and discovered components
         if schema_version < 15 {
             tracing::info!("Upgrading database schema to v15 (inventory)");
+            let _step = UpgradeStep::begin(self, 15);
             self.migrate_inventory()?;
         }
 
         // Migration v15 -> v16: distribution advisories, groups of inventory sources
         if schema_version < 16 {
             tracing::info!("Upgrading database schema to v16 (distribution packages, groups)");
+            let _step = UpgradeStep::begin(self, 16);
             self.migrate_distro()?;
         }
 
         // Migration v16 -> v17: second factors
         if schema_version < 17 {
             tracing::info!("Upgrading database schema to v17 (second factors)");
+            let _step = UpgradeStep::begin(self, 17);
             self.migrate_mfa()?;
         }
 
         // Migration v17 -> v18: trail of account security events
         if schema_version < 18 {
             tracing::info!("Upgrading database schema to v18 (security events)");
+            let _step = UpgradeStep::begin(self, 18);
             self.migrate_security()?;
         }
 
         // Migration v18 -> v19: sign-in with a passkey alone
         if schema_version < 19 {
             tracing::info!("Upgrading database schema to v19 (passkey sign-in)");
+            let _step = UpgradeStep::begin(self, 19);
             self.migrate_passkey_login()?;
         }
 
         // Migration v19 -> v20: an organization's second-factor requirement closes that organization only
         if schema_version < 20 {
             tracing::info!("Upgrading database schema to v20 (access views, admin-disabled accounts)");
+            let _step = UpgradeStep::begin(self, 20);
             self.migrate_access_v20()?;
         }
 
         // Migration v20 -> v21: secrets encrypted at rest
         if schema_version < 21 {
             tracing::info!("Upgrading database schema to v21 (secrets encrypted at rest)");
+            let _step = UpgradeStep::begin(self, 21);
             if self.migrate_seal_secrets()? > 0 {
                 // The values just replaced are still in freed pages and in the journal:
                 // rewrite the file so that a copy taken from now on does not hold them
@@ -628,102 +738,154 @@ impl Database {
         // Migration v21 -> v22: chained logs
         if schema_version < 22 {
             tracing::info!("Upgrading database schema to v22 (chained logs)");
+            let _step = UpgradeStep::begin(self, 22);
             self.migrate_trail()?;
         }
 
         // Migration v22 -> v23: each bound of a version range is included or not
         if schema_version < 23 {
             tracing::info!("Upgrading database schema to v23 (inclusive and exclusive version bounds)");
+            let _step = UpgradeStep::begin(self, 23);
             self.migrate_bounds()?;
         }
 
         // Migration v23 -> v24: entries kept without a version from the sources
         if schema_version < 24 {
             tracing::info!("Upgrading database schema to v24 (entries whose version no source gives)");
+            let _step = UpgradeStep::begin(self, 24);
             self.migrate_version_unknown()?;
         }
 
         // Migration v24 -> v25: advisories of package ecosystems kept one by one
         if schema_version < 25 {
             tracing::info!("Upgrading database schema to v25 (package advisories kept one by one)");
+            let _step = UpgradeStep::begin(self, 25);
             self.migrate_osv_advisories()?;
         }
 
         // Migration v25 -> v26: how many CVEs a run read again and found as they were
         if schema_version < 26 {
             tracing::info!("Upgrading database schema to v26 (unchanged CVEs counted apart)");
+            let _step = UpgradeStep::begin(self, 26);
             self.migrate_sync_unchanged()?;
         }
 
         // Migration v26 -> v27: a destination receives by its scope, and holds what it sends
         if schema_version < 27 {
             tracing::info!("Upgrading database schema to v27 (destinations receive by their scope; the per-project rules are gone)");
+            let _step = UpgradeStep::begin(self, 27);
             self.migrate_destination_settings()?;
         }
 
         // Migration v27 -> v28: browser notifications are removed
         if schema_version < 28 {
             tracing::info!("Upgrading database schema to v28 (browser notifications removed)");
+            let _step = UpgradeStep::begin(self, 28);
             self.migrate_remove_browser_notifications()?;
         }
 
         // Migration v28 -> v29: remediation delays an organization replaces
         if schema_version < 29 {
             tracing::info!("Upgrading database schema to v29 (remediation deadlines)");
+            let _step = UpgradeStep::begin(self, 29);
             self.migrate_deadlines()?;
         }
 
         // Migration -> v30: a member is invited, and accepts
         if schema_version < 30 {
             tracing::info!("Upgrading database schema to v30 (invitations)");
+            let _step = UpgradeStep::begin(self, 30);
             self.migrate_invitations()?;
         }
 
         // Migration -> v31: the executive role, which reads the figures and nothing else
         if schema_version < 31 {
             tracing::info!("Upgrading database schema to v31 (executive role)");
+            let _step = UpgradeStep::begin(self, 31);
             self.migrate_executive()?;
         }
 
         // Migration -> v32: the new CVEs of tracked applications are an event destinations send
         if schema_version < 32 {
             tracing::info!("Upgrading database schema to v32 (notification of tracked applications)");
+            let _step = UpgradeStep::begin(self, 32);
             self.migrate_tracked_event()?;
         }
 
         // Migration -> v33: a risk may be accepted until a day
         if schema_version < 33 {
             tracing::info!("Upgrading database schema to v33 (expiry of accepted risks)");
+            let _step = UpgradeStep::begin(self, 33);
             self.migrate_acceptance_expiry()?;
         }
 
         // Migration -> v34: stored keys and indexes for what every synchronization matches
         if schema_version < 34 {
             tracing::info!("Upgrading database schema to v34 (indexed product keys; a large database takes a moment)");
+            let _step = UpgradeStep::begin(self, 34);
             self.migrate_match_keys()?;
         }
 
         // Migration -> v35: the deadlines are an event destinations send, once a day
         if schema_version < 35 {
             tracing::info!("Upgrading database schema to v35 (daily digest of the deadlines)");
+            let _step = UpgradeStep::begin(self, 35);
             self.migrate_overdue_digest()?;
         }
 
-        // Check if normalized table needs to be populated
-        let normalized_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM affected_products_normalized",
-            [],
-            |row| row.get(0),
-        )?;
+        // Migration -> v36: the end of an acceptance and the first detection, as fields of the record
+        if schema_version < 36 {
+            tracing::info!("Upgrading database schema to v36 (fields of the audit record)");
+            let _step = UpgradeStep::begin(self, 36);
+            self.migrate_record_fields()?;
+        }
 
-        let cves_with_products: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM cves WHERE affected_products != '[]'",
-            [],
-            |row| row.get(0),
-        )?;
+        // Migration -> v37: recovery codes are stored under a keyed hash
+        if schema_version < 37 {
+            tracing::info!("Upgrading database schema to v37 (keyed recovery codes)");
+            let _step = UpgradeStep::begin(self, 37);
+            self.migrate_recovery_codes()?;
+        }
 
-        // If we have CVEs with products but normalized table is mostly empty, populate it
-        if cves_with_products > 0 && normalized_count < cves_with_products / 2 {
+        if schema_version < 38 {
+            tracing::info!("Upgrading database schema to v38 (kinds of sign-on providers, session provider)");
+            let _step = UpgradeStep::begin(self, 38);
+            self.migrate_sso_kinds()?;
+        }
+
+        if schema_version < 39 {
+            tracing::info!("Upgrading database schema to v39 (password reset links)");
+            let _step = UpgradeStep::begin(self, 39);
+            self.migrate_password_resets()?;
+        }
+
+        if schema_version < 40 {
+            tracing::info!("Upgrading database schema to v40 (roles composed of permissions)");
+            let _step = UpgradeStep::begin(self, 40);
+            self.migrate_custom_roles()?;
+        }
+
+        if schema_version < 41 {
+            tracing::info!("Upgrading database schema to v41 (the audit of decisions refuses changes)");
+            let _step = UpgradeStep::begin(self, 41);
+            self.migrate_append_only_audit()?;
+        }
+
+        if schema_version < 42 {
+            tracing::info!("Upgrading database schema to v42 (sealed values are bound to where they are stored)");
+            let _step = UpgradeStep::begin(self, 42);
+            let bound = self.migrate_bound_secrets()?;
+            tracing::info!("{bound} stored secret(s) sealed again at their place");
+        }
+
+        // The normalized table is filled once, from the products the CVEs
+        // already name. Both questions stop at the first row: counting the two
+        // tables took several seconds at every start, with the service not
+        // listening yet.
+        let exists = |sql: &str| self.conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+        if !exists("SELECT EXISTS (SELECT 1 FROM affected_products_normalized)")?
+            && exists("SELECT EXISTS (SELECT 1 FROM cves WHERE affected_products != '[]')")?
+        {
             self.populate_normalized_products()?;
         }
 
@@ -776,6 +938,10 @@ impl Database {
     /// Peuple la table normalisée depuis le JSON existant
     fn populate_normalized_products(&self) -> Result<()> {
         tracing::info!("Populating normalized products table from existing data...");
+        // All or nothing: a table left half filled would never be completed,
+        // since it is only filled when it is empty
+        let tx = self.write_tx()?;
+        let started = std::time::Instant::now();
 
         let mut stmt = self.conn.prepare("SELECT cve_id, affected_products FROM cves WHERE affected_products != '[]'")?;
         let rows = stmt.query_map([], |row| {
@@ -796,7 +962,9 @@ impl Database {
             }
         }
 
-        tracing::info!("Populated {} product entries", count);
+        drop(stmt);
+        tx.commit()?;
+        tracing::info!("Populated {} product entries in {}", count, elapsed(started));
         Ok(())
     }
 
@@ -865,6 +1033,13 @@ impl Database {
         self.migrate_acceptance_expiry()?;
         self.migrate_match_keys()?;
         self.migrate_overdue_digest()?;
+        self.migrate_record_fields()?;
+        self.migrate_recovery_codes()?;
+        self.migrate_sso_kinds()?;
+        self.migrate_password_resets()?;
+        self.migrate_custom_roles()?;
+        self.migrate_append_only_audit()?;
+        self.migrate_bound_secrets()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())
@@ -1762,6 +1937,31 @@ mod tests {
         (db, temp_dir)
     }
 
+    /// #140: the table of affected products is filled when it is empty, and
+    /// only then: a start does not read it whole to find out.
+    #[test]
+    fn the_products_table_is_filled_once_when_it_is_empty() {
+        let db = Database::open_in_memory().unwrap();
+        let mut cve = crate::models::Cve::new("CVE-2024-0140".into());
+        cve.affected_products = serde_json::from_str(
+            r#"[{"vendor":"acme","product":"anvil","version":"1.0","cpe":null},
+                {"vendor":"acme","product":"rocket","version":"2.0","cpe":null}]"#,
+        ).unwrap();
+        db.upsert_cve(&cve).unwrap();
+        let rows = |db: &Database| -> i64 {
+            db.conn.query_row("SELECT COUNT(*) FROM affected_products_normalized", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(rows(&db), 2);
+
+        db.conn.execute("DELETE FROM affected_products_normalized", []).unwrap();
+        db.run_schema_upgrades().unwrap();
+        assert_eq!(rows(&db), 2, "an empty table is filled from the CVEs");
+
+        db.conn.execute("DELETE FROM affected_products_normalized WHERE product = 'rocket'", []).unwrap();
+        db.run_schema_upgrades().unwrap();
+        assert_eq!(rows(&db), 1, "a table that holds rows is left alone, not filled twice");
+    }
+
     #[test]
     fn a_writing_transaction_waits_its_turn_instead_of_failing() {
         let (db, dir) = create_test_db();
@@ -1800,7 +2000,7 @@ mod tests {
             |row| row.get(0)
         ).unwrap();
 
-        assert_eq!(version, "35");
+        assert_eq!(version, SCHEMA_VERSION.to_string());
     }
 
     #[test]

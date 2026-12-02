@@ -3,6 +3,173 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.7
+
+### Upgrade notes
+
+- **Schema v42, from v35.** v36 adds two columns and an index to the audit events (a moment on
+  a large history); v37 re-hashes the stored recovery codes; v38 and v39 add columns and a
+  table for single sign-on and password resets (immediate); v40 rebuilds the six small tables
+  that hold a role and the access views, which now give sets of permissions instead of a
+  rank; v41 adds the triggers that keep the audit events as they were written; v42 seals the stored
+  secrets again, each at its place (immediate). The log says
+  when each step ends and how long it took, and when the upgrade is over (#130). Going back
+  is restoring the copy taken before.
+- **Single sign-on checks the signature of the ID token** against the keys the provider
+  publishes. A provider whose metadata names keys that do not sign its tokens, or keys of an
+  algorithm other than RS256/384/512, PS256/384/512, ES256 or ES384, no longer signs anyone
+  in: check a sign-in through each provider after the upgrade.
+- **The `role` of an API or MCP answer** is still `owner`, `editor`, `viewer` or `executive`
+  for those; for an account whose roles add up to something else it is a text such as
+  `custom (view, triage)`.
+- **The audit events can no longer be changed or removed in the database** (triggers). A
+  script that rewrote `watchlist_events` by hand is refused; deleting an organization still
+  removes its history.
+- **Audit exports written by 0.3.7 are checked with 0.3.7**: an event may carry two new
+  fields, hashed in the chain where they are set. Events written before verify as they did,
+  and so do earlier exports.
+- **SMTP on port 25 with a username and a password now requires TLS** (STARTTLS). A relay that
+  does not offer it stops receiving until the port or the credentials are changed.
+- **Dependencies with a known advisory were updated** (33 reported by `cargo audit`), among
+  them the SQLite binding, the signature library of the log exports and the archive reader.
+  Exports signed by an earlier version verify with this one, and the other way round.
+- **A database upgraded to v42 is no longer read by an earlier version**: its secrets are
+  sealed with their place, which earlier versions do not know.
+- `list_watchlist` (MCP) answers short entries by default; `detail: full` gives the former ones.
+
+### Added
+
+- **What was not tried against the real thing is marked beta.** Single sign-on (signature
+  check, GitHub, sign-out at the provider, two factors required), the password reset by
+  e-mail and the suspension of unused accounts passed their tests against doubles, not
+  against a real identity provider, a real mail server or months of use. Each carries a
+  "beta" badge in the web interface, whose link opens a GitHub issue filled with the feature
+  and the version; `GET /api/beta` and the `beta` field of the MCP tool `database_status`
+  list them with the same link.
+- **Sealed secrets are bound to where they are stored** (#124). A second-factor seed is sealed
+  with its account, the other secrets with their column: moved elsewhere by someone who
+  writes the database without the key, a value is refused instead of being read there.
+- **An entry found again keeps its deadline** (#124). When an application is removed — or
+  left out of an inventory — and added again, a CVE that was still to review is not a new
+  detection: the entry keeps the day it was first detected, so a late entry stays late. The
+  audit record says so (`since`). What had been decided comes back as a new detection.
+- **The end of an acceptance is a field of the audit record** (`until`), signed with the rest
+  (#124). It was text appended to the justification, where a typed "(until …)" could not be
+  told from it. The pages show it as before.
+- **Limits of accounts and organizations** (#124), set in *Admin → Notifications → Delivery*
+  with those of a project: organizations an account may own (20), projects an organization
+  may hold (200), API tokens an account may hold (20).
+- **Changes of the remediation delays are listed on the page of the organization** (#124):
+  when, what, by whom — its own and those of the instance, which apply to it too.
+- **Single sign-on** (#8, #20):
+  - the **signature of the ID token** is checked against the keys the provider publishes;
+  - **signing out** goes on to the provider when it publishes where a session is closed;
+  - **GitHub** and GitHub Enterprise Server sign in (OAuth 2.0, the identity read from the API);
+  - a provider can be **required to assert two factors** (`amr` holding `mfa`, an `acr` listed
+    for it, or two-factor authentication on at GitHub);
+  - **passwords can be refused** on the whole instance, by an administrator signed in through
+    a provider; `vulnizard user password-sign-in on` allows them again.
+- **Roles composed of permissions** (#5). A role is a set of permissions — read, decide on
+  CVEs, manage projects, delete a project, manage members, delete the organization, on top of
+  the figures every role sees. The four built-in roles are four such sets; an administrator
+  composes others for the instance (*Admin → Roles*), and whoever manages the members of an
+  organization composes others for it, on its page. A composed role is given wherever a role
+  is: members and invitations, *Admin → Users*, provisioned groups, the default role of a
+  sign-on provider. What an account holds through several roles adds up. Nobody composes or
+  gives more than they hold, nor changes the role of someone who holds more; a role of an
+  organization gives nothing elsewhere; a role still given cannot be removed.
+- **The acts of administration are in the security log** (#4): accounts created, the
+  administrator right given or removed, roles given, changed or removed at each level,
+  organizations and projects created or deleted, sign-on providers, provisioning tokens and
+  group roles, API tokens created or removed, and the settings of the instance (sources,
+  synchronization interval, NVD key set or removed, MCP). Who, about whom, what — never a
+  secret.
+- **The audit of decisions refuses changes in the database** (#21): once written and linked,
+  an event cannot be changed, and it is only removed with its whole organization. A change
+  already showed (chain, signed exports); it is now refused, as in the security log.
+- **Slow request headers are cut** (#21): a client that does not finish the headers of a
+  request within 15 seconds is closed by the server itself, without relying on the reverse
+  proxy in front.
+- **An application the sources do not know is offered the package that bears its name** (#7):
+  in *Applications*, next to *unknown to the sources*, a button per package the advisories of
+  the ecosystems (Go, npm, PyPI, crates.io, Maven) know under that name — the package itself
+  or the last part of its path, `gatus` for `github.com/TwiN/gatus`. One click attaches the
+  application to that ecosystem and scans it again. Nothing is attached without that click.
+- **Password reset by e-mail** (#40), on an instance with a mail server (`[smtp]`) and a
+  public address (`web.base_url`): *Forgot your password?* on the sign-in page sends a link
+  to the address of the account, good once and for 30 minutes. Asking answers the same
+  whether the account exists or not. Using the link replaces the password, closes the
+  sessions and revokes the API tokens; it opens no session, so two-step sign-in is still
+  asked. Accounts without an address, suspended, or of a sign-on provider get nothing.
+- **Unused accounts are suspended** (#89), after a number of months set in *Admin → Users* (0,
+  the default: never). Used means a sign-in, a session still open, an API token used (API or
+  MCP) or a change by an administrator. Accounts of a sign-on provider or of provisioning are
+  left to it; the last administrator is never suspended. A suspended account loses its API
+  tokens, and the security log says why it was suspended.
+- An invitation says when the organization **requires two-step sign-in** (#124).
+- An account confined to the figures (executive) can **leave** an organization, from its
+  settings (#124).
+
+### Changed
+
+- **The Overview draws its figures** (#136): what is open by severity, what is in time and
+  what is overdue, the average time to resolve and the resolutions of the period, as four
+  charts above the table. They show nothing the figures do not say and read nothing more, so
+  an executive sees them too; the charts over time stay in *History*.
+- **Icons in the header** (#137): Admin, the account, Log out and Sync now are icons; each
+  keeps its name as a tooltip and for screen readers (the account one says whose it is).
+- **Applications: a disk to update, a bin to remove, and every version at once** (#142): the
+  two actions are icons at the end of the line, the update first. The disk of a line saves its
+  version; the one at the head of the column, or Enter in a field, saves every version that
+  was changed. Nothing is written when one of them is refused.
+- **A window too narrow for the menu folds it** (#138): when the views do not hold on one
+  line with the organization and project menus, they go with the CVE database behind a
+  three-line button and unroll as one vertical menu over the page. The two menus stay in
+  place. Without JavaScript nothing folds: the menu takes the lines it needs.
+
+- **The setup page stays open until an administrator can sign in** (#124). With single
+  sign-on declared in the configuration file, a first account created by the provider used to
+  close the setup with nobody to administer the instance; the setup code still protects it.
+- **Recovery codes are stored under a keyed hash** (#124): the table alone no longer allows
+  them to be searched for. The codes already given keep working.
+- **Setting up an authenticator**: the key shown waits ten minutes for its first code (#124).
+- **Second step of the sign-in**: an attempt is counted before the answer is looked at, so
+  answers sent together cannot exceed the limit (#124).
+- The default role of an SSO provider of the instance is no longer given to an account that
+  already holds a right through a provisioned group (#124).
+- Bulk monitoring of inventory components counts as one of the few scans people may run at
+  once; the last use of a token is written at most once a minute (#124).
+- **Log exports are sent as the log is read** (#129): the server holds a few parts of the
+  answer at most, whatever the size of the log, through the pages and through the API. The
+  JSON has one entry per line. A reading that fails cuts the download short: the document is
+  then incomplete and unsigned, and does not verify.
+- **The history of a project gains at most 100,000 events a day through its applications**
+  (#129): adding, removing or changing the version of an application writes an event per
+  matching CVE, and nothing bounded how fast a history could be made to grow. Past that
+  bound these changes wait until the next day; synchronizations and decisions never do.
+- **The integrity of the audit on the page of an organization** is checked from where the
+  last check stopped, and from the first entry again every ten minutes (#129): the page no
+  longer reads the whole history each time.
+- `list_watchlist` (MCP) is compact by default (#131): about 250 characters an entry instead
+  of 650, without the description nor the internal identifiers. A field that does not apply is
+  left out (#141): no `kev` means it is not in the KEV, no `due_at` means no deadline.
+- **A start no longer counts two large tables** (#140): the check that fills the table of
+  affected products looked at every row of it and of the CVEs at each start, several seconds
+  during which the server did not listen, and which the log of an upgrade counted in its total
+  without naming them. It now stops at the first row.
+- **Notifications of a batch are sent eight destinations at once** (#113): a destination that
+  does not answer no longer makes every organization wait for its timeout. The messages of one
+  destination still follow one another. Resolving the name of a destination has five seconds.
+  Once five sends of one organization have failed in a batch, its sends not made yet are left
+  out of that batch and the log says so: what one organization can cost the others is bounded.
+  Destinations of the instance are not held to this.
+- An account holds at most 20 tags on one CVE and 5,000 in all (#124).
+- The continuous integration reports the advisories known against the dependencies
+  (`cargo audit`), without blocking a change (#124).
+- The base images of the container file are pinned by digest (#124); the file says how to
+  refresh them.
+- The actions of the CI are pinned to a commit (#124).
+
 ## 0.3.6
 
 ### Added

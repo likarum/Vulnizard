@@ -185,7 +185,7 @@ impl Database {
             .execute(
                 "INSERT INTO inventory_sources (project_id, name, grp, kind, config, token_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![project_id, name, group, kind, self.seal(&config.to_string()), token_hash],
+                params![project_id, name, group, kind, self.seal(super::place::INVENTORY_SOURCE, &config.to_string()), token_hash],
             )
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
@@ -206,7 +206,7 @@ impl Database {
             .query_map(args, |r| {
                 // Stored encrypted: a Git source keeps its token there
                 let config: serde_json::Value = self
-                    .unseal(&r.get::<_, String>(4)?)
+                    .unseal(super::place::INVENTORY_SOURCE, &r.get::<_, String>(4)?)
                     .ok()
                     .and_then(|json| serde_json::from_str(&json).ok())
                     .unwrap_or(serde_json::Value::Null);
@@ -622,6 +622,9 @@ impl Database {
     /// application of its source's group, scanned at once. Returns how many
     /// were added.
     pub fn monitor_components(&self, project_id: i64, component_ids: &[i64]) -> Result<usize> {
+        // Each component is scanned: the whole request counts as one of the few scans
+        // people may run at once
+        let _slot = super::watchlist::scan_slot()?;
         let mut done = 0;
         for id in component_ids {
             let Some((source, name, version, vendor, ecosystem, state, _)) = self.component_of(project_id, *id)? else {

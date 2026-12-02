@@ -46,7 +46,12 @@ severity is the one each CVE has today.
 
 `list_watchlist` and `get_audit_log` answer one page at a time: `{ total, offset, limit, entries }`
 (`events` for the audit log), 50 entries or 100 events by default and 500 at most; pass `offset` for
-the next page. In the list, a CVE description is cut after 200 characters (`get_cve` gives it whole).
+the next page. An entry of `list_watchlist` is one short line by default (`cve_id`, `application`,
+`version`, `org`, `project`, `status`, `cvss`, `kev`, `detected`, and its deadline); `detail: full`
+gives every field, with the CVE description cut after 200 characters (`get_cve` gives it whole).
+In the short form a field that does not apply is left out: no `kev` or `version_unknown` means
+false; no `cvss`, `due_at`, `days_left`, `overdue_days`, `resolved_in_days` or `accepted_until`
+means there is none.
 A `limit` outside 1 to 500 is refused. The `application` filter of `list_watchlist` matches the name
 whatever its case. An entry to review carries its remediation deadline: `due_at` (a day, UTC),
 `days_left` (negative once overdue) and `overdue_days`; a decided one carries `resolved_in_days`
@@ -56,7 +61,8 @@ day) for the entries that were to review then. The delays are those of the organ
 project (see *Administration*).
 `get_audit_log` lists every decision by default (`decision: accepted` keeps the accepted risks only); `event: detected`, `removed` or `all` adds the entries a
 scan brought in and those that left with their application. `database_status` gives the version of
-the software and of the database schema. In `list_applications`, `source` is `manual` for an
+the software and of the database schema, and under `beta` the features that were not tried
+against the real thing yet, each with a `report` link that opens a filled GitHub issue. In `list_applications`, `source` is `manual` for an
 application added by hand and `inventory` for one brought by an inventory source.
 `list_notifications` gives the destinations of the project with what each sends: `destination`,
 `kind`, `scope` (`project`), `events` (none = it sends nothing), `min_cvss`, `enabled`. Instance
