@@ -3,6 +3,37 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## 0.3.8
+
+No schema change (v42).
+
+### Changed
+
+- **History, Overdue, Audit and the MCP tools `get_state_at` and `get_evolution` no longer
+  keep a line per entry** (#129). The history is read one entry at a time and counted on
+  the way: a view keeps a line per day, the counts of its tiles and charts, and the 500
+  rows it shows, whatever the number of entries. The page of `get_state_at` is counted,
+  ordered and cut by the database. On a history of 700,000 entries and a million events,
+  a view takes 4 s instead of 6 to 7, and the memory of the server stays under 40 MB where
+  it went up to 2.7 GB after five pages. The pages and the answers are the same, to the
+  byte, on a history written in the order of its days.
+- Under the list of the Audit view, the line that says how many rows are shown reads
+  "Showing 500 of N": the rows are the most recent only in the default order.
+
+### Fixed
+
+- **The curves of History and `get_evolution` on events not written in the order of their
+  days.** The stock of a day was read after the last event written that day, so events
+  written later with an earlier date (a database assembled from several) were counted on
+  days they did not belong to. The stock of a day is now what the events dated up to that
+  day give.
+
+### Known limits
+
+- The time of these views, and of the figures of the Overview, still grows with the history:
+  about 4 s and 3 s for 700,000 entries. A history of more than 50,000 events is still read
+  by four requests at once, the others being asked to come back.
+
 ## 0.3.7
 
 ### Upgrade notes

@@ -609,24 +609,63 @@ impl Listing {
     /// Filters the rows on the search text, then sorts them. `text` gives the
     /// searchable content of a row, `key` its value for a column.
     pub fn apply<T>(&self, items: &mut Vec<T>, text: impl Fn(&T) -> String, key: impl Fn(&T, &str) -> Option<SortKey>) {
-        if !self.q.is_empty() {
-            let needle = self.q.to_lowercase();
-            items.retain(|item| text(item).to_lowercase().contains(&needle));
-        }
+        items.retain(|item| self.keeps(|| text(item)));
         // An unknown column keeps the order given by the caller
         if items.first().is_some_and(|first| key(first, &self.sort).is_some()) {
-            items.sort_by(|a, b| {
-                let ordering = match (key(a, &self.sort), key(b, &self.sort)) {
-                    (Some(a), Some(b)) => a.compare(&b),
-                    _ => std::cmp::Ordering::Equal,
-                };
-                if self.desc {
-                    ordering.reverse()
-                } else {
-                    ordering
-                }
-            });
+            items.sort_by(|a, b| self.order(a, b, &key));
         }
+    }
+
+    /// Whether the search text keeps a row; `text` gives its searchable
+    /// content, asked for only when there is something to search
+    pub fn keeps(&self, text: impl FnOnce() -> String) -> bool {
+        self.q.is_empty() || text().to_lowercase().contains(&self.q.to_lowercase())
+    }
+
+    /// Order of two rows on the chosen column; equal on a column the list
+    /// does not know, which leaves the order to the caller
+    pub fn order<T>(&self, a: &T, b: &T, key: impl Fn(&T, &str) -> Option<SortKey>) -> std::cmp::Ordering {
+        let ordering = match (key(a, &self.sort), key(b, &self.sort)) {
+            (Some(a), Some(b)) => a.compare(&b),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if self.desc {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+}
+
+/// The first rows of a list in its order, kept while the rows are read one
+/// at a time: at most twice as many as are shown are held, whatever the
+/// number of rows read.
+pub struct FirstRows<T> {
+    limit: usize,
+    rows: Vec<T>,
+}
+
+impl<T> FirstRows<T> {
+    pub fn new(limit: usize) -> Self {
+        FirstRows { limit, rows: Vec::new() }
+    }
+
+    /// Adds a row; `order` is the whole order of the list, the same at every call
+    pub fn push(&mut self, row: T, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
+        self.rows.push(row);
+        if self.rows.len() >= 2 * self.limit.max(1) {
+            self.cut(order);
+        }
+    }
+
+    /// Orders what is held and keeps the first rows: to call once every row is read
+    pub fn cut(&mut self, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
+        self.rows.sort_by(order);
+        self.rows.truncate(self.limit);
+    }
+
+    pub fn rows(&self) -> &[T] {
+        &self.rows
     }
 }
 
@@ -945,6 +984,37 @@ pub const STYLESHEET: &str = include_str!("app.css");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_rows_kept_while_reading_are_those_of_the_whole_list() {
+        // (name, number): filtered on the name, sorted on a column, the number between equals
+        let rows: Vec<(String, i64)> = (0..3000i64).map(|i| (format!("{}{}", ["ab", "cd", "abc"][(i % 3) as usize], i * 7919 % 13), i * 104729 % 1000)).collect();
+        let key = |row: &(String, i64), column: &str| match column {
+            "name" => Some(SortKey::text(&row.0)),
+            "n" => Some(SortKey::num(row.1 as f64)),
+            _ => None,
+        };
+        let rest = |a: &(String, i64), b: &(String, i64)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+        for page in ["/l", "/l?sort=name&dir=asc", "/l?sort=n&dir=desc&q=ab", "/l?sort=name&dir=desc&q=C", "/l?sort=unknown&q=abc1", "/l?q=nothing"] {
+            let listing = Listing::parse(page, "", false);
+            // The whole list: in the order of the caller, then filtered and sorted
+            let mut whole = rows.clone();
+            whole.sort_by(rest);
+            listing.apply(&mut whole, |row| row.0.clone(), key);
+            for limit in [1, 50, 500] {
+                let order = |a: &(String, i64), b: &(String, i64)| listing.order(a, b, key).then_with(|| rest(a, b));
+                let mut first = FirstRows::new(limit);
+                let mut held = 0;
+                for row in rows.iter().filter(|row| listing.keeps(|| row.0.clone())) {
+                    first.push(row.clone(), order);
+                    held = held.max(first.rows().len());
+                }
+                first.cut(order);
+                assert_eq!(first.rows(), &whole[..whole.len().min(limit)], "{page} {limit}");
+                assert!(held < 2 * limit.max(1), "{page} {limit}: {held}");
+            }
+        }
+    }
 
     #[test]
     fn listing_reads_and_rebuilds_the_query() {

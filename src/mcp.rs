@@ -736,50 +736,42 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 Caller::Local => None,
                 Caller::User(account) => Some(account.id),
             };
-            // The history is read one event at a time: what is kept is a line per day,
-            // or an event and a track per entry, never the history itself
+            // The history is not held: the days are counted one entry at a time, and
+            // the state of a day is counted, ordered and cut by the database
             let today = chrono::Utc::now().date_naive();
             let reach = crate::db::Reach::View;
             match name {
                 "get_evolution" => {
                     let days = args.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, 365);
                     let mut timeline = crate::db::Timeline::new(today - chrono::Duration::days(days - 1), today);
-                    db.each_lifecycle_event(user_id, project_id, None, reach, false, |event| timeline.add(&event))?;
+                    db.each_entry_history(user_id, project_id, None, reach, |events| timeline.add_entry(events))?;
                     json!(timeline.finish())
                 }
                 "get_state_at" => {
                     let date = chrono::NaiveDate::parse_from_str(req_str(args, "date")?, "%Y-%m-%d")
                         .map_err(|_| anyhow!("date must be YYYY-MM-DD"))?;
+                    let (limit, offset) = page_of(args, 100)?;
+                    let (total, state) = db.state_page(user_id, project_id, date, limit, offset)?;
                     // Deadline of each entry, with the delays of its organization
                     let policies = db.deadline_policies()?;
-                    let (mut tracks, mut past) = (crate::deadlines::Tracks::new(&policies), crate::db::PastState::new(date));
-                    db.each_lifecycle_event(user_id, project_id, None, reach, false, |event| {
-                        tracks.add(&event);
-                        past.add(event);
-                    })?;
-                    let tracks: std::collections::HashMap<i64, crate::deadlines::EntryTrack> =
-                        tracks.finish().into_iter().map(|t| (t.entry_id, t)).collect();
-                    let (limit, offset) = page_of(args, 100)?;
-                    let state = past.finish();
-                    let total = state.len();
-                    let items: Vec<Value> = state
-                        .into_iter()
-                        .skip(offset)
-                        .take(limit)
-                        .map(|i| {
-                            let mut item = json!({
-                                "cve_id": i.event.cve_id, "application": i.event.app_name, "version": i.event.app_version,
-                                "project": i.event.project, "status": i.status, "since": i.event.at,
-                                "by": i.event.actor, "justification": i.event.comment, "accepted_until": i.event.until, "cvss": i.event.cvss, "kev": i.event.kev,
-                            });
-                            // To review that day: when it was due, and how late it was then
-                            if let Some(track) = tracks.get(&i.event.entry_id).filter(|_| i.status == "untreated") {
-                                item["due_at"] = track.due.to_string().into();
-                                item["overdue_days"] = if track.overdue_on(date) { (date - track.due).num_days() } else { 0 }.into();
+                    let mut items: Vec<Value> = Vec::with_capacity(state.len());
+                    for i in state {
+                        let mut item = json!({
+                            "cve_id": i.event.cve_id, "application": i.event.app_name, "version": i.event.app_version,
+                            "project": i.event.project, "status": i.status, "since": i.event.at,
+                            "by": i.event.actor, "justification": i.event.comment, "accepted_until": i.event.until, "cvss": i.event.cvss, "kev": i.event.kev,
+                        });
+                        // To review that day: when it was due, and how late it was then
+                        if i.status == "untreated" {
+                            if let Some(detected) = db.entry_detected(i.event.entry_id)? {
+                                let delay = policies.of_org(&i.event.org).days(i.event.cvss, i.event.kev);
+                                let due = detected + chrono::Duration::days(i64::from(delay));
+                                item["due_at"] = due.to_string().into();
+                                item["overdue_days"] = (date - due).num_days().max(0).into();
                             }
-                            item
-                        })
-                        .collect();
+                        }
+                        items.push(item);
+                    }
                     json!({ "date": date.to_string(), "total": total, "offset": offset, "limit": limit, "entries": items })
                 }
                 _ => {

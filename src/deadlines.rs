@@ -436,11 +436,13 @@ pub struct EntryTrack {
 
 impl EntryTrack {
     /// To review at the end of that day
+    #[cfg(test)]
     pub fn open_on(&self, day: NaiveDate) -> bool {
         self.open.iter().any(|(from, until)| *from <= day && until.is_none_or(|until| until > day))
     }
 
     /// To review at the end of that day, and past its deadline
+    #[cfg(test)]
     pub fn overdue_on(&self, day: NaiveDate) -> bool {
         day > self.due && self.open_on(day)
     }
@@ -540,12 +542,67 @@ impl<'a> Tracks<'a> {
     }
 }
 
+impl EntryTrack {
+    /// The track of one entry, from its events oldest first
+    /// (`Database::each_entry_history`); `None` if none of them is dated
+    pub fn of(events: &[LifecycleEvent], policies: &Policies) -> Option<EntryTrack> {
+        let mut tracks = Tracks::new(policies);
+        for e in events {
+            tracks.add(e);
+        }
+        tracks.finish().pop()
+    }
+}
+
 /// Number of overdue entries at the end of each day, from `from` to `to` included
+#[cfg(test)]
 pub fn overdue_per_day(tracks: &[EntryTrack], from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, i64)> {
-    from.iter_days()
-        .take_while(|day| *day <= to)
-        .map(|day| (day, tracks.iter().filter(|t| t.overdue_on(day)).count() as i64))
-        .collect()
+    let mut days = OverduePerDay::new(from, to);
+    for track in tracks {
+        days.add(track);
+    }
+    days.finish()
+}
+
+/// The number of overdue entries at the end of each day of a window, counted
+/// one entry at a time: what it keeps is one number per day.
+pub struct OverduePerDay {
+    from: NaiveDate,
+    /// What each day adds to the count of the day before; one more than the days of the window
+    moves: Vec<i64>,
+}
+
+impl OverduePerDay {
+    /// From `from` to `to`, both included
+    pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
+        let days = ((to - from).num_days() + 1).max(0) as usize;
+        OverduePerDay { from, moves: vec![0; days + 1] }
+    }
+
+    pub fn add(&mut self, track: &EntryTrack) {
+        let days = self.moves.len() as i64 - 1;
+        for (opened, until) in &track.open {
+            // Overdue from the day after the deadline, while it is to review
+            let first = ((*opened).max(track.due + Duration::days(1)) - self.from).num_days().max(0);
+            let end = until.map_or(days, |until| (until - self.from).num_days().min(days));
+            if first < end {
+                self.moves[first as usize] += 1;
+                self.moves[end as usize] -= 1;
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<(NaiveDate, i64)> {
+        let mut count = 0;
+        self.from
+            .iter_days()
+            .zip(&self.moves[..self.moves.len() - 1])
+            .map(|(day, moved)| {
+                count += moved;
+                (day, count)
+            })
+            .collect()
+    }
 }
 
 /// Keys of the severity bands, most severe first; `none`: CVEs without a score
