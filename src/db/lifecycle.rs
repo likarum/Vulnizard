@@ -572,10 +572,9 @@ impl Database {
     }
 
     /// Hands the events a reader reaches to `each`, oldest first, one at a
-    /// time: nothing is kept here, so what a view holds is what it builds
-    /// from them (one line per entry, one per day), not the history. `org`
-    /// narrows to the organization of that name; `decisions_only` leaves the
-    /// detections out (the audit of who decided what).
+    /// time: nothing is kept here. `org` narrows to the organization of that
+    /// name; `decisions_only` leaves the detections out (the audit of who
+    /// decided what).
     pub(crate) fn each_lifecycle_event(
         &self,
         user_id: Option<i64>,
@@ -583,11 +582,51 @@ impl Database {
         org: Option<&str>,
         reach: super::Reach,
         decisions_only: bool,
+        each: impl FnMut(LifecycleEvent),
+    ) -> Result<()> {
+        self.read_events(user_id, project_id, org, reach, decisions_only, "e.id", each)
+    }
+
+    /// Hands the history a reader reaches to `each` one entry at a time: the
+    /// events of an entry, oldest first, then those of the next one. What is
+    /// held is the events of one entry, so a view that counts as it reads
+    /// (the state of a day, the stock of each day, what is overdue) keeps
+    /// nothing that grows with the number of entries.
+    pub(crate) fn each_entry_history(
+        &self,
+        user_id: Option<i64>,
+        project_id: Option<i64>,
+        org: Option<&str>,
+        reach: super::Reach,
+        mut each: impl FnMut(&[LifecycleEvent]),
+    ) -> Result<()> {
+        let mut entry: Vec<LifecycleEvent> = Vec::new();
+        self.read_events(user_id, project_id, org, reach, false, "e.entry_id, e.id", |event| {
+            if entry.first().is_some_and(|first| first.entry_id != event.entry_id) {
+                each(&entry);
+                entry.clear();
+            }
+            entry.push(event);
+        })?;
+        if !entry.is_empty() {
+            each(&entry);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_events(
+        &self,
+        user_id: Option<i64>,
+        project_id: Option<i64>,
+        org: Option<&str>,
+        reach: super::Reach,
+        decisions_only: bool,
+        order: &str,
         mut each: impl FnMut(LifecycleEvent),
     ) -> Result<()> {
-        // What a view builds from a history still grows with the number of entries it
-        // ever held. A large one is read by a few requests at once only, like a keyword
-        // search: the others are told to come back, instead of adding up in memory.
+        // Reading a large history takes seconds. It is read by a few requests at once
+        // only, like a keyword search: the others are told to come back.
         let large: bool = self.conn().query_row(
             &format!(
                 "SELECT COUNT(*) > {LARGE_HISTORY} FROM (
@@ -603,7 +642,7 @@ impl Database {
             false => None,
         };
         let mut stmt = self.conn().prepare(&format!(
-            "{EVENT_SELECT} {scope} AND (?3 IS NULL OR o.name = ?3) AND (?4 = 0 OR e.kind != 'detected') ORDER BY e.id",
+            "{EVENT_SELECT} {scope} AND (?3 IS NULL OR o.name = ?3) AND (?4 = 0 OR e.kind != 'detected') ORDER BY {order}",
             scope = event_scope(reach),
         ))?;
         let mut rows = stmt.query(params![user_id, project_id, org, decisions_only])?;
@@ -611,6 +650,55 @@ impl Database {
             each(lifecycle_event(row)?);
         }
         Ok(())
+    }
+
+    /// One page of the entries as they were at the end of a day — to review
+    /// first, then by urgency — and how many there were. Counted, ordered and
+    /// cut by the database: the entries of that day are not read here.
+    pub fn state_page(
+        &self,
+        user_id: Option<i64>,
+        project_id: Option<i64>,
+        day: NaiveDate,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(usize, Vec<StateItem>)> {
+        // The last event of each entry that says where it stood that day
+        let last = format!(
+            "WITH last AS (
+                 SELECT MAX(e.id) AS id FROM watchlist_events e JOIN organizations o ON o.id = e.organization_id
+                 {scope} AND substr(e.at, 1, 10) <= ?3 AND (e.kind = 'removed' OR e.status IS NOT NULL)
+                 GROUP BY e.entry_id)",
+            scope = event_scope(super::Reach::View),
+        );
+        let day = day.to_string();
+        let total: i64 = self.conn().query_row(
+            &format!("{last} SELECT COUNT(*) FROM last JOIN watchlist_events e ON e.id = last.id WHERE e.kind != 'removed'"),
+            params![user_id, project_id, day],
+            |r| r.get(0),
+        )?;
+        // The order of `StateItem::by_urgency`
+        let mut stmt = self.conn().prepare(&format!(
+            "{last} {EVENT_SELECT} JOIN last ON last.id = e.id WHERE e.kind != 'removed'
+             ORDER BY CASE e.status WHEN 'untreated' THEN 0 WHEN 'accepted' THEN 1 WHEN 'treated' THEN 2 ELSE 3 END,
+                      COALESCE(c.kev_known_exploited, 0) DESC, c.cvss_v3_score DESC, e.cve_id DESC, e.entry_id
+             LIMIT {limit} OFFSET {offset}"
+        ))?;
+        let items = stmt
+            .query_map(params![user_id, project_id, day], lifecycle_event)?
+            .map(|event| event.map(|event| StateItem { status: event.status.clone().unwrap_or_default(), event }))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((total as usize, items))
+    }
+
+    /// Day an entry was first detected, as its deadline counts it: the first
+    /// event of the entry, or the day it says the entry is known since
+    pub fn entry_detected(&self, entry_id: i64) -> Result<Option<NaiveDate>> {
+        let at: Option<String> = self
+            .conn()
+            .query_row("SELECT COALESCE(since, at) FROM watchlist_events WHERE entry_id = ?1 ORDER BY id LIMIT 1", params![entry_id], |r| r.get(0))
+            .optional()?;
+        Ok(at.as_deref().and_then(crate::deadlines::day_of))
     }
 
     /// One page of the events a reader reaches, most recent first, and how
@@ -708,6 +796,13 @@ impl Stock {
         }
     }
 
+    fn add(&mut self, other: &Stock) {
+        for (band, by) in other.open.iter().enumerate() {
+            self.open[band] += by;
+        }
+        self.accepted += other.accepted;
+    }
+
     fn write(&self, stats: &mut DayStats) {
         stats.open = self.open.iter().sum();
         stats.open_by_severity = self.open;
@@ -715,89 +810,78 @@ impl Stock {
     }
 }
 
-/// Day-by-day activity and stock between two dates (inclusive), built from
-/// the events given one at a time, oldest first. What it keeps is one line
-/// per day of the window and the status of each entry, not the events.
+/// Day-by-day activity and stock between two dates (inclusive), counted one
+/// entry at a time (`Database::each_entry_history`). What it keeps is one
+/// line per day of the window, not the entries.
 pub struct Timeline {
     from: NaiveDate,
     to: NaiveDate,
     from_s: String,
     to_s: String,
-    /// Status and severity band of each entry
-    status: BTreeMap<i64, (String, usize)>,
-    per_day: BTreeMap<String, DayStats>,
-    stock: Stock,
+    /// Activity of each day of the window, and what the day adds to the stock
+    per_day: BTreeMap<String, (DayStats, Stock)>,
     /// Stock at the end of the day before `from`
     carried: Stock,
 }
 
 impl Timeline {
     pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
-        Timeline {
-            from,
-            to,
-            from_s: from.to_string(),
-            to_s: to.to_string(),
-            status: BTreeMap::new(),
-            per_day: BTreeMap::new(),
-            stock: Stock::default(),
-            carried: Stock::default(),
-        }
+        Timeline { from, to, from_s: from.to_string(), to_s: to.to_string(), per_day: BTreeMap::new(), carried: Stock::default() }
     }
 
-    pub fn add(&mut self, e: &LifecycleEvent) {
-        let day = e.day();
-        if day > self.to_s.as_str() {
-            return;
-        }
-        let in_range = day >= self.from_s.as_str();
-        // The severity is the one the CVE has today, on every event of the entry
-        let band = crate::deadlines::band(e.cvss);
-        // Only the days of the window are kept; the stock is carried up to them
-        let mut before_window = DayStats::default();
-        let stats = if in_range { self.per_day.entry(day.to_string()).or_default() } else { &mut before_window };
-        let before = match (e.kind.as_str(), e.status.as_deref()) {
-            ("detected", _) => {
-                stats.new += 1;
-                self.stock.count("untreated", band, 1);
-                self.status.insert(e.entry_id, ("untreated".into(), band))
+    /// Counts the events of one entry, oldest first
+    pub fn add_entry(&mut self, events: &[LifecycleEvent]) {
+        // Status of the entry before the event being counted
+        let mut current: Option<&str> = None;
+        for e in events {
+            let day = e.day();
+            if day > self.to_s.as_str() {
+                continue;
             }
-            ("status", Some(new)) => {
-                match new {
-                    "accepted" => stats.accepted += 1,
-                    "treated" => stats.closed += 1,
-                    "not_applicable" => stats.not_applicable += 1,
-                    _ => stats.reopened += 1,
+            let next = match (e.kind.as_str(), e.status.as_deref()) {
+                ("detected", _) => Some("untreated"),
+                ("status", Some(new)) => Some(new),
+                ("removed", _) => None,
+                _ => continue,
+            };
+            // The severity is the one the CVE has today, on every event of the entry
+            let band = crate::deadlines::band(e.cvss);
+            // Only the days of the window are kept; what comes before is carried up to them
+            let stock = if day >= self.from_s.as_str() {
+                let (stats, moved) = self.per_day.entry(day.to_string()).or_default();
+                match (e.kind.as_str(), next) {
+                    ("detected", _) => stats.new += 1,
+                    (_, Some("accepted")) => stats.accepted += 1,
+                    (_, Some("treated")) => stats.closed += 1,
+                    (_, Some("not_applicable")) => stats.not_applicable += 1,
+                    (_, Some(_)) => stats.reopened += 1,
+                    (_, None) => {}
                 }
-                self.stock.count(new, band, 1);
-                self.status.insert(e.entry_id, (new.to_string(), band))
+                moved
+            } else {
+                &mut self.carried
+            };
+            if let Some(new) = next {
+                stock.count(new, band, 1);
             }
-            ("removed", _) => self.status.remove(&e.entry_id),
-            _ => None,
-        };
-        if let Some((previous, band)) = before {
-            self.stock.count(&previous, band, -1);
-        }
-        self.stock.write(stats);
-        if !in_range {
-            self.carried = self.stock;
+            if let Some(previous) = current {
+                stock.count(previous, band, -1);
+            }
+            current = next;
         }
     }
 
     /// One line per day of the window; days without event carry the stock
     pub fn finish(mut self) -> Vec<DayStats> {
         let mut out = Vec::new();
-        let mut carried = self.carried;
+        let mut stock = self.carried;
         let mut day = self.from;
         while day <= self.to {
             let key = day.to_string();
-            let mut stats = self.per_day.remove(&key).unwrap_or_else(|| {
-                let mut quiet = DayStats::default();
-                carried.write(&mut quiet);
-                quiet
-            });
+            let (mut stats, moved) = self.per_day.remove(&key).unwrap_or_default();
+            stock.add(&moved);
+            stock.write(&mut stats);
             stats.day = key;
-            carried = Stock { open: stats.open_by_severity, accepted: stats.accepted_total };
             out.push(stats);
             match day.succ_opt() {
                 Some(next) => day = next,
@@ -808,74 +892,70 @@ impl Timeline {
     }
 }
 
-/// Day-by-day activity and stock between two dates (inclusive), from events
-/// held in memory (the tests): see [`Timeline`].
-#[cfg(test)]
-pub fn timeline(events: &[LifecycleEvent], from: NaiveDate, to: NaiveDate) -> Vec<DayStats> {
-    let mut timeline = Timeline::new(from, to);
-    for e in events {
-        timeline.add(e);
-    }
-    timeline.finish()
-}
-
-/// The entries as they were at the end of a day, built from the events given
-/// one at a time, oldest first: it keeps the last event of each entry that
-/// existed that day, not the history.
-pub struct PastState {
-    limit: String,
-    state: BTreeMap<i64, StateItem>,
-}
-
-impl PastState {
-    pub fn new(day: NaiveDate) -> Self {
-        PastState { limit: day.to_string(), state: BTreeMap::new() }
-    }
-
-    pub fn add(&mut self, e: LifecycleEvent) {
-        if e.day() > self.limit.as_str() {
-            return;
-        }
-        match (e.kind.as_str(), e.status.clone()) {
-            ("removed", _) => {
-                self.state.remove(&e.entry_id);
+impl StateItem {
+    /// An entry as it was at the end of a day, from its events oldest first:
+    /// the last one that says a status. `None` when the entry was not tracked
+    /// then (not detected yet, or removed with its application).
+    pub fn at(events: &[LifecycleEvent], day: &str) -> Option<StateItem> {
+        let mut last = None;
+        for e in events.iter().filter(|e| e.day() <= day) {
+            match (e.kind.as_str(), &e.status) {
+                ("removed", _) => last = None,
+                (_, Some(_)) => last = Some(e),
+                _ => {}
             }
-            (_, Some(status)) => {
-                self.state.insert(e.entry_id, StateItem { status, event: e });
-            }
-            _ => {}
         }
+        last.map(|e| StateItem { status: e.status.clone().unwrap_or_default(), event: e.clone() })
     }
 
-    /// To review first, then by urgency
-    pub fn finish(self) -> Vec<StateItem> {
-        let mut items: Vec<StateItem> = self.state.into_values().collect();
+    /// The order a state is listed in: to review first, then by urgency
+    /// (known exploited, highest score), the entries in the order they were
+    /// created between equals. `Database::state_page` orders the same way.
+    pub fn by_urgency(a: &StateItem, b: &StateItem) -> std::cmp::Ordering {
         let rank = |s: &str| match s {
             "untreated" => 0,
             "accepted" => 1,
             "treated" => 2,
             _ => 3,
         };
-        items.sort_by(|a, b| {
-            rank(&a.status)
-                .cmp(&rank(&b.status))
-                .then(b.event.kev.cmp(&a.event.kev))
-                .then(b.event.cvss.partial_cmp(&a.event.cvss).unwrap_or(std::cmp::Ordering::Equal))
-                .then(b.event.cve_id.cmp(&a.event.cve_id))
-        });
-        items
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then(b.event.kev.cmp(&a.event.kev))
+            .then(b.event.cvss.partial_cmp(&a.event.cvss).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.event.cve_id.cmp(&a.event.cve_id))
+            .then(a.event.entry_id.cmp(&b.event.entry_id))
     }
 }
 
+/// Events held in memory (the tests), grouped as the database hands them: by entry
+#[cfg(test)]
+fn by_entry(events: &[LifecycleEvent]) -> Vec<Vec<LifecycleEvent>> {
+    let mut entries: BTreeMap<i64, Vec<LifecycleEvent>> = BTreeMap::new();
+    for e in events {
+        entries.entry(e.entry_id).or_default().push(e.clone());
+    }
+    entries.into_values().collect()
+}
+
+/// Day-by-day activity and stock between two dates (inclusive), from events
+/// held in memory (the tests): see [`Timeline`].
+#[cfg(test)]
+pub fn timeline(events: &[LifecycleEvent], from: NaiveDate, to: NaiveDate) -> Vec<DayStats> {
+    let mut timeline = Timeline::new(from, to);
+    for entry in by_entry(events) {
+        timeline.add_entry(&entry);
+    }
+    timeline.finish()
+}
+
 /// The entries as they were at the end of the given day, from events held in
-/// memory (the tests): see [`PastState`].
+/// memory (the tests): see [`StateItem::at`].
 #[cfg(test)]
 pub fn state_at(events: &[LifecycleEvent], day: NaiveDate) -> Vec<StateItem> {
-    let mut past = PastState::new(day);
-    for e in events {
-        past.add(e.clone());
-    }
-    past.finish()
+    let day = day.to_string();
+    let mut items: Vec<StateItem> = by_entry(events).iter().filter_map(|entry| StateItem::at(entry, &day)).collect();
+    items.sort_by(StateItem::by_urgency);
+    items
 }
 
 #[cfg(test)]
@@ -918,6 +998,262 @@ mod tests {
                 params![day, event_id],
             )
             .unwrap();
+    }
+
+    /// The history as it was replayed before it was read one entry at a time:
+    /// every event in the order it was written, the status of each entry kept
+    /// on the way. The readings by entry are held to what this answers.
+    mod replayed {
+        use super::super::{DayStats, LifecycleEvent, StateItem, Stock};
+        use chrono::NaiveDate;
+        use std::collections::BTreeMap;
+
+        pub struct Timeline {
+            from: NaiveDate,
+            to: NaiveDate,
+            from_s: String,
+            to_s: String,
+            /// Status and severity band of each entry
+            status: BTreeMap<i64, (String, usize)>,
+            per_day: BTreeMap<String, DayStats>,
+            stock: Stock,
+            /// Stock at the end of the day before `from`
+            carried: Stock,
+        }
+
+        impl Timeline {
+            pub fn new(from: NaiveDate, to: NaiveDate) -> Self {
+                Timeline {
+                    from,
+                    to,
+                    from_s: from.to_string(),
+                    to_s: to.to_string(),
+                    status: BTreeMap::new(),
+                    per_day: BTreeMap::new(),
+                    stock: Stock::default(),
+                    carried: Stock::default(),
+                }
+            }
+
+            pub fn add(&mut self, e: &LifecycleEvent) {
+                let day = e.day();
+                if day > self.to_s.as_str() {
+                    return;
+                }
+                let in_range = day >= self.from_s.as_str();
+                // The severity is the one the CVE has today, on every event of the entry
+                let band = crate::deadlines::band(e.cvss);
+                // Only the days of the window are kept; the stock is carried up to them
+                let mut before_window = DayStats::default();
+                let stats = if in_range { self.per_day.entry(day.to_string()).or_default() } else { &mut before_window };
+                let before = match (e.kind.as_str(), e.status.as_deref()) {
+                    ("detected", _) => {
+                        stats.new += 1;
+                        self.stock.count("untreated", band, 1);
+                        self.status.insert(e.entry_id, ("untreated".into(), band))
+                    }
+                    ("status", Some(new)) => {
+                        match new {
+                            "accepted" => stats.accepted += 1,
+                            "treated" => stats.closed += 1,
+                            "not_applicable" => stats.not_applicable += 1,
+                            _ => stats.reopened += 1,
+                        }
+                        self.stock.count(new, band, 1);
+                        self.status.insert(e.entry_id, (new.to_string(), band))
+                    }
+                    ("removed", _) => self.status.remove(&e.entry_id),
+                    _ => None,
+                };
+                if let Some((previous, band)) = before {
+                    self.stock.count(&previous, band, -1);
+                }
+                self.stock.write(stats);
+                if !in_range {
+                    self.carried = self.stock;
+                }
+            }
+
+            /// One line per day of the window; days without event carry the stock
+            pub fn finish(mut self) -> Vec<DayStats> {
+                let mut out = Vec::new();
+                let mut carried = self.carried;
+                let mut day = self.from;
+                while day <= self.to {
+                    let key = day.to_string();
+                    let mut stats = self.per_day.remove(&key).unwrap_or_else(|| {
+                        let mut quiet = DayStats::default();
+                        carried.write(&mut quiet);
+                        quiet
+                    });
+                    stats.day = key;
+                    carried = Stock { open: stats.open_by_severity, accepted: stats.accepted_total };
+                    out.push(stats);
+                    match day.succ_opt() {
+                        Some(next) => day = next,
+                        None => break,
+                    }
+                }
+                out
+            }
+        }
+
+        pub struct PastState {
+            limit: String,
+            state: BTreeMap<i64, StateItem>,
+        }
+
+        impl PastState {
+            pub fn new(day: NaiveDate) -> Self {
+                PastState { limit: day.to_string(), state: BTreeMap::new() }
+            }
+
+            pub fn add(&mut self, e: LifecycleEvent) {
+                if e.day() > self.limit.as_str() {
+                    return;
+                }
+                match (e.kind.as_str(), e.status.clone()) {
+                    ("removed", _) => {
+                        self.state.remove(&e.entry_id);
+                    }
+                    (_, Some(status)) => {
+                        self.state.insert(e.entry_id, StateItem { status, event: e });
+                    }
+                    _ => {}
+                }
+            }
+
+            /// To review first, then by urgency
+            pub fn finish(self) -> Vec<StateItem> {
+                let mut items: Vec<StateItem> = self.state.into_values().collect();
+                let rank = |s: &str| match s {
+                    "untreated" => 0,
+                    "accepted" => 1,
+                    "treated" => 2,
+                    _ => 3,
+                };
+                items.sort_by(|a, b| {
+                    rank(&a.status)
+                        .cmp(&rank(&b.status))
+                        .then(b.event.kev.cmp(&a.event.kev))
+                        .then(b.event.cvss.partial_cmp(&a.event.cvss).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(b.event.cve_id.cmp(&a.event.cve_id))
+                });
+                items
+            }
+        }
+
+    }
+
+    /// A history written straight to the table: 90 entries of 7 applications over
+    /// 80 days from `first`, detected, decided, reopened, removed and found again
+    fn write_history(db: &Database, project: i64, first: NaiveDate) {
+        for (i, (cvss, kev)) in [(Some(9.8), false), (Some(7.5), true), (Some(5.0), false), (Some(2.0), false), (None, false), (Some(8.1), true)].iter().enumerate() {
+            let mut cve = Cve::new(format!("CVE-2030-{:04}", i + 1));
+            cve.cvss_v3_score = *cvss;
+            cve.kev_known_exploited = *kev;
+            db.upsert_cve(&cve).unwrap();
+        }
+        let mut seed: u64 = 20301;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut tracked: BTreeMap<u64, bool> = BTreeMap::new();
+        for step in 0..800u64 {
+            let entry = 1 + next(90);
+            let (kind, status) = match tracked.get(&entry).copied().unwrap_or(false) {
+                false => ("detected", Some("untreated")),
+                true => match next(10) {
+                    0 => ("removed", None),
+                    1..=3 => ("status", Some("accepted")),
+                    4..=5 => ("status", Some("treated")),
+                    6 => ("status", Some("not_applicable")),
+                    _ => ("status", Some("untreated")),
+                },
+            };
+            tracked.insert(entry, kind != "removed");
+            let day = first + chrono::Duration::days((step / 10) as i64);
+            db.conn()
+                .execute(
+                    "INSERT INTO watchlist_events (organization_id, project_id, project_name, entry_id, cve_id, app_name, app_version, at, kind, status, actor)
+                     SELECT p.organization_id, p.id, p.name, ?2, ?3, ?4, '1.0', ?5 || ' 12:00:00', ?6, ?7, 'test' FROM projects p WHERE p.id = ?1",
+                    params![project, 5000 + entry as i64, format!("CVE-2030-{:04}", 1 + entry % 6), format!("app{}", entry % 7), day.to_string(), kind, status],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_history_read_one_entry_at_a_time_gives_what_its_replay_gave() {
+        let (db, alice, project, _) = setup();
+        // After the two detections of the setup, written today: the events are in the order of their days
+        let first = chrono::Utc::now().date_naive() + chrono::Duration::days(3);
+        write_history(&db, project, first);
+        let events = db.lifecycle_events(alice, Some(project)).unwrap();
+        assert_eq!(events.len(), 802);
+        let day = |n: i64| first + chrono::Duration::days(n);
+
+        // The stock and the activity of each day
+        for (from, to) in [(-5, 85), (10, 30), (70, 100), (0, 0), (200, 230)] {
+            let mut replay = replayed::Timeline::new(day(from), day(to));
+            events.iter().for_each(|e| replay.add(e));
+            let mut read = Timeline::new(day(from), day(to));
+            db.each_entry_history(Some(alice), Some(project), None, crate::db::Reach::View, |entry| read.add_entry(entry)).unwrap();
+            let (replay, read) = (replay.finish(), read.finish());
+            assert_eq!(read, replay, "{from}..{to}");
+            assert_eq!(read, timeline(&events, day(from), day(to)));
+        }
+        let all = timeline(&events, day(0), day(79));
+        assert!(all.iter().all(|d| d.new + d.accepted + d.closed + d.not_applicable + d.reopened > 0));
+        assert!(all.iter().any(|d| d.open_by_severity.iter().filter(|n| **n > 0).count() >= 4) && all.last().unwrap().accepted_total > 0);
+
+        // The state of a day: the entries, their status, the event that says it, their order
+        let line = |i: &StateItem| (i.event.entry_id, i.status.clone(), i.event.id);
+        for n in [-10, -1, 0, 15, 40, 79, 300] {
+            let mut replay = replayed::PastState::new(day(n));
+            events.iter().for_each(|e| replay.add(e.clone()));
+            let replay: Vec<_> = replay.finish().iter().map(line).collect();
+            let at = day(n).to_string();
+            let mut read = Vec::new();
+            db.each_entry_history(Some(alice), Some(project), None, crate::db::Reach::View, |entry| read.extend(StateItem::at(entry, &at))).unwrap();
+            read.sort_by(StateItem::by_urgency);
+            let read: Vec<_> = read.iter().map(line).collect();
+            assert_eq!(read, replay, "day {n}");
+            // Cut by the database: the same entries in the same order, page after page
+            let mut paged = Vec::new();
+            for page in 0.. {
+                let (total, items) = db.state_page(Some(alice), Some(project), day(n), 7, page * 7).unwrap();
+                assert_eq!(total, replay.len(), "day {n}");
+                if items.is_empty() {
+                    break;
+                }
+                assert!(items.len() == 7 || paged.len() + items.len() == total);
+                paged.extend(items.iter().map(line));
+            }
+            assert_eq!(paged, replay, "day {n}");
+            assert_eq!(n < 0, replay.len() <= 2, "day {n}: {}", replay.len());
+        }
+        // Somebody else reads nothing of it
+        let mallory = db.create_account("mallory", None, "h", false).unwrap();
+        assert_eq!(db.state_page(Some(mallory), None, day(40), 100, 0).unwrap().0, 0);
+        assert_eq!(db.state_page(None, None, day(40), 1, 0).unwrap().0, db.state_page(Some(alice), Some(project), day(40), 1, 0).unwrap().0);
+
+        // The track of each entry, and how many were overdue at the end of each day
+        let policies = db.deadline_policies().unwrap();
+        let replay = crate::deadlines::tracks(&events, &policies);
+        let read = db.entry_tracks(Some(alice), Some(project), None).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::to_value(&replay).unwrap());
+        for (from, to) in [(-5, 120), (20, 40), (100, 100), (400, 420)] {
+            let counted = crate::deadlines::overdue_per_day(&read, day(from), day(to));
+            let expected: Vec<(NaiveDate, i64)> =
+                day(from).iter_days().take_while(|d| *d <= day(to)).map(|d| (d, replay.iter().filter(|t| t.overdue_on(d)).count() as i64)).collect();
+            assert_eq!(counted, expected, "{from}..{to}");
+        }
+        assert!(crate::deadlines::overdue_per_day(&read, day(0), day(120)).iter().any(|(_, n)| *n > 5));
+        // Of the first detection of an entry
+        assert_eq!(db.entry_detected(read[5].entry_id).unwrap(), Some(read[5].detected));
+        assert_eq!(db.entry_detected(1).unwrap().is_some(), read.iter().any(|t| t.entry_id == 1));
     }
 
     #[test]

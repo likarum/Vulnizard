@@ -145,21 +145,43 @@ impl Database {
         Ok(policies)
     }
 
-    /// The history of every entry of a scope, each with the delays of its
-    /// organization: the entries `reader` may read (`None`: the local
-    /// operator, who reads everything), of one project when `project_id` is
-    /// given, and of the organization named `org` when one is. The
-    /// organization only narrows what the rights of the reader give.
+    /// The track of every entry of a scope, handed to `each` one at a time,
+    /// each with the delays of its organization: the entries `reader` may
+    /// read (`None`: the local operator, who reads everything), of one
+    /// project when `project_id` is given, and of the organization named
+    /// `org` when one is. The organization only narrows what the rights of
+    /// the reader give. Nothing is kept here.
+    pub fn each_entry_track(&self, reader: Option<i64>, project_id: Option<i64>, org: Option<&str>, each: impl FnMut(EntryTrack)) -> Result<()> {
+        self.each_track_reaching(reader, project_id, org, super::Reach::View, each)
+    }
+
+    fn each_track_reaching(
+        &self,
+        reader: Option<i64>,
+        project_id: Option<i64>,
+        org: Option<&str>,
+        reach: super::Reach,
+        mut each: impl FnMut(EntryTrack),
+    ) -> Result<()> {
+        let policies = self.deadline_policies()?;
+        self.each_entry_history(reader, project_id, org, reach, |events| {
+            if let Some(track) = EntryTrack::of(events, &policies) {
+                each(track);
+            }
+        })
+    }
+
+    /// The tracks of a scope, held together (the tests)
+    #[cfg(test)]
     pub fn entry_tracks(&self, reader: Option<i64>, project_id: Option<i64>, org: Option<&str>) -> Result<Vec<EntryTrack>> {
         self.tracks_reaching(reader, project_id, org, super::Reach::View)
     }
 
+    #[cfg(test)]
     fn tracks_reaching(&self, reader: Option<i64>, project_id: Option<i64>, org: Option<&str>, reach: super::Reach) -> Result<Vec<EntryTrack>> {
-        // One track per entry is kept, not the events
-        let policies = self.deadline_policies()?;
-        let mut tracks = crate::deadlines::Tracks::new(&policies);
-        self.each_lifecycle_event(reader, project_id, org, reach, false, |event| tracks.add(&event))?;
-        Ok(tracks.finish())
+        let mut tracks = Vec::new();
+        self.each_track_reaching(reader, project_id, org, reach, |track| tracks.push(track))?;
+        Ok(tracks)
     }
 
     /// The executive figures of a scope (one project, every project the

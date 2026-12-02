@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::charts::{self, Segment};
 use super::pages::{load_summary_project, nonempty, redirect, HtmlResult};
-use super::views::{self, enc, layout, product_url, Listing, Nav, SortKey, PAGE};
+use super::views::{self, enc, layout, product_url, FirstRows, Listing, Nav, SortKey, PAGE};
 use super::{blocking, AppError, St, User, SESSION_TTL_SECS};
 use crate::db::{
-    Account, Database, LifecycleEvent, Org, OrgProject, PastState, ProjectChange, ProjectSummary, ScopedApplication,
-    ScopedSubscription, StateItem, Timeline, TriageItem,
+    Account, Database, LifecycleEvent, Org, OrgProject, ProjectChange, ProjectSummary, ScopedApplication, ScopedSubscription,
+    StateItem, Timeline, TriageItem,
 };
-use crate::deadlines::{band, overdue_per_day, EntryTrack, Figures, BANDS};
+use crate::deadlines::{band, EntryTrack, Figures, OverduePerDay, BANDS};
 use crate::rbac::{Permission, Role};
 
 #[derive(Deserialize, Default)]
@@ -126,35 +126,42 @@ impl Scope {
         Ok(db.recent_project_changes(user.id, self.project_id(), self.org.as_deref(), limit)?)
     }
 
-    /// Who decided what: the events of the scope that are not detections
-    fn decisions(&self, db: &Database, user: &Account) -> Result<Vec<LifecycleEvent>, AppError> {
-        let mut rows = Vec::new();
-        db.each_lifecycle_event(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, true, |event| rows.push(event))?;
-        Ok(rows)
+    /// Who decided what: the events of the scope that are not detections,
+    /// handed to `each` one at a time, oldest first
+    fn each_decision(&self, db: &Database, user: &Account, each: impl FnMut(LifecycleEvent)) -> Result<(), AppError> {
+        Ok(db.each_lifecycle_event(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, true, each)?)
     }
 
     /// The activity of each day from `from` to `to`, and the entries as they
-    /// were at the end of the day `at`, read in one pass over the history:
-    /// what is kept is a line per day and an event per entry, not the history
-    fn history(
-        &self,
+    /// were at the end of the day `at`, read in one pass over the history,
+    /// one entry at a time: what is kept is a line per day, the counts of
+    /// the state and the rows of the list that are shown — not the entries
+    fn history<'a>(
+        &'a self,
         db: &Database,
         user: &Account,
-        from: NaiveDate,
-        to: NaiveDate,
+        (from, to): (NaiveDate, NaiveDate),
         at: NaiveDate,
-    ) -> Result<(Vec<crate::db::DayStats>, Vec<StateItem>), AppError> {
-        let (mut days, mut past) = (Timeline::new(from, to), PastState::new(at));
-        db.each_lifecycle_event(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, false, |event| {
-            days.add(&event);
-            past.add(event);
+        listing: &'a Listing,
+    ) -> Result<(Vec<crate::db::DayStats>, DayState<'a>), AppError> {
+        let (mut days, mut state) = (Timeline::new(from, to), DayState::new(self, listing));
+        let at = at.to_string();
+        db.each_entry_history(Some(user.id), self.project_id(), self.org.as_deref(), crate::db::Reach::View, |events| {
+            days.add_entry(events);
+            if let Some(item) = StateItem::at(events, &at) {
+                state.add(item);
+            }
         })?;
-        Ok((days.finish(), past.finish()))
+        state.cut();
+        Ok((days.finish(), state))
     }
 
-    /// The history of each entry, with the delays of its organization
-    fn tracks(&self, db: &Database, user: &Account) -> Result<Vec<EntryTrack>, AppError> {
-        Ok(db.entry_tracks(Some(user.id), self.project_id(), self.org.as_deref())?)
+    /// What is overdue today and how it got there, since `from`: counted one
+    /// entry at a time, each with the delays of its organization
+    fn lateness(&self, db: &Database, user: &Account, from: NaiveDate, today: NaiveDate) -> Result<Lateness, AppError> {
+        let mut late = Lateness::new(from, today);
+        db.each_entry_track(Some(user.id), self.project_id(), self.org.as_deref(), |track| late.add(&track))?;
+        Ok(late)
     }
 
     /// The executive figures, the averages being taken over the last
@@ -631,23 +638,104 @@ fn count(breakdown: &[Breakdown], filter: impl Fn(&Breakdown) -> bool) -> i64 {
     breakdown.iter().filter(|b| filter(b)).map(|b| b.count).sum()
 }
 
-/// The state of a day, counted for the charts. The severity is today's.
-fn breakdown_of(scope: &Scope, state: &[StateItem]) -> Vec<Breakdown> {
-    let mut counts: BTreeMap<(i64, &str, usize), i64> = BTreeMap::new();
-    for item in state {
+/// Rows of the state of a day that the list shows
+const STATE_ROWS: usize = 500;
+
+/// The state of a day, digested as its entries are read: what the tiles and
+/// the charts count, and the first rows of the list in its order. What it
+/// keeps does not grow with the number of entries.
+struct DayState<'a> {
+    scope: &'a Scope,
+    listing: &'a Listing,
+    /// Entries per project ([`GONE`]: deleted since), status and severity band (today's)
+    counts: BTreeMap<(i64, String, usize), i64>,
+    /// To review and known exploited
+    exploited: i64,
+    /// To review, per application
+    per_app: BTreeMap<String, i64>,
+    total: usize,
+    /// Entries the filter keeps
+    matched: usize,
+    /// The first rows of the list, in its order
+    rows: FirstRows<StateItem>,
+}
+
+impl<'a> DayState<'a> {
+    fn new(scope: &'a Scope, listing: &'a Listing) -> Self {
+        DayState { scope, listing, counts: BTreeMap::new(), exploited: 0, per_app: BTreeMap::new(), total: 0, matched: 0, rows: FirstRows::new(STATE_ROWS) }
+    }
+
+    fn add(&mut self, item: StateItem) {
         let e = &item.event;
-        let project = scope
+        let project = self
+            .scope
             .summaries
             .iter()
             // A project created since under the name of a deleted one is another project
             .find(|p| !e.project_deleted && p.org == e.org && p.name == e.project)
             .map_or(GONE, |p| p.id);
-        *counts.entry((project, item.status.as_str(), band(e.cvss))).or_default() += 1;
+        *self.counts.entry((project, item.status.clone(), band(e.cvss))).or_default() += 1;
+        if item.status == "untreated" {
+            self.exploited += i64::from(e.kev);
+            match self.per_app.get_mut(&e.app_name) {
+                Some(count) => *count += 1,
+                None => {
+                    self.per_app.insert(e.app_name.clone(), 1);
+                }
+            }
+        }
+        self.total += 1;
+        if self.listing.keeps(|| state_text(&item)) {
+            self.matched += 1;
+            let listing = self.listing;
+            self.rows.push(item, |a, b| state_order(listing, a, b));
+        }
     }
-    counts
-        .into_iter()
-        .map(|((project_id, status, band), count)| Breakdown { project_id, status: status.to_string(), severity: BANDS[band], count })
-        .collect()
+
+    /// To call once every entry is read
+    fn cut(&mut self) {
+        let listing = self.listing;
+        self.rows.cut(|a, b| state_order(listing, a, b));
+    }
+
+    fn breakdown(&self) -> Vec<Breakdown> {
+        self.counts
+            .iter()
+            .map(|((project_id, status, band), count)| Breakdown { project_id: *project_id, status: status.clone(), severity: BANDS[*band], count: *count })
+            .collect()
+    }
+}
+
+/// The order of the list of a state: the chosen column, then to review first and by urgency
+fn state_order(listing: &Listing, a: &StateItem, b: &StateItem) -> std::cmp::Ordering {
+    listing.order(a, b, state_key).then_with(|| StateItem::by_urgency(a, b))
+}
+
+/// What the filter of the state of a day searches
+fn state_text(i: &StateItem) -> String {
+    format!(
+        "{} {} {} {} {} {}",
+        i.event.cve_id,
+        i.event.app_name,
+        i.event.project,
+        charts::status_label(&i.status),
+        i.event.actor,
+        i.event.justification()
+    )
+}
+
+/// The columns the state of a day is sorted on
+fn state_key(i: &StateItem, column: &str) -> Option<SortKey> {
+    match column {
+        "cve" => Some(SortKey::text(&i.event.cve_id)),
+        "cvss" => Some(SortKey::opt(i.event.cvss)),
+        "app" => Some(SortKey::text(&i.event.app_name)),
+        "project" => Some(SortKey::text(&i.event.project)),
+        "status" => Some(SortKey::text(&i.status)),
+        "since" => Some(SortKey::text(&i.event.at)),
+        "by" => Some(SortKey::text(&i.event.actor)),
+        _ => None,
+    }
 }
 
 /// `*` scope: projects are told apart by color; severity levels are separate bars
@@ -725,7 +813,7 @@ fn breakdown_charts_all(scope: &Scope, breakdown: &[Breakdown]) -> Markup {
 }
 
 /// One project: severity levels are told apart by color
-fn breakdown_charts_project(scope: &Scope, breakdown: &[Breakdown], state: &[StateItem]) -> Markup {
+fn breakdown_charts_project(scope: &Scope, breakdown: &[Breakdown], per_app: &BTreeMap<String, i64>) -> Markup {
     let by_severity: Vec<Segment> = charts::SEVERITIES
         .iter()
         .map(|(key, label, class)| {
@@ -740,11 +828,7 @@ fn breakdown_charts_project(scope: &Scope, breakdown: &[Breakdown], state: &[Sta
         .project_id()
         .and_then(|id| scope.slots.get(&id).copied())
         .unwrap_or(0);
-    let mut per_app: BTreeMap<&str, i64> = BTreeMap::new();
-    for item in state.iter().filter(|i| i.status == "untreated") {
-        *per_app.entry(item.event.app_name.as_str()).or_default() += 1;
-    }
-    let mut apps: Vec<(&str, i64)> = per_app.into_iter().collect();
+    let mut apps: Vec<(&str, i64)> = per_app.iter().map(|(name, count)| (name.as_str(), *count)).collect();
     apps.sort_by(|a, b| b.1.cmp(&a.1));
     let by_app: Vec<(String, Vec<Segment>)> = apps
         .iter()
@@ -1197,41 +1281,77 @@ fn week_of(day: NaiveDate) -> NaiveDate {
     day - Duration::days(i64::from(day.weekday().num_days_from_monday()))
 }
 
-/// The entries overdue today, counted per week of their detection and per
-/// week of their due day: (Monday of the week, detected, due), every week
-/// from the first to the last one included
-fn overdue_weeks(late: &[(&EntryTrack, i64)]) -> Vec<(String, i64, i64)> {
-    let mut weeks: BTreeMap<NaiveDate, (i64, i64)> = BTreeMap::new();
-    for (track, _) in late {
-        weeks.entry(week_of(track.detected)).or_default().0 += 1;
-        weeks.entry(week_of(track.due)).or_default().1 += 1;
-    }
-    let (Some(first), Some(last)) = (weeks.keys().next().copied(), weeks.keys().next_back().copied()) else {
-        return Vec::new();
-    };
-    first
-        .iter_weeks()
-        .take_while(|week| *week <= last)
-        .map(|week| {
-            let (detected, due) = weeks.get(&week).copied().unwrap_or_default();
-            (week.to_string(), detected, due)
-        })
-        .collect()
-}
-
 /// Overdue entries of one application
-struct LateApp<'a> {
-    org: &'a str,
-    project: &'a str,
-    name: &'a str,
+struct LateApp {
+    org: String,
+    project: String,
+    name: String,
     count: i64,
     total_days: i64,
     worst: i64,
 }
 
-impl LateApp<'_> {
+impl LateApp {
     fn average(&self) -> f64 {
         (self.total_days as f64 / self.count as f64 * 10.0).round() / 10.0
+    }
+}
+
+/// What is overdue today — where, and since when — and how many entries
+/// were overdue at the end of each day of a window, counted one entry at a
+/// time: what it keeps is a line per application, per week and per day.
+struct Lateness {
+    today: NaiveDate,
+    per_day: OverduePerDay,
+    /// Per organization, project and application
+    apps: BTreeMap<(String, String, String), LateApp>,
+    /// Per Monday: overdue entries detected that week, and due that week
+    weeks: BTreeMap<NaiveDate, (i64, i64)>,
+    count: i64,
+    total_days: i64,
+    worst: i64,
+}
+
+impl Lateness {
+    fn new(from: NaiveDate, today: NaiveDate) -> Self {
+        Lateness { today, per_day: OverduePerDay::new(from, today), apps: BTreeMap::new(), weeks: BTreeMap::new(), count: 0, total_days: 0, worst: 0 }
+    }
+
+    fn add(&mut self, track: &EntryTrack) {
+        self.per_day.add(track);
+        // Overdue today, and by how many days
+        let Some(days) = track.deadline(self.today).filter(|d| d.is_overdue()).map(|d| d.overdue_days()) else { return };
+        self.count += 1;
+        self.total_days += days;
+        self.worst = self.worst.max(days);
+        self.weeks.entry(week_of(track.detected)).or_default().0 += 1;
+        self.weeks.entry(week_of(track.due)).or_default().1 += 1;
+        let app = self.apps.entry((track.org.clone(), track.project.clone(), track.app_name.clone())).or_insert_with(|| LateApp {
+            org: track.org.clone(),
+            project: track.project.clone(),
+            name: track.app_name.clone(),
+            count: 0,
+            total_days: 0,
+            worst: 0,
+        });
+        app.count += 1;
+        app.total_days += days;
+        app.worst = app.worst.max(days);
+    }
+
+    /// (Monday of the week, detected, due), every week from the first to the last one included
+    fn weeks(&self) -> Vec<(String, i64, i64)> {
+        let (Some(first), Some(last)) = (self.weeks.keys().next().copied(), self.weeks.keys().next_back().copied()) else {
+            return Vec::new();
+        };
+        first
+            .iter_weeks()
+            .take_while(|week| *week <= last)
+            .map(|week| {
+                let (detected, due) = self.weeks.get(&week).copied().unwrap_or_default();
+                (week.to_string(), detected, due)
+            })
+            .collect()
     }
 }
 
@@ -1243,12 +1363,10 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
         Some("365") => 365,
         _ => 30,
     };
-    let tracks = scope.tracks(db, user)?;
-    // What is overdue today, with how many days past its deadline
-    let late: Vec<(&EntryTrack, i64)> =
-        tracks.iter().filter_map(|t| t.deadline(today).filter(|d| d.is_overdue()).map(|d| (t, d.overdue_days()))).collect();
-    let per_day: Vec<(String, i64)> =
-        overdue_per_day(&tracks, today - Duration::days(days - 1), today).into_iter().map(|(day, n)| (day.to_string(), n)).collect();
+    let late = scope.lateness(db, user, today - Duration::days(days - 1), today)?;
+    let weeks = late.weeks();
+    let Lateness { per_day, apps, count: late_count, total_days: total, worst, .. } = late;
+    let per_day: Vec<(String, i64)> = per_day.finish().into_iter().map(|(day, n)| (day.to_string(), n)).collect();
     let base = scope.url("overdue");
     let history = scope.url("history");
     let day_link = |day: &str| format!("{history}&at={day}");
@@ -1271,7 +1389,7 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
             }
         }
     };
-    if late.is_empty() {
+    if late_count == 0 {
         return Ok(html! {
             div.card.notice {
                 strong { "Nothing is overdue." }
@@ -1282,30 +1400,16 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
         });
     }
 
-    let mut by_app: BTreeMap<(&str, &str, &str), LateApp> = BTreeMap::new();
-    for (track, days) in &late {
-        let app = by_app.entry((track.org.as_str(), track.project.as_str(), track.app_name.as_str())).or_insert(LateApp {
-            org: &track.org,
-            project: &track.project,
-            name: &track.app_name,
-            count: 0,
-            total_days: 0,
-            worst: 0,
-        });
-        app.count += 1;
-        app.total_days += days;
-        app.worst = app.worst.max(*days);
-    }
     // Worst first; the most entries, then the name, between equals
-    let mut apps: Vec<LateApp> = by_app.into_values().collect();
-    apps.sort_by(|a, b| b.worst.cmp(&a.worst).then(b.count.cmp(&a.count)).then(a.name.cmp(b.name)));
+    let mut apps: Vec<LateApp> = apps.into_values().collect();
+    apps.sort_by(|a, b| b.worst.cmp(&a.worst).then(b.count.cmp(&a.count)).then(a.name.cmp(&b.name)));
     let listing = Listing::from_page("", true);
     listing.apply(
         &mut apps,
         |a| format!("{} {}", a.name, a.project),
         |a, column| match column {
-            "app" => Some(SortKey::text(a.name)),
-            "project" => Some(SortKey::text(a.project)),
+            "app" => Some(SortKey::text(&a.name)),
+            "project" => Some(SortKey::text(&a.project)),
             "count" => Some(SortKey::num(a.count as f64)),
             "average" => Some(SortKey::num(a.average())),
             "worst" => Some(SortKey::num(a.worst as f64)),
@@ -1313,10 +1417,7 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
         },
     );
     let can_list = scope.can_list();
-    let total: i64 = late.iter().map(|(_, days)| days).sum();
-    let average = (total as f64 / late.len() as f64 * 10.0).round() / 10.0;
-    let worst = late.iter().map(|(_, days)| *days).max().unwrap_or(0);
-    let weeks = overdue_weeks(&late);
+    let average = (total as f64 / late_count as f64 * 10.0).round() / 10.0;
 
     Ok(html! {
         p.muted {
@@ -1324,7 +1425,7 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
             "The lateness is the number of days past the deadline."
         }
         div.tiles {
-            (figure(html! { (late.len()) }, "overdue vulnerabilities", can_list.then(|| format!("{}&show=overdue", scope.url("vulnerabilities"))), true))
+            (figure(html! { (late_count) }, "overdue vulnerabilities", can_list.then(|| format!("{}&show=overdue", scope.url("vulnerabilities"))), true))
             (figure(days_figure(Some(average)), "average lateness", None, false))
             (figure(days_figure(Some(worst as f64)), "worst lateness", None, false))
         }
@@ -1342,10 +1443,10 @@ fn overdue(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
             tbody {
                 @for app in &apps {
                     // The list of that application in its project, narrowed to what is overdue
-                    @let list = format!("{}&show=overdue&app={}", product_url(Some((app.org, app.project)), "vulnerabilities"), enc(app.name));
+                    @let list = format!("{}&show=overdue&app={}", product_url(Some((&app.org, &app.project)), "vulnerabilities"), enc(&app.name));
                     tr {
                         td { @if can_list { a href=(list) { (app.name) } } @else { (app.name) } }
-                        @if scope.all() { td.project { a href=(product_url(Some((app.org, app.project)), "overdue")) title=(app.project) { (app.project) } } }
+                        @if scope.all() { td.project { a href=(product_url(Some((&app.org, &app.project)), "overdue")) title=(app.project) { (app.project) } } }
                         td { (app.count) }
                         td { (days_figure(Some(app.average()))) }
                         td { (days_figure(Some(app.worst as f64))) }
@@ -1398,44 +1499,17 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
     let to = if at < today - Duration::days(days - 1) { at + Duration::days(days / 2).min(today - at) } else { today };
     let from = to - Duration::days(days - 1);
 
-    let (stats, mut state) = scope.history(db, user, from, to, at)?;
-    let accepted: Vec<(String, i64)> = stats.iter().map(|d| (d.day.clone(), d.accepted_total)).collect();
-    let in_status = {
-        let counts: Vec<String> = state.iter().map(|s| s.status.clone()).collect();
-        move |status: &str| counts.iter().filter(|s| *s == status).count() as i64
-    };
-    let exploited = state.iter().filter(|i| i.status == "untreated" && i.event.kev).count() as i64;
-    // The state of the day in charts, before the list is filtered
-    let breakdown = breakdown_of(scope, &state);
-    let breakdown_charts =
-        if scope.all() { breakdown_charts_all(scope, &breakdown) } else { breakdown_charts_project(scope, &breakdown, &state) };
-    let state_total = state.len();
     // Default order: to review first, then by urgency
     let listing = Listing::from_page("urgency", true);
-    listing.apply(
-        &mut state,
-        |i| {
-            format!(
-                "{} {} {} {} {} {}",
-                i.event.cve_id,
-                i.event.app_name,
-                i.event.project,
-                charts::status_label(&i.status),
-                i.event.actor,
-                i.event.justification()
-            )
-        },
-        |i, column| match column {
-            "cve" => Some(SortKey::text(&i.event.cve_id)),
-            "cvss" => Some(SortKey::opt(i.event.cvss)),
-            "app" => Some(SortKey::text(&i.event.app_name)),
-            "project" => Some(SortKey::text(&i.event.project)),
-            "status" => Some(SortKey::text(&i.status)),
-            "since" => Some(SortKey::text(&i.event.at)),
-            "by" => Some(SortKey::text(&i.event.actor)),
-            _ => None,
-        },
-    );
+    let (stats, state) = scope.history(db, user, (from, to), at, &listing)?;
+    let accepted: Vec<(String, i64)> = stats.iter().map(|d| (d.day.clone(), d.accepted_total)).collect();
+    // The state of the day in charts: every entry of that day, whatever the filter of the list
+    let breakdown = state.breakdown();
+    let in_status = |status: &str| count(&breakdown, |b| b.status == status);
+    let exploited = state.exploited;
+    let breakdown_charts =
+        if scope.all() { breakdown_charts_all(scope, &breakdown) } else { breakdown_charts_project(scope, &breakdown, &state.per_app) };
+    let (state_total, matched, rows) = (state.total, state.matched, state.rows.rows());
     let at_s = at.to_string();
     let base = scope.url("history");
     let link = |day: &str| format!("{base}&days={days}&at={day}");
@@ -1529,7 +1603,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
             (views::tile(exploited, "to review and known exploited (KEV)", true))
         }
         (breakdown_charts)
-        (listing.filter_box("Filter: CVE, application, status, author…", state.len(), state_total))
+        (listing.filter_box("Filter: CVE, application, status, author…", matched, state_total))
         div.scroll {
             table.list.fit.dense {
                 (views::columns("cve cvss app project decision when who -", scope.all()))
@@ -1542,7 +1616,7 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                     }
                 }
                 tbody {
-                    @for item in state.iter().take(500) {
+                    @for item in rows {
                         @let e = &item.event;
                         tr {
                             td.cve {
@@ -1558,11 +1632,11 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
                             td { (e.justification()) }
                         }
                     }
-                    @if state.is_empty() { tr { td colspan="8" .muted { "Nothing was tracked at that date." } } }
+                    @if rows.is_empty() { tr { td colspan="8" .muted { "Nothing was tracked at that date." } } }
                 }
             }
         }
-        @if state.len() > 500 { p.muted { "Showing 500 of " (state.len()) " entries." } }
+        @if matched > rows.len() { p.muted { "Showing " (rows.len()) " of " (matched) " entries." } }
 
         h2 { "Changes on subscribed products" }
         (views::project_changes(&changes, scope.all()))
@@ -1584,6 +1658,9 @@ fn history(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Re
 // Audit: who decided what
 // ==========================================
 
+/// Rows of the audit that the list shows
+const AUDIT_ROWS: usize = 500;
+
 const DECISIONS: [(&str, &str); 6] = [
     ("accepted", "Risk accepted"),
     ("all", "All decisions"),
@@ -1597,8 +1674,6 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
     let filter = nonempty(&q.decision)
         .filter(|d| DECISIONS.iter().any(|(key, _)| key == d))
         .unwrap_or_else(|| "accepted".into());
-    // Detections are never listed here: they are not read at all
-    let events = scope.decisions(db, user)?;
     let matches = |e: &LifecycleEvent| match (e.kind.as_str(), filter.as_str()) {
         ("detected", _) => false,
         (_, "all") => true,
@@ -1606,13 +1681,41 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
         ("status", f) => e.status.as_deref() == Some(f),
         _ => false,
     };
-    let mut decisions: Vec<&LifecycleEvent> = events.iter().rev().filter(|e| matches(e)).collect();
-    let total = decisions.len();
     // Default order: most recent first
     let listing = Listing::from_page("when", true);
-    listing.apply(
-        &mut decisions,
-        |e| {
+    let order = |a: &LifecycleEvent, b: &LifecycleEvent| {
+        let key = |e: &LifecycleEvent, column: &str| match column {
+            "when" => Some(SortKey::num(e.id as f64)),
+            "who" => Some(SortKey::text(&e.actor)),
+            "decision" => Some(SortKey::text(e.status.as_deref().unwrap_or("removed"))),
+            "cve" => Some(SortKey::text(&e.cve_id)),
+            "cvss" => Some(SortKey::opt(e.cvss)),
+            "app" => Some(SortKey::text(&e.app_name)),
+            "project" => Some(SortKey::text(&e.project)),
+            _ => None,
+        };
+        listing.order(a, b, key).then_with(|| b.id.cmp(&a.id))
+    };
+    // The decisions are counted as they are read: what is kept is the rows shown and a
+    // count per author, not the decisions. Detections are never listed: they are not read.
+    let (mut total, mut matched) = (0usize, 0usize);
+    let mut rows: FirstRows<LifecycleEvent> = FirstRows::new(AUDIT_ROWS);
+    // Who accepted how many risks
+    let mut by_actor: BTreeMap<String, i64> = BTreeMap::new();
+    scope.each_decision(db, user, |e| {
+        if e.kind == "status" && e.status.as_deref() == Some("accepted") && !e.automatic {
+            match by_actor.get_mut(&e.actor) {
+                Some(count) => *count += 1,
+                None => {
+                    by_actor.insert(e.actor.clone(), 1);
+                }
+            }
+        }
+        if !matches(&e) {
+            return;
+        }
+        total += 1;
+        let kept = listing.keeps(|| {
             format!(
                 "{} {} {} {} {} {}",
                 e.cve_id,
@@ -1622,26 +1725,14 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                 charts::status_label(e.status.as_deref().unwrap_or("")),
                 e.justification()
             )
-        },
-        |e, column| match column {
-            "when" => Some(SortKey::num(e.id as f64)),
-            "who" => Some(SortKey::text(&e.actor)),
-            "decision" => Some(SortKey::text(e.status.as_deref().unwrap_or("removed"))),
-            "cve" => Some(SortKey::text(&e.cve_id)),
-            "cvss" => Some(SortKey::opt(e.cvss)),
-            "app" => Some(SortKey::text(&e.app_name)),
-            "project" => Some(SortKey::text(&e.project)),
-            _ => None,
-        },
-    );
-    // Who accepted how many risks
-    let mut by_actor: BTreeMap<&str, i64> = BTreeMap::new();
-    for e in events
-        .iter()
-        .filter(|e| e.kind == "status" && e.status.as_deref() == Some("accepted") && !e.automatic)
-    {
-        *by_actor.entry(e.actor.as_str()).or_default() += 1;
-    }
+        });
+        if kept {
+            matched += 1;
+            rows.push(e, order);
+        }
+    })?;
+    rows.cut(order);
+    let decisions = rows.rows();
     let base = scope.url("audit");
 
     Ok(html! {
@@ -1657,7 +1748,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                 a href={ (base) "&decision=" (key) } class=[(filter == key).then_some("active")] { (label) }
             }
         }
-        (listing.filter_box("Filter: author, CVE, application, justification…", decisions.len(), total))
+        (listing.filter_box("Filter: author, CVE, application, justification…", matched, total))
         div.scroll {
             table.list.fit.dense {
                 (views::columns("when who decision cve cvss app project -", scope.all()))
@@ -1670,7 +1761,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                     }
                 }
                 tbody {
-                    @for e in decisions.iter().take(500) {
+                    @for e in decisions {
                         tr {
                             td.nowrap { (e.at) }
                             td { (actor_cell(e)) }
@@ -1696,7 +1787,7 @@ fn audit(db: &Database, user: &Account, scope: &Scope, q: &ProductQuery) -> Resu
                 }
             }
         }
-        @if decisions.len() > 500 { p.muted { "Showing the 500 most recent of " (decisions.len()) "." } }
+        @if matched > decisions.len() { p.muted { "Showing " (decisions.len()) " of " (matched) "." } }
     })
 }
 
