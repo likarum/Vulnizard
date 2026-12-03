@@ -27,6 +27,14 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+      # staging carries a version marked as such (0.3.11-staging): main only takes a published one
+      - name: A release has no pre-release mark
+        if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
+        run: |
+          for manifest in Cargo.toml collector/Cargo.toml; do
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
+            case "$version" in *-*) echo "::error file=$manifest::$version is not a release version: remove the mark before merging to main"; exit 1 ;; esac
+          done
       - name: Build
         run: cargo build --locked --all-targets --workspace
       - name: Test
@@ -87,7 +95,7 @@ jobs:
       # Pinned to the commit of the tag: a tag can be moved, a commit cannot
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build the image
-        run: docker build -t vulnizard:ci .
+        run: docker build --build-arg VULNIZARD_COMMIT="$(git rev-parse --short=7 HEAD)" -t vulnizard:ci .
       - name: Start it and create an account
         run: |
           docker run -d --name vulnizard -p 127.0.0.1:8000:8000 \

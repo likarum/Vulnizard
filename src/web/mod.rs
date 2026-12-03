@@ -4749,7 +4749,16 @@ mod tests {
         for hidden in ["CVE database", "/vendors", "/weaknesses", "Database synced", "Sync now", "never synced", env!("CARGO_PKG_VERSION")] {
             assert!(!login.contains(hidden), "the login page shows '{hidden}'");
         }
+        // Nor what build it is: the mark of a build made before its release is for who signed in
+        assert!(!login.contains("class=\"channel\""));
         assert!(login.contains("footer") && login.contains("DISCLAIMER.md"));
+        let someone = app.register("someone-signed-in").await;
+        let home = app.get("/settings", Some(&someone)).await.body;
+        assert!(home.contains(crate::build_info::VERSION), "the footer of who signed in gives the version");
+        assert_eq!(home.contains("class=\"channel\""), crate::build_info::channel().is_some());
+        if let Some(commit) = crate::build_info::commit() {
+            assert!(home.contains(&format!(" · {commit}")));
+        }
         assert!(cves_icon(&app).await);
         let cves = app.get("/cve", Some(&alice)).await.body;
         assert!(cves.contains("src=\"/static/filter.js\"") && cves.contains("class=\"filters\""));

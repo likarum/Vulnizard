@@ -10,7 +10,10 @@
 FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml Cargo.lock ./
+# The image is built without the repository: docker build --build-arg VULNIZARD_COMMIT=$(git rev-parse --short=7 HEAD)
+ARG VULNIZARD_COMMIT=
+ENV VULNIZARD_COMMIT=$VULNIZARD_COMMIT
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY collector ./collector
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

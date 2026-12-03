@@ -16,11 +16,13 @@
           inherit (cargo) version;
           src = pkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./collector ];
+            fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ./collector ];
           };
           cargoLock.lockFile = ./Cargo.lock;
           # The server and the collector, which is a package of its own
           cargoBuildFlags = [ "--workspace" ];
+          # The build has no repository to ask: the flake knows its commit
+          VULNIZARD_COMMIT = self.shortRev or self.dirtyShortRev or "";
           nativeBuildInputs = [ pkgs.pkg-config ];
           # nixpkgs makes the zstd (pulled by zip) and SQLite crates link the system libraries
           buildInputs = [ pkgs.openssl pkgs.zstd pkgs.sqlite ];

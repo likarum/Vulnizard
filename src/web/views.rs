@@ -228,6 +228,12 @@ pub fn sync_status() -> Markup {
     }
 }
 
+/// The mark of a build that is not a published version, next to the name
+fn channel_mark(channel: &str) -> Markup {
+    let title = format!("This instance runs {}, a build made before its release: not a published version.", crate::build_info::LONG);
+    html! { span.channel title=(title) { (channel) } }
+}
+
 /// Organization selector, for who sees the projects of several: a no-script
 /// dropdown whose entries are the buttons of one form. Choosing one narrows
 /// the project menu and the lists of "all projects"; nothing else.
@@ -438,6 +444,8 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                         a.brand href="/" { img src="/static/logo.svg" alt="" width="22" height="22"; "Vulnizard" }
                         // Everyone signed in sees that something is failing; what it is, only administrators (#157)
                         @if let Some(u) = user {
+                            // A build made before its release says so where nobody can miss it
+                            @if let Some(channel) = crate::build_info::channel() { (channel_mark(channel)) }
                             @if ctx.defects > 0 { (defect_mark(ctx.defects, u.is_admin)) }
                             @if ctx.machines_waiting > 0 { (machines_mark(ctx.machines_waiting, ctx.machines_org.as_deref())) }
                         }
@@ -504,7 +512,10 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                     span {
                         "Vulnizard"
                         // The version helps whoever attacks: only for signed-in users
-                        @if user.is_some() { " " (env!("CARGO_PKG_VERSION")) }
+                        @if user.is_some() {
+                            " " (crate::build_info::VERSION)
+                            @if let Some(commit) = crate::build_info::commit() { " · " (commit) }
+                        }
                     }
                     a href="https://github.com/likarum/Vulnizard" rel="noreferrer noopener" target="_blank" { "Source" }
                     a href="https://github.com/likarum/Vulnizard/blob/main/DISCLAIMER.md" rel="noreferrer noopener" target="_blank" { "Disclaimer" }

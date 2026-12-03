@@ -1,5 +1,6 @@
 mod auth;
 mod beta;
+mod build_info;
 mod changes;
 mod completions;
 mod config;
@@ -36,7 +37,7 @@ use crate::sources::SyncOptions;
 #[derive(Parser)]
 #[command(name = "vulnizard")]
 #[command(about = "Lightweight Vulnerability Intelligence Platform", long_about = None)]
-#[command(version)]
+#[command(version = build_info::LONG)]
 struct Cli {
     /// Path to config file
     #[arg(short, long, global = true)]

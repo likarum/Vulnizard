@@ -1004,6 +1004,9 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             let stats = db.stats()?;
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
+                // The commit the build was made from, and what the version is called before its release
+                "commit": crate::build_info::commit(),
+                "channel": crate::build_info::channel(),
                 "schema_version": db.schema_version()?,
                 // Not tried against the real thing; `report` opens a filled issue
                 "beta": crate::beta::list(),
@@ -1744,6 +1747,8 @@ mod tests {
         assert_eq!(apps[0]["source"], "manual");
         let status = run(&alice_mcp, "database_status", json!({})).unwrap();
         assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["commit"].as_str(), crate::build_info::commit());
+        assert_eq!(status["channel"].as_str(), crate::build_info::channel());
         assert_eq!(status["beta"][0]["feature"], crate::beta::ALL[0].key);
         assert!(status["schema_version"].as_i64().unwrap() >= 24);
         let today = chrono::Utc::now().date_naive().to_string();

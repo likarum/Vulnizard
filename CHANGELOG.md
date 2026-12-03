@@ -19,6 +19,11 @@ before 1.0, a minor version may change behaviour.
 
 ### Added
 
+- **An instance says what build it runs.** `--version`, the footer and the MCP tool
+  `database_status` (`commit`, `channel`) give the commit the binary was built from; the Nix flake
+  passes it by itself, a Docker build takes `--build-arg VULNIZARD_COMMIT=…`. The branch `staging`
+  carries a version marked as such (`0.3.11-staging`), and an instance running one shows a
+  **staging** mark next to its name to who is signed in. The CI refuses such a version on `main`.
 - **Machines enroll, wait for approval and deliver signed** (#160, #162; part of the inventory
   preview, beta). `vulnizard-collector enroll` generates an Ed25519 key that never leaves the
   machine and asks to be approved with an **enrollment token** of an organization, which gives

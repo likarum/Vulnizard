@@ -273,6 +273,7 @@ header.top a.defect:hover { background: var(--bg); }
 .card.defects { border-color: var(--danger); }
 /* Machines wait for approval: the mark beside the name */
 header.top .waiting { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); font-size: 13px; font-weight: 600; padding: 2px 4px; border-radius: 6px; text-decoration: none; }
+header.top .channel { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: var(--badge-medium); color: var(--badge-medium-ink); cursor: help; }
 header.top a.waiting:hover { background: var(--bg); }
 code.fingerprint { font-size: 12px; overflow-wrap: anywhere; }
 .card.machine h3 { margin: 0 0 6px; }

@@ -8,6 +8,7 @@ and starts by itself.
 
 ```bash
 docker compose up -d                                              # or: docker build -t vulnizard .
+#   --build-arg VULNIZARD_COMMIT=$(git rev-parse --short=7 HEAD)  # lets the instance say what commit it runs
 docker compose exec vulnizard vulnizard setup-code                # code asked by the setup page
 ```
 
