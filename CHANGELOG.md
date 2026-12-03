@@ -12,6 +12,9 @@ before 1.0, a minor version may change behaviour.
   upgrade, marked beta. Nothing is collected until an owner or editor creates a source or an
   enrollment token. To keep it closed, set `[inventory] enabled = false`. The inventory sources
   now carry the beta mark, as the machines do (`inventory` in `database_status` and `/api/beta`).
+- **Schema v45**: an enrollment token is kept sealed with the key of the instance and may name a
+  project (two columns). Immediate. A token created by a staging build before v45 is known by its
+  hash only: it still enrolls, but is not shown again.
 - **Schema v44, from v43**: two tables (machines, enrollment tokens); the sets of permissions hold
   an eighth one, so the table of composed roles and the views of the rights are rebuilt. Immediate.
 - The roles **owner** and **editor** gain the permission *manage machines*: who may write in an
@@ -44,7 +47,13 @@ before 1.0, a minor version may change behaviour.
 - **Permission "manage machines"**, held by the owner and editor roles and available to composed
   roles: the page *Machines* of an organization (waiting, approved, revoked, enrollment tokens).
   The page gives the commands to type on a machine to enroll it, with the address of the
-  instance, folded as soon as a machine waits.
+  instance and the collector of the version that runs, folded as soon as a machine waits.
+- **Enrollment tokens are read again and made for a project.** Where machines are managed, a
+  token that still enrolls is listed hidden, with a button that shows it and one that copies it;
+  it is kept sealed with the key of the instance, and no longer shown once expired. A token can be
+  made for a project of the organization: the machine still waits for approval, with that project
+  proposed to who approves (`asked_project` in `list_machines`). Administrators create and read,
+  in *Admin → Machines*, the tokens of the organizations whose machines they manage.
   The administrators of the instance have a read-only overview in *Admin → Machines*.
 - **Machines by MCP**: `list_machines`, and with write access `approve_machine` (which must state
   the fingerprint that was compared), `refuse_machine` and `revoke_machine`, for who may manage

@@ -880,7 +880,7 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 .map(|m| {
                     json!({
                         "machine": m.name, "state": if m.state == "pending" { "waiting" } else { m.state.as_str() }, "fingerprint": m.fingerprint,
-                        "project": m.project, "release": m.release, "collector": m.collector_version, "enrolled_from": m.enrolled_from,
+                        "project": m.project, "asked_project": m.proposed_project.map(|(_, name)| name), "release": m.release, "collector": m.collector_version, "enrolled_from": m.enrolled_from,
                         "enrolled": m.enrolled_at, "last_delivery": m.last_seen_at, "decided_by": m.decided_by,
                     })
                 })
@@ -1376,7 +1376,7 @@ mod tests {
         db.create_org_project(acme, owner, "infra", None).unwrap();
         db.add_member(acme, "reader", "viewer").unwrap();
         let actor = Actor::user(owner, "owner");
-        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, "", 1, &actor).unwrap());
+        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, None, "", 1, &actor).unwrap());
         let enroll = |name: &str, key: u8| {
             let key = [key; crate::machine_proto::PUBLIC_KEY_BYTES];
             let request = crate::db::EnrollmentRequest { name, public_key: &key, release: None, collector_version: None, from: None };

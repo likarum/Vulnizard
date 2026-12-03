@@ -17,7 +17,7 @@ use super::pages::{load_org, redirect, require, ActionResult, HtmlResult};
 use super::views::{self, enc, layout, Nav};
 use super::{blocking, AppError, AppState, ClientAddr, St, User};
 use crate::auth;
-use crate::db::{Actor, Database, EnrollRefusal, EnrollmentRequest, Machine, Org};
+use crate::db::{Actor, Database, EnrollRefusal, EnrollmentRequest, EnrollmentToken, Machine, Org};
 use crate::machine_proto as proto;
 use crate::rbac::Permission;
 
@@ -93,13 +93,18 @@ pub async fn page(State(st): St, User(user): User, Path(org): Path<String>) -> H
                             "from " (or_dash(&m.enrolled_from)) " · enrolled "
                             span title={ (m.enrolled_at) " UTC" } { (views::time_ago(&m.enrolled_at)) }
                         }
+                        @if let Some((_, project)) = &m.proposed_project {
+                            p.muted { "Its enrollment token was made for the project " strong { (project) } ": proposed below, yours to confirm." }
+                        }
                         div.row {
                             @if projects.is_empty() {
                                 span.muted { "Create a project first: a machine is approved into one." }
                             } @else {
                                 form.row method="post" action={ (base) "/" (m.id) "/approve" } {
                                     select name="project_id" aria-label="Project" required {
-                                        @for p in &projects { option value=(p.id) { (p.name) } }
+                                        @for p in &projects {
+                                            option value=(p.id) selected[m.proposed_project.as_ref().is_some_and(|(id, _)| *id == p.id)] { (p.name) }
+                                        }
                                     }
                                     input type="text" name="group" placeholder="group (optional)" maxlength="64" size="16"
                                         title="Machines of the same group are triaged together";
@@ -169,41 +174,94 @@ pub async fn page(State(st): St, User(user): User, Path(org): Path<String>) -> H
                 h2 #tokens { "Enrollment tokens" }
                 p.muted {
                     "An enrollment token lets machines ask to be approved here, and nothing else: it reads nothing and delivers nothing. "
-                    "It can enroll several machines until it expires or is removed."
+                    "It can enroll several machines until it expires or is removed. Made for a project, it proposes that project "
+                    "to who approves the machine."
                 }
-                table.list.fit {
-                    (views::columns("- name - num act", true))
-                    thead { tr { th { "Label" } th { "Created by" } th { "Expires" } th { "Enrolled" } th {} } }
-                    tbody {
-                        @for t in &tokens {
-                            tr {
-                                td { @if t.label.is_empty() { span.muted { "—" } } @else { (t.label) } }
-                                td { (t.created_by) }
-                                td { @if t.expired { span.muted { "expired" } } @else { (t.expires_at) " UTC" } }
-                                td { (t.enrolled) }
-                                td.right {
-                                    form.inline method="post" action={ (base) "/tokens/" (t.id) "/delete" } {
-                                        button.small.danger type="submit" { "Remove" }
-                                    }
-                                }
-                            }
-                        }
-                        @if tokens.is_empty() { tr { td colspan="5" .muted { "No enrollment token." } } }
-                    }
-                }
+                (tokens_table(&tokens, false, ""))
                 form.row method="post" action={ (base) "/tokens" } {
                     input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
-                    select name="hours" aria-label="Valid for" {
-                        option value="1" { "valid 1 hour" }
-                        option value="24" selected { "valid 1 day" }
-                        option value="168" { "valid 7 days" }
-                        option value="720" { "valid 30 days" }
+                    select name="project_id" aria-label="Project" {
+                        option value="" { "any project, chosen at approval" }
+                        @for p in &projects { option value=(p.id) { "for the project " (p.name) } }
                     }
+                    (validity())
                     button type="submit" { "Create an enrollment token" }
                 }
+                script src="/static/secret.js" defer {}
             },
         ))
     })
+}
+
+/// How long a new token enrolls
+fn validity() -> Markup {
+    html! {
+        select name="hours" aria-label="Valid for" {
+            option value="1" { "valid 1 hour" }
+            option value="24" selected { "valid 1 day" }
+            option value="168" { "valid 7 days" }
+            option value="720" { "valid 30 days" }
+        }
+    }
+}
+
+/// A token that is not shown until asked: hidden, with a button that shows
+/// it and one that copies it (`secret.js`)
+fn secret(token: &str) -> Markup {
+    html! {
+        span.secret {
+            input type="password" readonly value=(token) size="24" aria-label="Enrollment token" autocomplete="off" spellcheck="false";
+            button type="button" data-secret="show" title="Show or hide the token" aria-label="Show or hide the token" aria-pressed="false" {
+                (views::icon("eye")) (views::icon("eye-off"))
+            }
+            button type="button" data-secret="copy" title="Copy the token" aria-label="Copy the token" {
+                (views::icon("copy")) (views::icon("check"))
+            }
+        }
+    }
+}
+
+/// The enrollment tokens, each readable again while it enrolls. `back` is
+/// where removing one returns (the overview of the instance, when not empty).
+fn tokens_table(tokens: &[EnrollmentToken], with_org: bool, back: &str) -> Markup {
+    html! {
+        table.list.fit {
+            thead {
+                tr {
+                    @if with_org { th { "Organization" } }
+                    th { "Label" } th { "Project" } th.token { "Token" } th { "Created by" } th { "Expires" } th.count { "Enrolled" } th.act {}
+                }
+            }
+            tbody {
+                @for t in tokens {
+                    tr {
+                        @if with_org { td { a href={ "/orgs/" (enc(&t.org)) "/machines" } { (t.org) } } }
+                        td { @if t.label.is_empty() { span.muted { "—" } } @else { (t.label) } }
+                        td { @if let Some(project) = &t.project { (project) } @else { span.muted { "any" } } }
+                        td {
+                            @if let Some(token) = &t.token {
+                                (secret(token))
+                            } @else if t.expired {
+                                span.muted { "—" }
+                            } @else {
+                                span.muted title="Created before tokens were kept: remove it and create another" { "not kept" }
+                            }
+                        }
+                        td { (t.created_by) }
+                        td { @if t.expired { span.muted { "expired" } } @else { (t.expires_at) " UTC" } }
+                        td { (t.enrolled) }
+                        td.right {
+                            form.inline method="post" action={ "/orgs/" (enc(&t.org)) "/machines/tokens/" (t.id) "/delete" } {
+                                @if !back.is_empty() { input type="hidden" name="back" value=(back); }
+                                button.small.danger type="submit" { "Remove" }
+                            }
+                        }
+                    }
+                }
+                @if tokens.is_empty() { tr { td colspan=(if with_org { "8" } else { "7" }) .muted { "No enrollment token." } } }
+            }
+        }
+    }
 }
 
 /// What to type on a machine to enroll it, where machines are reviewed and
@@ -214,9 +272,10 @@ fn enrollment_card(server: &str, with_token_link: bool, open: bool) -> Markup {
             summary { "Enroll a machine" }
             p.muted { "On the machine (Debian, Ubuntu), as root. Nothing is run with " code { "sudo" } "." }
             p { "1. Install the collector:" }
-            code.token { "curl -fsSL " (INSTALLER) " | sh" }
+            code.token { "curl -fsSL " (RELEASE) "/install-collector.sh | VULNIZARD_COLLECTOR_VERSION=" (crate::build_info::VERSION) " sh" }
             p.muted {
-                "The script checks the package against the checksums of the release. Or download the package of the release and "
+                "The collector of this version of Vulnizard. The script checks the package against the checksums of the release. "
+                "Or download the package from " a href=(RELEASE_PAGE) rel="noreferrer noopener" target="_blank" { "the release" } " and "
                 code { "apt install ./vulnizard-collector_amd64.deb" } "."
             }
             p { "2. Ask to be approved:" }
@@ -235,8 +294,11 @@ fn enrollment_card(server: &str, with_token_link: bool, open: bool) -> Markup {
     }
 }
 
-/// The installer attached to the releases
-const INSTALLER: &str = "https://github.com/likarum/Vulnizard/releases/latest/download/install-collector.sh";
+/// Where the release of this version holds its files: the installer, the
+/// packages and their checksums (a build made before a release has its own,
+/// a pre-release)
+const RELEASE: &str = concat!("https://github.com/likarum/Vulnizard/releases/download/v", env!("CARGO_PKG_VERSION"));
+const RELEASE_PAGE: &str = concat!("https://github.com/likarum/Vulnizard/releases/tag/v", env!("CARGO_PKG_VERSION"));
 
 /// Confirmation of a revocation, shown over the page (`:target`, no script)
 fn revocation(base: &str, m: &Machine) -> Markup {
@@ -266,6 +328,12 @@ pub struct TokenForm {
     label: String,
     #[serde(default)]
     hours: String,
+    /// A project of the organization, or nothing: chosen at approval
+    #[serde(default)]
+    project_id: String,
+    /// From the overview of the instance: `<organization id>` or `<organization id>:<project id>`
+    #[serde(default)]
+    target: String,
 }
 
 pub async fn token_create(State(st): St, User(user): User, Path(org): Path<String>, Form(form): Form<TokenForm>) -> HtmlResult {
@@ -273,36 +341,90 @@ pub async fn token_create(State(st): St, User(user): User, Path(org): Path<Strin
     blocking(|| {
         let db = st.db()?;
         let org = load_managed(&db, &user, &org)?;
-        let hours: i64 = form.hours.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
-        let token = db
-            .create_enrollment_token(org.id, &form.label, hours, &Actor::user(user.id, &user.username))
-            .map_err(AppError::bad)?;
-        let server = st.config.web.base_url.trim_end_matches('/');
-        Ok(layout(
-            Nav::PRODUCTS,
-            "Enrollment token created",
-            Some(&user),
-            html! {
-                h1 { "Enrollment token created" }
-                div.card {
-                    p { "Copy it now, it will not be shown again:" }
-                    code.token { (token) }
-                    p.muted { "It lets machines ask to be approved in " strong { (org.name) } " for the next " (hours) " hour(s), and nothing else." }
-                }
-                (enrollment_card(server, false, true))
-                p { a.button href=(org_base(&org)) { "Back to the machines" } }
-            },
-        ))
+        let project = match form.project_id.trim() {
+            "" => None,
+            id => Some(id.parse::<i64>().map_err(|_| AppError::Bad("Invalid project.".into()))?),
+        };
+        created(&st, &db, &user, &org, project, &form, &org_base(&org))
     })
 }
 
-pub async fn token_delete(State(st): St, User(user): User, Path((org, id)): Path<(String, i64)>) -> ActionResult {
+/// From the overview of the instance, for an organization whose machines the
+/// administrator manages
+pub async fn admin_token_create(State(st): St, User(user): User, Form(form): Form<TokenForm>) -> HtmlResult {
+    require_admin(&user)?;
+    require_enabled(&st)?;
+    blocking(|| {
+        let db = st.db()?;
+        let (org_id, project) = match form.target.trim().split_once(':') {
+            Some((org, project)) => (org.parse::<i64>().ok(), Some(project.parse::<i64>().map_err(|_| AppError::Bad("Invalid project.".into()))?)),
+            None => (form.target.trim().parse::<i64>().ok(), None),
+        };
+        let org = managed_orgs(&db, &user)?
+            .into_iter()
+            .find(|org| Some(org.id) == org_id)
+            .ok_or_else(|| AppError::Bad("Choose an organization whose machines you manage.".into()))?;
+        created(&st, &db, &user, &org, project, &form, "/admin/machines")
+    })
+}
+
+/// The organizations whose machines the account manages
+fn managed_orgs(db: &Database, user: &crate::db::Account) -> Result<Vec<Org>, AppError> {
+    Ok(db.list_orgs(user.id)?.into_iter().filter(|org| org.can(Permission::ManageMachines)).collect())
+}
+
+fn created(
+    st: &AppState,
+    db: &Database,
+    user: &crate::db::Account,
+    org: &Org,
+    project: Option<i64>,
+    form: &TokenForm,
+    back: &str,
+) -> HtmlResult {
+    let hours: i64 = form.hours.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
+    let token = db
+        .create_enrollment_token(org.id, project, &form.label, hours, &Actor::user(user.id, &user.username))
+        .map_err(AppError::bad)?;
+    let server = st.config.web.base_url.trim_end_matches('/');
+    Ok(layout(
+        Nav::PRODUCTS,
+        "Enrollment token created",
+        Some(user),
+        html! {
+            h1 { "Enrollment token created" }
+            div.card {
+                code.token { (token) }
+                p.muted {
+                    "It lets machines ask to be approved in " strong { (org.name) } " for the next " (hours) " hour(s), and nothing else. "
+                    "It stays readable where the machines are managed until it expires or is removed."
+                }
+            }
+            (enrollment_card(server, false, true))
+            p { a.button href=(back) { "Back to the machines" } }
+        },
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct TokenDeleteForm {
+    /// `admin` when asked from the overview of the instance
+    #[serde(default)]
+    back: String,
+}
+
+pub async fn token_delete(
+    State(st): St,
+    User(user): User,
+    Path((org, id)): Path<(String, i64)>,
+    Form(form): Form<TokenDeleteForm>,
+) -> ActionResult {
     require_enabled(&st)?;
     blocking(|| {
         let db = st.db()?;
         let org = load_managed(&db, &user, &org)?;
         db.revoke_enrollment_token(org.id, id, &Actor::user(user.id, &user.username))?;
-        Ok(redirect(format!("{}#tokens", org_base(&org))))
+        Ok(redirect(if form.back == "admin" { "/admin/machines#tokens".to_string() } else { format!("{}#tokens", org_base(&org)) }))
     })
 }
 
@@ -377,6 +499,16 @@ pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
     blocking(|| {
         let db = st.db()?;
         let machines = if st.config.inventory.enabled { db.list_all_machines()? } else { Vec::new() };
+        // Tokens are read and created where the administrator manages the machines, as anyone would
+        let managed = if st.config.inventory.enabled { managed_orgs(&db, &user)? } else { Vec::new() };
+        let tokens: Vec<EnrollmentToken> =
+            db.list_all_enrollment_tokens()?.into_iter().filter(|t| managed.iter().any(|org| org.name == t.org)).collect();
+        let mut targets = Vec::new();
+        for org in &managed {
+            let projects: Vec<_> = db.list_org_projects(org.id)?.into_iter().filter(|p| !p.archived).collect();
+            targets.push((org, projects));
+        }
+        let waiting = machines.iter().filter(|m| m.state == "pending").count();
         Ok(layout(
             Nav::Admin,
             "Machines",
@@ -409,6 +541,32 @@ pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
                             }
                             @if machines.is_empty() { tr { td colspan="7" .muted { "No machine enrolled." } } }
                         }
+                    }
+
+                    h2 #tokens { "Enrollment tokens" }
+                    @if managed.is_empty() {
+                        p.muted { "You manage the machines of no organization: their enrollment tokens are created and read there, by who does." }
+                    } @else {
+                        p.muted {
+                            "The tokens of the organizations whose machines you manage. A token enrolls for an organization, or for one of "
+                            "its projects: the machine still waits for approval, with that project proposed."
+                        }
+                        (tokens_table(&tokens, true, "admin"))
+                        form.row method="post" action="/admin/machines/tokens" {
+                            input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
+                            select name="target" aria-label="Organization or project" required {
+                                @for (org, projects) in &targets {
+                                    optgroup label=(org.name) {
+                                        option value=(org.id) { (org.name) " — any project, chosen at approval" }
+                                        @for p in projects { option value={ (org.id) ":" (p.id) } { (org.name) " — for the project " (p.name) } }
+                                    }
+                                }
+                            }
+                            (validity())
+                            button type="submit" { "Create an enrollment token" }
+                        }
+                        (enrollment_card(st.config.web.base_url.trim_end_matches('/'), true, waiting == 0))
+                        script src="/static/secret.js" defer {}
                     }
                 }
             },

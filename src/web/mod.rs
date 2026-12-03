@@ -491,6 +491,7 @@ pub(crate) const CONFINED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/static/mfa.js"),
     ("GET", "/static/filter.js"),
     ("GET", "/static/theme.js"),
+    ("GET", "/static/secret.js"),
     ("GET", "/favicon.ico"),
 ];
 
@@ -875,6 +876,7 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/static/mfa.js", get(mfa::script))
         .route("/static/filter.js", get(pages::filter_script))
         .route("/static/theme.js", get(pages::theme_script))
+        .route("/static/secret.js", get(pages::secret_script))
         .route("/login/passkey/start", post(mfa::passwordless_start))
         .route("/login/passkey/finish", post(mfa::passwordless_finish))
         .route("/orgs/{org}/mfa", post(mfa::org_requirement))
@@ -927,6 +929,7 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/orgs/{org}/machines/{id}/refuse", post(machines::refuse))
         .route("/orgs/{org}/machines/{id}/revoke", post(machines::revoke))
         .route("/admin/machines", get(machines::admin))
+        .route("/admin/machines/tokens", post(machines::admin_token_create))
         .route("/orgs/{org}/roles", post(roles::org_save))
         .route("/orgs/{org}/roles/{id}/delete", post(roles::org_delete))
         .route("/static/app.css", get(pages::stylesheet))
@@ -4246,7 +4249,7 @@ mod tests {
     }
 
     /// What answers without signing in: signing in itself, and static files
-    const PUBLIC_ROUTES: [&str; 18] = [
+    const PUBLIC_ROUTES: [&str; 19] = [
         "/login",
         "/register",
         "/setup",
@@ -4264,6 +4267,7 @@ mod tests {
         "/static/mfa.js",
         "/static/filter.js",
         "/static/theme.js",
+        "/static/secret.js",
         "/favicon.ico",
     ];
 
@@ -6386,7 +6390,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 148;
+    const CLASSIFIED_ROUTES: usize = 150;
     const CLASSIFIED_TOOLS: usize = 30;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
@@ -7096,7 +7100,9 @@ mod tests {
         let review = app.get(page, Some(&writer)).await;
         assert_eq!(review.status, StatusCode::OK);
         let server = app.state.config.web.base_url.trim_end_matches('/').to_string();
-        assert!(review.body.contains("install-collector.sh | sh"), "{}", review.body);
+        // The collector of the version that runs, not whatever the latest release is
+        let installer = format!("/releases/download/v{0}/install-collector.sh | VULNIZARD_COLLECTOR_VERSION={0} sh", crate::build_info::VERSION);
+        assert!(review.body.contains(&installer), "{}", review.body);
         assert!(review.body.contains(&format!("vulnizard-collector-enroll {server}")) && review.body.contains("href=\"#tokens\""));
         assert!(review.body.contains("id=\"enroll\" open>"), "open while nothing waits");
         assert!(app.get("/orgs/acme", Some(&writer)).await.body.contains("Manage the machines"));
@@ -7105,7 +7111,13 @@ mod tests {
         let created = app.post(&format!("{page}/tokens"), Some(&admin), "label=fleet&hours=24").await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
-        assert!(!app.get(page, Some(&admin)).await.body.contains(&token));
+        // It is read again where the machines are managed: hidden until asked, with a button that shows it and one that copies it
+        let managed = app.get(page, Some(&admin)).await.body;
+        assert!(managed.contains(&format!("<input type=\"password\" readonly value=\"{token}\"")), "{managed}");
+        assert!(managed.contains("data-secret=\"show\"") && managed.contains("data-secret=\"copy\"") && managed.contains("src=\"/static/secret.js\""));
+        assert!(app.get("/static/secret.js", None).await.body.contains("data-secret"));
+        // Who does not manage the machines reads none of it
+        assert_eq!(app.get(page, Some(&viewer)).await.status, StatusCode::FORBIDDEN);
 
         // ---- Enrollment: a token, a key the machine holds, a name of its own ----
         let web01 = TestMachine::new();
@@ -7239,6 +7251,36 @@ mod tests {
         assert!(overview.contains("web01") && overview.contains("revoked") && overview.contains("waiting"));
         assert_eq!(app.get("/admin/machines", Some(&viewer)).await.status, StatusCode::FORBIDDEN);
         assert!(app.get("/admin/security?event=machine_revoked", Some(&admin)).await.body.contains("<td>Machine revoked — <span class=\"muted\">acme: "));
+
+        // ---- From the overview of the instance: a token for an organization, or for one of its projects ----
+        app.post("/projects", Some(&admin), "org=acme&name=fleet").await;
+        let (acme_id, fleet_id): (i64, i64) = db
+            .conn()
+            .query_row("SELECT organization_id, id FROM projects WHERE name = 'fleet'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(overview.contains(&format!("<option value=\"{acme_id}\">acme — any project")));
+        for refused in ["target=999999&hours=24", "target=x&hours=24", &format!("target={acme_id}:999999&hours=24")] {
+            assert_eq!(app.post("/admin/machines/tokens", Some(&admin), refused).await.status, StatusCode::BAD_REQUEST, "{refused}");
+        }
+        assert_eq!(app.post("/admin/machines/tokens", Some(&writer), &format!("target={acme_id}&hours=24")).await.status, StatusCode::FORBIDDEN);
+        let created = app.post("/admin/machines/tokens", Some(&admin), &format!("target={acme_id}:{fleet_id}&label=for-fleet&hours=24")).await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        let for_fleet = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
+        let overview = app.get("/admin/machines", Some(&admin)).await.body;
+        assert!(overview.contains(&format!("readonly value=\"{for_fleet}\"")) && overview.contains("for-fleet") && overview.contains("<td>fleet</td>"));
+        assert!(overview.contains(&format!("<option value=\"{acme_id}:{fleet_id}\">acme — for the project fleet")));
+        // The machine still waits: the project is proposed to who approves, nothing more
+        let db02 = TestMachine::new();
+        assert_eq!(db02.enroll(&app, &for_fleet, "db02").await.status, StatusCode::OK);
+        let waiting = app.get(page, Some(&admin)).await.body;
+        assert!(waiting.contains("made for the project <strong>fleet</strong>") && waiting.contains(&format!("<option value=\"{fleet_id}\" selected>fleet")), "{waiting}");
+        assert!(db.list_inventory_sources(fleet_id).unwrap().is_empty());
+        // Removed from the overview, it returns there
+        let for_fleet_id: i64 = db.conn().query_row("SELECT id FROM enrollment_tokens WHERE label = 'for-fleet'", [], |r| r.get(0)).unwrap();
+        let removed = app.post(&format!("{page}/tokens/{for_fleet_id}/delete"), Some(&admin), "back=admin").await;
+        assert_eq!((removed.status, removed.location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin/machines#tokens")));
+        // The token gone, what it proposed is gone with it; the machine waits all the same
+        assert!(!app.get(page, Some(&admin)).await.body.contains("made for the project"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

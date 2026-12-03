@@ -69,6 +69,12 @@ pub const ENROLLMENT_TOKEN_HOURS: std::ops::RangeInclusive<i64> = 1..=24 * 30;
 #[derive(Debug, Clone)]
 pub struct EnrollmentToken {
     pub id: i64,
+    pub org: String,
+    /// The project it enrolls for, when it names one: proposed to who approves
+    pub project: Option<String>,
+    /// The token itself, while it still enrolls. Kept sealed since v45; a
+    /// token created before is known by its hash only.
+    pub token: Option<String>,
     pub label: String,
     pub created_by: String,
     pub expires_at: String,
@@ -97,6 +103,8 @@ pub struct Machine {
     pub source_id: Option<i64>,
     /// Project it delivers to, once approved
     pub project: Option<String>,
+    /// Project its enrollment token named, proposed to who approves it
+    pub proposed_project: Option<(i64, String)>,
 }
 
 /// What a machine says of itself when it enrolls
@@ -154,11 +162,13 @@ const MACHINE_SELECT: &str = "
     SELECT m.id, m.uid, m.organization_id, o.name, m.name, m.public_key, m.fingerprint,
            CASE WHEN m.state = 'approved' AND m.source_id IS NULL THEN 'pending' ELSE m.state END,
            m.release, m.collector_version, m.enrolled_from, m.enrolled_at, m.decided_at, m.decided_by, m.last_seen_at,
-           m.source_id, p.name, p.id
+           m.source_id, p.name, p.id, asked.id, asked.name
     FROM machines m
     JOIN organizations o ON o.id = m.organization_id
     LEFT JOIN inventory_sources s ON s.id = m.source_id
-    LEFT JOIN projects p ON p.id = s.project_id";
+    LEFT JOIN projects p ON p.id = s.project_id
+    LEFT JOIN enrollment_tokens t ON t.id = m.enrolled_with
+    LEFT JOIN projects asked ON asked.id = t.project_id AND asked.archived_at IS NULL";
 
 /// SQL: the machine `m` waits for someone to assign it
 const WAITING: &str = "(m.state = 'pending' OR (m.state = 'approved' AND m.source_id IS NULL))";
@@ -180,6 +190,7 @@ fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
         last_seen_at: r.get(14)?,
         source_id: r.get(15)?,
         project: r.get(16)?,
+        proposed_project: r.get::<_, Option<i64>>(18)?.zip(r.get::<_, Option<String>>(19)?),
     })
 }
 
@@ -225,40 +236,93 @@ impl Database {
         result
     }
 
+    /// v45: an enrollment token is kept sealed, so that who manages the
+    /// machines reads it again, and may name the project it enrolls for.
+    pub(super) fn migrate_kept_enrollment_tokens(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        for (column, definition) in [("token_sealed", "TEXT"), ("project_id", "INTEGER REFERENCES projects(id) ON DELETE CASCADE")] {
+            let present: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrollment_tokens') WHERE name = ?1)", params![column], |r| r.get(0))?;
+            if !present {
+                tx.execute_batch(&format!("ALTER TABLE enrollment_tokens ADD COLUMN {column} {definition}"))?;
+            }
+        }
+        tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '45')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---------- enrollment tokens ----------
 
-    /// Creates an enrollment token of the organization, valid for `hours`.
-    /// Returns the token, shown once: only its hash is stored.
-    pub fn create_enrollment_token(&self, org_id: i64, label: &str, hours: i64, actor: &Actor) -> Result<String> {
+    /// Creates an enrollment token of the organization, valid for `hours`,
+    /// for a project of it when one is named: the machines that enroll with
+    /// it still wait for approval, with that project proposed. Returns the
+    /// token; it is kept sealed, for who manages the machines to read again.
+    pub fn create_enrollment_token(&self, org_id: i64, project_id: Option<i64>, label: &str, hours: i64, actor: &Actor) -> Result<String> {
         if !ENROLLMENT_TOKEN_HOURS.contains(&hours) {
             bail!("An enrollment token lives between one hour and thirty days");
         }
+        let project: Option<String> = match project_id {
+            Some(id) => Some(
+                self.conn()
+                    .query_row(
+                        "SELECT name FROM projects WHERE id = ?1 AND organization_id = ?2 AND archived_at IS NULL",
+                        params![id, org_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| anyhow::anyhow!("This project is not one of the organization, or it is archived"))?,
+            ),
+            None => None,
+        };
         let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
         let (token, hash) = crate::auth::new_token();
         self.conn().execute(
-            "INSERT INTO enrollment_tokens (organization_id, token_hash, label, created_by, expires_at)
-             VALUES (?1, ?2, ?3, ?4, datetime('now', ?5))",
-            params![org_id, hash, label.trim(), actor.name, format!("+{hours} hours")],
+            "INSERT INTO enrollment_tokens (organization_id, project_id, token_hash, token_sealed, label, created_by, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now', ?7))",
+            params![org_id, project_id, hash, self.seal(super::place::ENROLLMENT_TOKEN, &token), label.trim(), actor.name, format!("+{hours} hours")],
         )?;
         let org = self.org_name(org_id)?;
-        self.log_security_event(actor, None, "enrollment_token", Some(&format!("created in {org}, valid {hours} h: {}", label.trim())))?;
+        let whom = project.map(|project| format!("{org} for the project {project}")).unwrap_or(org);
+        self.log_security_event(actor, None, "enrollment_token", Some(&format!("created in {whom}, valid {hours} h: {}", label.trim())))?;
         Ok(token)
     }
 
     pub fn list_enrollment_tokens(&self, org_id: i64) -> Result<Vec<EnrollmentToken>> {
-        let mut stmt = self.conn().prepare(
+        self.enrollment_tokens_where("t.organization_id = ?1", &[&org_id])
+    }
+
+    /// The enrollment tokens of every organization (the overview of the instance)
+    pub fn list_all_enrollment_tokens(&self) -> Result<Vec<EnrollmentToken>> {
+        self.enrollment_tokens_where("1", &[])
+    }
+
+    fn enrollment_tokens_where(&self, condition: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<EnrollmentToken>> {
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT t.id, t.label, t.created_by, t.expires_at, t.expires_at <= datetime('now'),
-                    (SELECT COUNT(*) FROM machines m WHERE m.enrolled_with = t.id)
-             FROM enrollment_tokens t WHERE t.organization_id = ?1 ORDER BY t.id DESC",
-        )?;
+                    (SELECT COUNT(*) FROM machines m WHERE m.enrolled_with = t.id), o.name, p.name, t.token_sealed
+             FROM enrollment_tokens t
+             JOIN organizations o ON o.id = t.organization_id
+             LEFT JOIN projects p ON p.id = t.project_id
+             WHERE {condition} ORDER BY o.name, t.id DESC"
+        ))?;
         let rows = stmt
-            .query_map(params![org_id], |r| {
+            .query_map(args, |r| {
+                let expired: bool = r.get(4)?;
+                // A token that no longer enrolls is not read back; one that cannot be opened is as if it was not kept
+                let token = r
+                    .get::<_, Option<String>>(8)?
+                    .filter(|_| !expired)
+                    .and_then(|sealed| self.unseal(super::place::ENROLLMENT_TOKEN, &sealed).ok());
                 Ok(EnrollmentToken {
                     id: r.get(0)?,
+                    org: r.get(6)?,
+                    project: r.get(7)?,
+                    token,
                     label: r.get(1)?,
                     created_by: r.get(2)?,
                     expires_at: r.get(3)?,
-                    expired: r.get(4)?,
+                    expired,
                     enrolled: r.get(5)?,
                 })
             })?
@@ -544,6 +608,9 @@ mod tests {
         db.conn().execute("INSERT INTO custom_roles (organization_id, name, permissions) VALUES (?1, 'everything', 127)", params![org]).unwrap();
         db.migrate_machines().unwrap();
         db.migrate_machines().unwrap();
+        // v45 after it, and again: the columns are added once
+        db.migrate_kept_enrollment_tokens().unwrap();
+        db.migrate_kept_enrollment_tokens().unwrap();
         let kept: u8 = db.conn().query_row("SELECT permissions FROM custom_roles WHERE name = 'everything'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 127);
         assert!(!Role::from_bits(kept).unwrap().allows(Permission::ManageMachines));
@@ -574,10 +641,17 @@ mod tests {
         let acme = db.create_org("acme", owner).unwrap();
         let globex = db.create_org("globex", owner).unwrap();
         let actor = Actor::user(owner, "owner");
-        assert!(db.create_enrollment_token(acme, "x", 0, &actor).is_err());
-        assert!(db.create_enrollment_token(acme, "x", 24 * 31, &actor).is_err());
-        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, "fleet", 1, &actor).unwrap());
-        let other = crate::auth::hash_token(&db.create_enrollment_token(globex, "", 1, &actor).unwrap());
+        assert!(db.create_enrollment_token(acme, None, "x", 0, &actor).is_err());
+        assert!(db.create_enrollment_token(acme, None, "x", 24 * 31, &actor).is_err());
+        let plain = db.create_enrollment_token(acme, None, "fleet", 1, &actor).unwrap();
+        // Kept sealed: the database holds its hash and a value only the key of the instance opens
+        let sealed: String = db.conn().query_row("SELECT token_sealed FROM enrollment_tokens", [], |r| r.get(0)).unwrap();
+        assert!(sealed.starts_with("enc:") && !sealed.contains(&plain));
+        assert_eq!(db.list_enrollment_tokens(acme).unwrap()[0].token.as_deref(), Some(plain.as_str()));
+        // A project of another organization, or one that does not exist, is not what a token is made for
+        assert!(db.create_enrollment_token(globex, Some(999_999), "x", 1, &actor).is_err());
+        let token = crate::auth::hash_token(&plain);
+        let other = crate::auth::hash_token(&db.create_enrollment_token(globex, None, "", 1, &actor).unwrap());
         let key = |n: u8| [n; proto::PUBLIC_KEY_BYTES];
         let ask = |token: &str, name: &str, k: u8| {
             let key = key(k);
@@ -599,6 +673,8 @@ mod tests {
         assert!(!db.enrollment_token_valid(&token).unwrap() && db.enrollment_token_valid(&other).unwrap());
         let listed = db.list_enrollment_tokens(acme).unwrap();
         assert!(listed.len() == 1 && listed[0].expired && listed[0].enrolled == 1);
+        // Once it no longer enrolls, it is not read back
+        assert_eq!(listed[0].token, None);
         assert_eq!(db.list_machines(acme).unwrap().len(), 1);
         // Counters only grow
         let id = db.list_machines(acme).unwrap()[0].id;

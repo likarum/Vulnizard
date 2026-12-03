@@ -896,6 +896,10 @@ pub fn asset(headers: &axum::http::HeaderMap, content_type: &'static str, body: 
 
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 
+pub async fn secret_script(headers: axum::http::HeaderMap) -> impl IntoResponse {
+    asset(&headers, JAVASCRIPT, include_str!("secret.js"))
+}
+
 pub async fn filter_script(headers: axum::http::HeaderMap) -> impl IntoResponse {
     asset(&headers, JAVASCRIPT, include_str!("filter.js"))
 }

@@ -275,7 +275,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 45;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -324,6 +324,7 @@ pub(crate) mod place {
     pub const INVENTORY_SOURCE: &str = "inventory_sources.config";
     pub const CLIENT_SECRET: &str = "oidc_providers.client_secret";
     pub const ID_TOKEN: &str = "sessions.sso_id_token";
+    pub const ENROLLMENT_TOKEN: &str = "enrollment_tokens.token_sealed";
 
     pub fn totp(user_id: i64) -> String {
         format!("mfa_totp.secret:{user_id}")
@@ -894,6 +895,12 @@ impl Database {
             self.migrate_machines()?;
         }
 
+        if schema_version < 45 {
+            tracing::info!("Upgrading database schema to v45 (enrollment tokens kept sealed, for a project)");
+            let _step = UpgradeStep::begin(self, 45);
+            self.migrate_kept_enrollment_tokens()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -1058,6 +1065,7 @@ impl Database {
         self.migrate_bound_secrets()?;
         self.migrate_archived_projects()?;
         self.migrate_machines()?;
+        self.migrate_kept_enrollment_tokens()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

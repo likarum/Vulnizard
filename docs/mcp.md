@@ -29,7 +29,8 @@ above), `database_status`.
 `set_cve_status` refuses `treated` for an application reported by a collector: its entry closes when
 the reported version is no longer affected. An archived project is read, never written.
 
-**Machines** (inventory, beta): `list_machines` gives the machines of an organization —
+**Machines** (inventory, beta): `list_machines` gives the machines of an organization (with
+`asked_project`, the project their enrollment token was made for, when it names one) —
 waiting, approved, revoked — with the fingerprint of their key. With write access, `approve_machine`
 puts a waiting machine into a project, `refuse_machine` removes its request and `revoke_machine`
 refuses an approved one for good. All four need the permission to manage machines (owner, editor,

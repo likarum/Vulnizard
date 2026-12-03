@@ -730,6 +730,20 @@ svg.swatch { display: inline-block; vertical-align: baseline; }
 .fill-track { fill: var(--track); } .stroke-track { stroke: var(--track); }
 
 details.inline { display: inline-block; vertical-align: top; }
+.offscreen { position: fixed; left: -9999px; top: 0; }
+.secret { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.secret input { flex: 1 1 auto; min-width: 0; width: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 3px 6px; }
+.secret button { flex: none; }
+table.list th.token { width: 26%; }
+table.list th.count { width: 8%; }
+table.list th.act { width: 10%; }
+.secret button { display: inline-flex; align-items: center; justify-content: center; padding: 3px 5px; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.secret button:hover { color: var(--accent); border-color: var(--accent); }
+.secret button svg.icon { width: 16px; height: 16px; }
+.secret button svg.icon + svg.icon { display: none; }
+.secret button[aria-pressed="true"] svg.icon:first-child, .secret button.done svg.icon:first-child { display: none; }
+.secret button[aria-pressed="true"] svg.icon + svg.icon, .secret button.done svg.icon + svg.icon { display: inline; }
+.secret button.done { color: var(--ok); border-color: currentColor; }
 details.enroll summary { cursor: pointer; font-weight: 600; font-size: 16px; }
 details.enroll[open] summary { margin-bottom: 12px; }
 details.inline summary { cursor: pointer; list-style: none; }
