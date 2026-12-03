@@ -7076,7 +7076,13 @@ mod tests {
         let writer = app.register("writer").await;
         app.post("/orgs/acme/members", Some(&admin), "username=writer&role=editor").await;
         app.accept_invitations("writer");
-        assert_eq!(app.get(page, Some(&writer)).await.status, StatusCode::OK);
+        // Where machines are reviewed, what to type on one to enroll it: the installer, then the server it asks
+        let review = app.get(page, Some(&writer)).await;
+        assert_eq!(review.status, StatusCode::OK);
+        let server = app.state.config.web.base_url.trim_end_matches('/').to_string();
+        assert!(review.body.contains("install-collector.sh | sh"), "{}", review.body);
+        assert!(review.body.contains(&format!("vulnizard-collector-enroll {server}")) && review.body.contains("href=\"#tokens\""));
+        assert!(review.body.contains("id=\"enroll\" open>"), "open while nothing waits");
         assert!(app.get("/orgs/acme", Some(&writer)).await.body.contains("Manage the machines"));
         assert_eq!(app.post(&format!("{page}/tokens"), Some(&writer), "hours=9999").await.status, StatusCode::BAD_REQUEST);
         assert_eq!(app.post(&format!("{page}/tokens"), Some(&admin), "hours=9999").await.status, StatusCode::BAD_REQUEST);
@@ -7099,6 +7105,8 @@ mod tests {
         assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
         let answer: serde_json::Value = serde_json::from_str(&enrolled.body).unwrap();
         assert_eq!((answer["state"].as_str(), answer["fingerprint"].as_str()), (Some("pending"), Some(web01.fingerprint().as_str())));
+        // A machine waits: it comes first, the way to enroll another one is folded
+        assert!(app.get(page, Some(&admin)).await.body.contains("id=\"enroll\">"));
         let machine = answer["machine"].as_str().unwrap().to_string();
         // Asking again changes nothing and tells no one twice
         let again: serde_json::Value = serde_json::from_str(&web01.enroll(&app, &token, "web01").await.body).unwrap();

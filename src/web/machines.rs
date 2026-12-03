@@ -75,6 +75,8 @@ pub async fn page(State(st): St, User(user): User, Path(org): Path<String>) -> H
                     "Nothing it sends is kept until you approve it into a project; it never appears in one by itself."
                 }
 
+                (enrollment_card(st.config.web.base_url.trim_end_matches('/'), true, waiting.is_empty()))
+
                 h2 #waiting { "Waiting for approval (" (waiting.len()) ")" }
                 @if !waiting.is_empty() {
                     p.muted {
@@ -204,6 +206,38 @@ pub async fn page(State(st): St, User(user): User, Path(org): Path<String>) -> H
     })
 }
 
+/// What to type on a machine to enroll it, where machines are reviewed and
+/// where a token has just been created. Folded when machines wait: they come first.
+fn enrollment_card(server: &str, with_token_link: bool, open: bool) -> Markup {
+    html! {
+        details.card.enroll #enroll open[open] {
+            summary { "Enroll a machine" }
+            p.muted { "On the machine (Debian, Ubuntu), as root. Nothing is run with " code { "sudo" } "." }
+            p { "1. Install the collector:" }
+            code.token { "curl -fsSL " (INSTALLER) " | sh" }
+            p.muted {
+                "The script checks the package against the checksums of the release. Or download the package of the release and "
+                code { "apt install ./vulnizard-collector_amd64.deb" } "."
+            }
+            p { "2. Ask to be approved:" }
+            code.token { "vulnizard-collector-enroll " (server) }
+            p.muted {
+                "It asks for an enrollment token without showing it"
+                @if with_token_link { " (" a href="#tokens" { "create one below" } ")" }
+                ", generates the key of the machine as the user of the collector and prints its fingerprint. "
+                "The token is not kept on the machine."
+            }
+            p { "3. Compare that fingerprint with the one shown under " em { "Waiting for approval" } ", then approve the machine into a project." }
+            p.muted {
+                "Without the package: " code { "vulnizard-collector enroll --server " (server) " --token-stdin" } ", as the user that will deliver."
+            }
+        }
+    }
+}
+
+/// The installer attached to the releases
+const INSTALLER: &str = "https://github.com/likarum/Vulnizard/releases/latest/download/install-collector.sh";
+
 /// Confirmation of a revocation, shown over the page (`:target`, no script)
 fn revocation(base: &str, m: &Machine) -> Markup {
     let id = format!("revoke-{}", m.id);
@@ -255,16 +289,7 @@ pub async fn token_create(State(st): St, User(user): User, Path(org): Path<Strin
                     code.token { (token) }
                     p.muted { "It lets machines ask to be approved in " strong { (org.name) } " for the next " (hours) " hour(s), and nothing else." }
                 }
-                h2 { "On the machine" }
-                code.token { "vulnizard-collector-enroll " (server) }
-                p.muted {
-                    "As root, once the package " code { "vulnizard-collector" } " is installed (Debian, Ubuntu). It asks for the token without "
-                    "showing it, generates the key of the machine as the user of the collector, asks to be approved and prints the "
-                    "fingerprint. Compare that fingerprint with the one shown here before approving. The token is not kept on the machine."
-                }
-                p.muted {
-                    "Without the package: " code { "vulnizard-collector enroll --server " (server) " --token-stdin" } ", as the user that will deliver."
-                }
+                (enrollment_card(server, false, true))
                 p { a.button href=(org_base(&org)) { "Back to the machines" } }
             },
         ))

@@ -33,6 +33,8 @@ before 1.0, a minor version may change behaviour.
   refusal are written in the security log.
 - **Permission "manage machines"**, held by the owner and editor roles and available to composed
   roles: the page *Machines* of an organization (waiting, approved, revoked, enrollment tokens).
+  The page gives the commands to type on a machine to enroll it, with the address of the
+  instance, folded as soon as a machine waits.
   The administrators of the instance have a read-only overview in *Admin → Machines*.
 - **Machines by MCP**: `list_machines`, and with write access `approve_machine` (which must state
   the fingerprint that was compared), `refuse_machine` and `revoke_machine`, for who may manage

@@ -729,6 +729,8 @@ svg.swatch { display: inline-block; vertical-align: baseline; }
 .fill-track { fill: var(--track); } .stroke-track { stroke: var(--track); }
 
 details.inline { display: inline-block; vertical-align: top; }
+details.enroll summary { cursor: pointer; font-weight: 600; font-size: 16px; }
+details.enroll[open] summary { margin-bottom: 12px; }
 details.inline summary { cursor: pointer; list-style: none; }
 details.inline summary::-webkit-details-marker { display: none; }
 /* The decisions on a vulnerability are icons */

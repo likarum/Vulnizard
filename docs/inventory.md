@@ -119,6 +119,7 @@ a source. What it is built to guarantee:
 **1. An enrollment token** — in the organization, *Machines → Create an enrollment token* (needs
 the permission *manage machines*, which the owner and editor roles hold). It expires (an hour to thirty days),
 can be removed, and gives nothing but the right to ask: it reads nothing and delivers nothing.
+The same page shows the commands below with the address of your instance (*Enroll a machine*).
 
 **2. On the machine** (Debian or Ubuntu, amd64 or arm64), as root:
 
