@@ -3,6 +3,49 @@
 All notable changes to Vulnizard. Versions follow [semantic versioning](https://semver.org);
 before 1.0, a minor version may change behaviour.
 
+## Unreleased
+
+### Upgrade notes
+
+- **Schema v44, from v43**: two tables (machines, enrollment tokens); the sets of permissions hold
+  an eighth one, so the table of composed roles and the views of the rights are rebuilt. Immediate.
+- The role **owner** gains the permission *manage machines*. A composed role that held every
+  permission is no longer shown as "owner": it does not hold the new one until it is ticked.
+
+### Added
+
+- **Machines enroll, wait for approval and deliver signed** (#160, #162; part of the inventory
+  preview, beta). `vulnizard-collector enroll` generates an Ed25519 key that never leaves the
+  machine and asks to be approved with an **enrollment token** of an organization, which gives
+  nothing but the right to wait. Who may *manage machines* compares the fingerprint and approves
+  the machine into a project, which creates the inventory source it feeds; nothing a machine
+  sends is kept before that, and a machine never appears in a project by itself. Each delivery is
+  signed with the identifier of the machine, the time, a counter that only grows and the hash of
+  the body: a wrong signature, a time too far from now or a counter already used is refused, so a
+  delivery cannot be changed or sent twice and a copied machine shows. A name already held by
+  another key in the organization is refused. Revocation is explicit and final for the key; a
+  reinstalled machine enrolls again with a new one. Enrollment, approval, revocation and every
+  refusal are written in the security log.
+- **Permission "manage machines"**, held by the owner role and available to composed roles: the
+  page *Machines* of an organization (waiting, approved, revoked, enrollment tokens). The
+  administrators of the instance have a read-only overview in *Admin → Machines*.
+- **A mark beside the name when a machine waits for approval** (#161): every member of the
+  organization sees it with the count; who may approve is led to the page. A new notification
+  event, *Machine waiting for approval*, is sent by the destinations of the organization and of
+  the instance that have it ticked. New destinations send it; existing ones do not until ticked.
+- **A machine that stopped delivering is a defect of the instance** (#164): after
+  `[inventory] machine_silent_days` days (7 by default, 0 to disable), shown beside the name and
+  written in the security log like the other defects, over when it delivers again.
+- **The collector runs no program and needs no privilege for Debian packages** (#162): it reads
+  the dpkg status file, which anyone may read, and reports the version of the *source* package
+  even when a binary package has its own numbering. `--ca-file` trusts the authority of an
+  internal PKI. A hardened systemd unit and timer are in `packaging/` (the Debian package is #165).
+
+### Changed
+
+- The collector with the token of a source created by hand works as before
+  (`VULNIZARD_TOKEN=… --server …`); without a token it delivers as the enrolled machine.
+
 ## 0.3.10
 
 ### Upgrade notes

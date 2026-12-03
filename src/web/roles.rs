@@ -99,6 +99,8 @@ pub struct RoleForm {
     manage_members: String,
     #[serde(default)]
     delete_organization: String,
+    #[serde(default)]
+    manage_machines: String,
 }
 
 impl RoleForm {
@@ -110,6 +112,7 @@ impl RoleForm {
             (&self.delete_project, Permission::DeleteProject),
             (&self.manage_members, Permission::ManageMembers),
             (&self.delete_organization, Permission::DeleteOrganization),
+            (&self.manage_machines, Permission::ManageMachines),
         ];
         let permissions: Vec<Permission> = ticked.into_iter().filter(|(field, _)| !field.is_empty()).map(|(_, p)| p).collect();
         Role::of(&permissions)

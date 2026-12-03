@@ -31,12 +31,29 @@ pub struct Config {
 
 /// Inventory sources are not part of the first release: the feature is shown
 /// greyed out and its endpoints are closed unless explicitly enabled.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InventoryConfig {
     /// Preview: sources pushed by a collector or read from Git, groups,
     /// distribution advisories
     pub enabled: bool,
+    /// Days without a delivery before an approved machine is a defect of the
+    /// instance (0: never)
+    pub machine_silent_days: i64,
+}
+
+impl Default for InventoryConfig {
+    fn default() -> Self {
+        InventoryConfig { enabled: false, machine_silent_days: 7 }
+    }
+}
+
+impl InventoryConfig {
+    /// Days of silence that make a machine a defect; none while the
+    /// inventory is closed or the delay is not set
+    pub fn silent_days(&self) -> Option<i64> {
+        (self.enabled && self.machine_silent_days > 0).then_some(self.machine_silent_days)
+    }
 }
 
 /// OpenID Connect provider (authorization code flow with PKCE).

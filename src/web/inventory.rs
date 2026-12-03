@@ -296,7 +296,7 @@ fn git_form(st: &AppState, base: &str, view: &str) -> Markup {
 /// The first time an inventory reports system packages, the advisories of
 /// their distribution are not loaded yet: fetch them now rather than at the
 /// next periodic sync (the scheduler rescans the applications afterwards).
-fn ensure_distro_advisories(st: &AppState, db: &Database) {
+pub(super) fn ensure_distro_advisories(st: &AppState, db: &Database) {
     let missing = matches!((db.has_distro_components(), db.has_distro_advisories()), (Ok(true), Ok(false)));
     if !missing {
         return;

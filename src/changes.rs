@@ -21,6 +21,8 @@ pub const EVENT_TYPES: &[(&str, &str)] = &[
     ("acceptance", "Accepted risk expiring or expired"),
     // Entries to review past their remediation deadline or about to be: one digest a day
     ("overdue", "Deadline passed or close (daily digest)"),
+    // Not about a project: a machine enrolled in the organization and waits for someone to approve it
+    ("machine", "Machine waiting for approval"),
 ];
 
 /// Tracked state of a CVE at a given time.

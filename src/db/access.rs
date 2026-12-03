@@ -760,7 +760,7 @@ mod tests {
             .execute_batch(
                 // The view as the current schema shapes it: a set of permissions
                 "CREATE VIEW org_access AS SELECT user_id, organization_id,
-                    CASE role WHEN 'owner' THEN 127 WHEN 'editor' THEN 15 ELSE 3 END AS perms FROM memberships;",
+                    CASE role WHEN 'owner' THEN 255 WHEN 'editor' THEN 15 ELSE 3 END AS perms FROM memberships;",
             )
             .unwrap();
         assert_eq!(db.get_org("acme", alice).unwrap().unwrap().role, "owner");

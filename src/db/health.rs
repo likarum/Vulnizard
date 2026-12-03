@@ -31,7 +31,14 @@ pub struct Defect {
 impl Database {
     /// What is failing right now. Read at every page for the mark of the
     /// header: three short queries.
+    #[cfg(test)]
     pub fn defects(&self) -> Result<Vec<Defect>> {
+        self.defects_with(None)
+    }
+
+    /// Same, with the machines that stopped delivering for `silent_days`
+    /// days (#164) when the inventory is open
+    pub fn defects_with(&self, silent_days: Option<i64>) -> Result<Vec<Defect>> {
         let mut defects = Vec::new();
         let (last, fresh): (Option<String>, bool) = self.conn().query_row(
             "SELECT MAX(completed_at), COALESCE(MAX(completed_at) > datetime('now', ?1), 0)
@@ -64,6 +71,14 @@ impl Database {
             let error: String = error.chars().take(200).collect();
             defects.push(Defect { key: format!("destination:{id}"), what: format!("Notifications to '{name}' fail since {since} UTC: {error}") });
         }
+        if let Some(days) = silent_days {
+            for (id, org, name, last) in self.silent_machines(days)? {
+                defects.push(Defect {
+                    key: format!("machine:{id}"),
+                    what: format!("The machine '{name}' of {org} delivered no inventory for more than {days} days (last: {last} UTC)"),
+                });
+            }
+        }
         Ok(defects)
     }
 
@@ -90,8 +105,13 @@ impl Database {
 
     /// Writes in the security log the defects that appeared since the last
     /// look and those that are over. Returns how many lines were written.
+    #[cfg(test)]
     pub fn log_defects(&self) -> Result<usize> {
-        let now: BTreeMap<String, String> = self.defects()?.into_iter().map(|d| (d.key, d.what)).collect();
+        self.log_defects_with(None)
+    }
+
+    pub fn log_defects_with(&self, silent_days: Option<i64>) -> Result<usize> {
+        let now: BTreeMap<String, String> = self.defects_with(silent_days)?.into_iter().map(|d| (d.key, d.what)).collect();
         let logged: BTreeMap<String, String> =
             self.get_metadata(LOGGED)?.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
         let actor = Actor::system("system");

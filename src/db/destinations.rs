@@ -457,6 +457,17 @@ impl Database {
         Ok(rows)
     }
 
+    /// The destinations that receive what happens in an organization and is
+    /// not about one of its projects: its own, then those of the instance
+    pub fn destinations_of_org(&self, org_id: i64) -> Result<Vec<Destination>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "{DESTINATION_SELECT} WHERE d.scope = 'instance' OR (d.scope = 'organization' AND d.scope_id = ?1)
+             ORDER BY CASE d.scope WHEN 'organization' THEN 0 ELSE 1 END, d.name"
+        ))?;
+        let rows = stmt.query_map(params![org_id], |r| destination_row(self, r))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Deletes a destination
     pub fn delete_destination(&self, id: i64) -> Result<bool> {
         Ok(self.conn().execute("DELETE FROM destinations WHERE id = ?1", params![id])? > 0)

@@ -34,7 +34,7 @@ const BUILTIN_ROLES: &str = "IN ('owner', 'editor', 'viewer', 'executive')";
 /// one, or that belongs to another organization.
 fn perms_of(role: &str, org: &str) -> String {
     format!(
-        "CASE {role} WHEN 'owner' THEN 127 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
+        "CASE {role} WHEN 'owner' THEN 255 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
               ELSE (SELECT c.permissions FROM custom_roles c
                     WHERE {role} = 'custom:' || c.id AND (c.organization_id IS NULL OR c.organization_id = {org})) END"
     )
@@ -43,7 +43,7 @@ fn perms_of(role: &str, org: &str) -> String {
 /// SQL: the union of the sets of a group of rows (there is no aggregate that
 /// ORs bits: each bit is taken on its own)
 const UNION_OF_PERMS: &str =
-    "MAX(perms & 1) | MAX(perms & 2) | MAX(perms & 4) | MAX(perms & 8) | MAX(perms & 16) | MAX(perms & 32) | MAX(perms & 64)";
+    "MAX(perms & 1) | MAX(perms & 2) | MAX(perms & 4) | MAX(perms & 8) | MAX(perms & 16) | MAX(perms & 32) | MAX(perms & 64) | MAX(perms & 128)";
 
 /// SQL: an organization that requires a second factor stays closed to an
 /// account with a password and no second factor
@@ -53,14 +53,14 @@ const WITHOUT_SECOND_FACTOR: &str = "o.require_mfa = 1 AND u.password_hash IS NO
 
 /// SQL: what is left of the rights on a project: everything, or on an
 /// archived one the figures, reading and deleting (1 | 2 | 16)
-const ARCHIVED_KEEPS: &str = "(SELECT CASE WHEN p.archived_at IS NULL THEN 127 ELSE 19 END FROM projects p WHERE p.id = a.project_id)";
+const ARCHIVED_KEEPS: &str = "(SELECT CASE WHEN p.archived_at IS NULL THEN 255 ELSE 19 END FROM projects p WHERE p.id = a.project_id)";
 
 /// SQL: the views of the rights. `archived` (schema v43 on): on an archived
 /// project every account keeps reading, and who could delete it still can
 /// (which is also what unarchiving asks for); nothing else is left, so that
 /// every check made through these views refuses a change.
 pub(super) fn access_views(archived: bool) -> String {
-    let kept = if archived { ARCHIVED_KEEPS } else { "127" };
+    let kept = if archived { ARCHIVED_KEEPS } else { "255" };
     format!(
         r#"
 DROP VIEW IF EXISTS project_access;

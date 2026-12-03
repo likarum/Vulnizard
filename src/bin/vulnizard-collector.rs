@@ -1,33 +1,64 @@
 //! vulnizard-collector — a small, explicit inventory collector.
 //!
 //! It gathers the name and version of what is deployed and delivers the list
-//! to a Vulnizard inventory source. It collects **only what its configuration
-//! lists** and sends nothing else: no file content, no hostname, no
-//! environment. `--dry-run` prints exactly what would leave the machine.
+//! to Vulnizard. It collects **only what its configuration lists** and sends
+//! nothing else: no file content, no environment. `--dry-run` prints exactly
+//! what would leave the machine.
+//!
+//! It only ever sends. Nothing the server answers is acted on: no command,
+//! no configuration, no update comes back.
+//!
+//! A machine has an identity of its own (#162): `enroll` generates an Ed25519
+//! key that never leaves it, and asks to be approved under the name of the
+//! machine. Once someone approved it, each delivery is signed with that key.
 //!
 //! ```text
 //! vulnizard-collector --config collector.toml --dry-run          # show
 //! vulnizard-collector --config collector.toml --output inv.json  # write a file (Git source)
-//! VULNIZARD_TOKEN=… vulnizard-collector --config collector.toml --server https://vulnizard.example.org
+//! VULNIZARD_ENROLLMENT_TOKEN=… vulnizard-collector enroll --server https://vulnizard.example.org
+//! vulnizard-collector fingerprint                                # what to compare before approving
+//! vulnizard-collector --config collector.toml                    # deliver, signed
 //! ```
+//!
+//! A source created by hand keeps its token:
+//! `VULNIZARD_TOKEN=… vulnizard-collector --config collector.toml --server https://…`.
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use ring::signature::KeyPair;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+// What a machine signs, shared with the server
+#[allow(dead_code)]
+#[path = "../machine_proto.rs"]
+mod machine_proto;
+use machine_proto as proto;
 
 #[derive(Parser)]
 #[command(name = "vulnizard-collector", version, about = "Collects the names and versions of what is deployed, for Vulnizard")]
 struct Cli {
+    #[command(subcommand)]
+    action: Option<Action>,
+
     /// Configuration listing what to collect
     #[arg(short, long)]
-    config: PathBuf,
+    config: Option<PathBuf>,
 
-    /// Vulnizard URL (the inventory is pushed to <server>/api/inventory)
+    /// Vulnizard URL. Not needed once the machine is enrolled: it delivers where it enrolled
     #[arg(long)]
     server: Option<String>,
+
+    /// Where the key and the identity of this machine are kept
+    #[arg(long, global = true, default_value = "/var/lib/vulnizard-collector")]
+    state_dir: PathBuf,
+
+    /// Certificate authority to trust besides those of the system (PEM), for an internal PKI
+    #[arg(long, global = true)]
+    ca_file: Option<PathBuf>,
 
     /// Environment variable holding the token of the inventory source
     #[arg(long, default_value = "VULNIZARD_TOKEN")]
@@ -40,6 +71,27 @@ struct Cli {
     /// Write the inventory to a file instead of sending it
     #[arg(long)]
     output: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Generates the key of this machine and asks Vulnizard to approve it
+    Enroll {
+        /// Vulnizard URL
+        #[arg(long)]
+        server: String,
+        /// Name of the machine (default: its host name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Environment variable holding the enrollment token (it is not kept)
+        #[arg(long, default_value = "VULNIZARD_ENROLLMENT_TOKEN")]
+        token_env: String,
+        /// Replace the key and the identity already there (after a revocation)
+        #[arg(long)]
+        new_key: bool,
+    },
+    /// Prints the fingerprint of the key of this machine, to compare before approving it
+    Fingerprint,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -78,10 +130,13 @@ enum Collector {
     /// Output of a command you choose: a JSON object `{"name": "version"}` or a list of components
     Command { run: Vec<String> },
     /// Installed Debian packages: source package and version, nothing else.
-    /// `release` overrides the detected one (e.g. "Debian:12").
+    /// Read from the dpkg status file, which anyone may read: no program is
+    /// run. `release` overrides the detected one (e.g. "Debian:12").
     Dpkg {
         #[serde(default)]
         release: Option<String>,
+        #[serde(default)]
+        status_file: Option<PathBuf>,
     },
     /// Programs listening on a non-loopback address are marked as exposed
     Listening,
@@ -195,21 +250,38 @@ fn debian_release(os_release: &str) -> Result<String> {
     }
 }
 
-/// Installed packages from `dpkg-query -W -f '${source:Package}\t${source:Version}\t${db:Status-Abbrev}\n'`.
-/// Advisories are published per **source** package: binary packages built
-/// from the same source collapse into one component.
-fn parse_dpkg(output: &str, release: &str) -> Vec<Component> {
+/// Installed packages from the dpkg status file (`/var/lib/dpkg/status`).
+/// Advisories are published per **source** package and source version:
+/// binary packages built from the same source collapse into one component,
+/// and a binary that has its own version numbering is reported with the
+/// version of its source (`Source: lvm2 (2.03.16-2)`).
+fn parse_dpkg_status(status: &str, release: &str) -> Vec<Component> {
     let mut out: Vec<Component> = Vec::new();
-    for line in output.lines() {
-        let mut fields = line.split('\t');
-        let (Some(name), Some(version), Some(status)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
+    for stanza in status.split("\n\n") {
+        let field = |name: &str| {
+            stanza
+                .lines()
+                .find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix(':')))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         };
-        // "ii ": installed; removed-but-configured packages are not running code
-        if !status.starts_with("ii") || name.is_empty() || version.is_empty() {
+        // "install ok installed", "hold ok installed": what is unpacked and configured.
+        // Removed-but-configured packages are not running code.
+        if field("Status").and_then(|status| status.split_whitespace().nth(2)) != Some("installed") {
             continue;
         }
-        if out.iter().any(|c| c.name == name) {
+        let (Some(package), Some(version)) = (field("Package"), field("Version")) else {
+            continue;
+        };
+        let (name, version) = match field("Source") {
+            Some(source) => match source.split_once(' ') {
+                Some((name, rest)) => (name, rest.trim().trim_start_matches('(').trim_end_matches(')').trim()),
+                None => (source, version),
+            },
+            // Rebuilt without a change of source (`+b7`): the source version is the one before the mark
+            None => (package, version.rsplit_once("+b").filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(version, |(base, _)| base)),
+        };
+        if name.is_empty() || version.is_empty() || out.iter().any(|c| c.name == name) {
             continue;
         }
         out.push(Component {
@@ -222,19 +294,16 @@ fn parse_dpkg(output: &str, release: &str) -> Vec<Component> {
     out
 }
 
-fn collect_dpkg(release: Option<&str>) -> Result<Vec<Component>> {
+const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+
+fn collect_dpkg(release: Option<&str>, status_file: Option<&Path>) -> Result<Vec<Component>> {
     let release = match release {
         Some(release) => release.to_string(),
         None => debian_release(&std::fs::read_to_string("/etc/os-release").context("cannot read /etc/os-release")?)?,
     };
-    let output = Command::new("dpkg-query")
-        .args(["-W", "-f", "${source:Package}\t${source:Version}\t${db:Status-Abbrev}\n"])
-        .output()
-        .context("cannot run dpkg-query")?;
-    if !output.status.success() {
-        bail!("dpkg-query failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    Ok(parse_dpkg(&String::from_utf8_lossy(&output.stdout), &release))
+    let path = status_file.unwrap_or(Path::new(DPKG_STATUS));
+    let status = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(parse_dpkg_status(&status, &release))
 }
 
 /// Names of the programs listening on a non-loopback address (`ss -H -ltnp`)
@@ -315,9 +384,18 @@ fn finalize(config: &Config, collected: Vec<Component>, listening: &[String]) ->
         .collect()
 }
 
-fn run(cli: &Cli) -> Result<()> {
-    let text = std::fs::read_to_string(&cli.config)
-        .with_context(|| format!("cannot read {}", cli.config.display()))?;
+/// What was collected, as it is sent: the components and, for a machine,
+/// what it runs (its release and the version of this collector)
+fn inventory_body(components: &[Component], release: Option<&str>) -> Result<String> {
+    let mut body = serde_json::json!({ "collector": env!("CARGO_PKG_VERSION"), "components": components });
+    if let Some(release) = release {
+        body["release"] = release.into();
+    }
+    Ok(serde_json::to_string_pretty(&body)?)
+}
+
+fn collect(path: &Path) -> Result<(Vec<Component>, Option<String>)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let config: Config = toml::from_str(&text).context("invalid configuration")?;
     if config.collect.is_empty() {
         bail!("the configuration lists nothing to collect");
@@ -329,13 +407,251 @@ fn run(cli: &Cli) -> Result<()> {
         match collector {
             Collector::Images { files } => collected.extend(collect_images(files)?),
             Collector::Command { run } => collected.extend(collect_command(run)?),
-            Collector::Dpkg { release } => collected.extend(collect_dpkg(release.as_deref())?),
+            Collector::Dpkg { release, status_file } => collected.extend(collect_dpkg(release.as_deref(), status_file.as_deref())?),
             Collector::Listening => listening = collect_listening()?,
             Collector::Static { components } => collected.extend(components.iter().cloned()),
         }
     }
-    let components = finalize(&config, collected, &listening);
-    let body = serde_json::to_string_pretty(&serde_json::json!({ "components": components }))?;
+    // The release of the system packages, when some were collected
+    let release = collected.iter().find_map(|c| c.ecosystem.clone().filter(|e| e.contains(':')));
+    Ok((finalize(&config, collected, &listening), release))
+}
+
+// ---------- the identity of the machine ----------
+
+/// What the machine keeps once enrolled; the key is in a file of its own
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Identity {
+    server: String,
+    /// Identifier the server gave at enrollment
+    machine: String,
+    name: String,
+}
+
+struct State<'a> {
+    dir: &'a Path,
+}
+
+impl State<'_> {
+    fn key_path(&self) -> PathBuf {
+        self.dir.join("key.pk8")
+    }
+    fn identity_path(&self) -> PathBuf {
+        self.dir.join("machine.json")
+    }
+    fn counter_path(&self) -> PathBuf {
+        self.dir.join("counter")
+    }
+
+    /// Writes a file readable by this user only, in one move: a file is
+    /// never left half written
+    fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::DirBuilderExt;
+        if !self.dir.exists() {
+            // Nobody else looks into it
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
+        }
+        let temporary = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .with_context(|| format!("cannot write in {}", self.dir.display()))?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    }
+
+    fn key(&self) -> Result<Option<ring::signature::Ed25519KeyPair>> {
+        let path = self.key_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let pkcs8 = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("{} is not a key of this collector", path.display()))?;
+        Ok(Some(key))
+    }
+
+    /// The key of the machine, generated here the first time. It never leaves.
+    fn key_or_new(&self) -> Result<ring::signature::Ed25519KeyPair> {
+        if let Some(key) = self.key()? {
+            return Ok(key);
+        }
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| anyhow!("cannot generate a key"))?;
+        self.write(&self.key_path(), pkcs8.as_ref())?;
+        self.key()?.ok_or_else(|| anyhow!("the key that was just written cannot be read"))
+    }
+
+    fn identity(&self) -> Result<Option<Identity>> {
+        let path = self.identity_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        Ok(Some(serde_json::from_str(&text).with_context(|| format!("{} is not readable", path.display()))?))
+    }
+
+    /// The counter of the next delivery, written before it is used: a
+    /// counter is never used twice, even if the delivery is cut
+    fn next_counter(&self) -> Result<u64> {
+        let path = self.counter_path();
+        let last: u64 = match std::fs::read_to_string(&path) {
+            Ok(text) => text.trim().parse().with_context(|| format!("{} is not a counter", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        let next = last + 1;
+        self.write(&path, next.to_string().as_bytes())?;
+        Ok(next)
+    }
+}
+
+fn host_name() -> Result<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").context("cannot read the host name: give one with --name")?;
+    Ok(name.trim().to_lowercase())
+}
+
+fn http_client(ca_file: Option<&Path>) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        // A redirect would send what is delivered to another address
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = ca_file {
+        let pem = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem).context("--ca-file is not a PEM certificate")?);
+    }
+    Ok(builder.build()?)
+}
+
+fn sent(request: reqwest::blocking::RequestBuilder) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    let response = request.send().map_err(|e| anyhow!("cannot reach the server: {}", e.without_url()))?;
+    let status = response.status();
+    // What the server answers is only ever shown: nothing in it is acted on
+    let answer = response.text().unwrap_or_default();
+    Ok((status, serde_json::from_str(&answer).unwrap_or(serde_json::Value::Null)))
+}
+
+fn said(answer: &serde_json::Value) -> &str {
+    answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("no reason given")
+}
+
+fn enroll(cli: &Cli, server: &str, name: Option<&str>, token_env: &str, new_key: bool) -> Result<()> {
+    check_server_url(server)?;
+    let server = server.trim_end_matches('/');
+    let state = State { dir: &cli.state_dir };
+    if new_key {
+        for path in [state.key_path(), state.identity_path(), state.counter_path()] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("cannot remove {}", path.display())),
+            }
+        }
+    } else if let Some(identity) = state.identity()? {
+        let key = state.key()?.ok_or_else(|| anyhow!("this machine is enrolled but its key is gone: enroll again with --new-key"))?;
+        println!("Already enrolled as '{}' at {}.", identity.name, identity.server);
+        println!("Fingerprint: {}", proto::fingerprint(key.public_key().as_ref()));
+        return Ok(());
+    }
+    let name = match name {
+        Some(name) => name.to_lowercase(),
+        None => host_name()?,
+    };
+    if !proto::valid_name(&name) {
+        bail!("'{name}' cannot be the name of a machine: letters, digits, '-', '.' and '_', 64 at most (give one with --name)");
+    }
+    let token = std::env::var(token_env).map_err(|_| anyhow!("the enrollment token is expected in ${token_env}"))?;
+    let key = state.key_or_new()?;
+    let public_key = proto::encode(key.public_key().as_ref());
+    let timestamp = chrono::Utc::now().timestamp();
+    let signature = key.sign(&proto::enroll_message(&name, &public_key, timestamp));
+    let release = std::fs::read_to_string("/etc/os-release").ok().and_then(|text| debian_release(&text).ok());
+    let request = serde_json::json!({
+        "name": name,
+        "public_key": public_key,
+        "timestamp": timestamp,
+        "signature": proto::encode(signature.as_ref()),
+        "release": release,
+        "collector": env!("CARGO_PKG_VERSION"),
+    });
+    let (status, answer) = sent(
+        http_client(cli.ca_file.as_deref())?
+            .post(format!("{server}/api/machines/enroll"))
+            .bearer_auth(token.trim())
+            .header("Content-Type", "application/json")
+            .body(request.to_string()),
+    )?;
+    if !status.is_success() {
+        bail!("the server refused the enrollment (HTTP {status}): {}", said(&answer));
+    }
+    let machine = answer.get("machine").and_then(serde_json::Value::as_str).ok_or_else(|| anyhow!("the server did not name the machine"))?;
+    let identity = Identity { server: server.to_string(), machine: machine.to_string(), name: name.clone() };
+    state.write(&state.identity_path(), serde_json::to_string_pretty(&identity)?.as_bytes())?;
+    println!("Enrolled as '{name}' at {server}: waiting for approval.");
+    println!("Fingerprint: {}", proto::fingerprint(key.public_key().as_ref()));
+    println!("Whoever approves this machine compares this fingerprint with the one Vulnizard shows.");
+    Ok(())
+}
+
+fn fingerprint(cli: &Cli) -> Result<()> {
+    let state = State { dir: &cli.state_dir };
+    let key = state.key()?.ok_or_else(|| anyhow!("this machine has no key yet: enroll it first"))?;
+    println!("{}", proto::fingerprint(key.public_key().as_ref()));
+    Ok(())
+}
+
+/// Delivers as the enrolled machine: the body signed with its key
+fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, count: usize) -> Result<()> {
+    if let Some(server) = cli.server.as_deref() {
+        if server.trim_end_matches('/') != identity.server {
+            bail!("this machine is enrolled at {}: it delivers nowhere else", identity.server);
+        }
+    }
+    check_server_url(&identity.server)?;
+    let key = state.key()?.ok_or_else(|| anyhow!("this machine is enrolled but its key is gone: enroll again with --new-key"))?;
+    let counter = state.next_counter()?;
+    let timestamp = chrono::Utc::now().timestamp();
+    let signature = key.sign(&proto::delivery_message(&identity.machine, timestamp, counter, body.as_bytes()));
+    let (status, answer) = sent(
+        http_client(cli.ca_file.as_deref())?
+            .post(format!("{}/api/machines/inventory", identity.server))
+            .header(proto::HEADER_MACHINE, &identity.machine)
+            .header(proto::HEADER_TIMESTAMP, timestamp.to_string())
+            .header(proto::HEADER_COUNTER, counter.to_string())
+            .header(proto::HEADER_SIGNATURE, proto::encode(signature.as_ref()))
+            .header("Content-Type", "application/json")
+            .body(body),
+    )?;
+    if status.is_success() {
+        eprintln!("{count} component(s) sent: {answer}");
+        return Ok(());
+    }
+    // Not a failure of this machine: someone has yet to approve it
+    if answer.get("state").and_then(serde_json::Value::as_str) == Some("pending") {
+        eprintln!(
+            "'{}' still waits for approval at {} (fingerprint {}): nothing was kept.",
+            identity.name,
+            identity.server,
+            proto::fingerprint(key.public_key().as_ref())
+        );
+        return Ok(());
+    }
+    bail!("the server refused the inventory (HTTP {status}): {}", said(&answer));
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    match &cli.action {
+        Some(Action::Enroll { server, name, token_env, new_key }) => return enroll(cli, server, name.as_deref(), token_env, *new_key),
+        Some(Action::Fingerprint) => return fingerprint(cli),
+        None => {}
+    }
+    let config = cli.config.as_deref().ok_or_else(|| anyhow!("--config is required: it lists what to collect"))?;
+    let (components, release) = collect(config)?;
+    let body = inventory_body(&components, release.as_deref())?;
 
     if cli.dry_run {
         println!("{body}");
@@ -347,28 +663,29 @@ fn run(cli: &Cli) -> Result<()> {
         eprintln!("{} component(s) written to {}", components.len(), path.display());
         return Ok(());
     }
+    // The token of a source created by hand, when one is given; else the identity of the machine
+    let token = std::env::var(&cli.token_env).ok().filter(|token| !token.trim().is_empty());
+    let state = State { dir: &cli.state_dir };
+    let Some(token) = token else {
+        let identity = state
+            .identity()?
+            .ok_or_else(|| anyhow!("this machine is not enrolled (run `vulnizard-collector enroll`), and ${} holds no token of a source", cli.token_env))?;
+        return deliver_signed(cli, &state, &identity, body, components.len());
+    };
     let server = cli
         .server
         .as_deref()
         .ok_or_else(|| anyhow!("--server is required (or use --dry-run / --output)"))?;
     check_server_url(server)?;
-    let token = std::env::var(&cli.token_env)
-        .map_err(|_| anyhow!("the token of the inventory source is expected in ${}", cli.token_env))?;
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        // A redirect would send the inventory to another address
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .post(format!("{}/api/inventory", server.trim_end_matches('/')))
-        .bearer_auth(token.trim())
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .map_err(|e| anyhow!("cannot reach the server: {}", e.without_url()))?;
-    let status = response.status();
-    let answer = response.text().unwrap_or_default();
+    let (status, answer) = sent(
+        http_client(cli.ca_file.as_deref())?
+            .post(format!("{}/api/inventory", server.trim_end_matches('/')))
+            .bearer_auth(token.trim())
+            .header("Content-Type", "application/json")
+            .body(body),
+    )?;
     if !status.is_success() {
-        bail!("the server refused the inventory (HTTP {status}): {answer}");
+        bail!("the server refused the inventory (HTTP {status}): {}", said(&answer));
     }
     eprintln!("{} component(s) sent: {answer}", components.len());
     Ok(())
@@ -381,8 +698,9 @@ fn main() {
     }
 }
 
-/// The token of the source travels with the inventory: https only, except to
-/// this very machine (a local reverse proxy or a test instance).
+/// What is sent travels over https only, except to this very machine (a
+/// local reverse proxy or a test instance): a token would be read on the
+/// way, and an inventory tells what to attack.
 fn check_server_url(server: &str) -> Result<()> {
     let url = reqwest::Url::parse(server).map_err(|_| anyhow!("--server is not a valid URL"))?;
     let local = match url.host() {
@@ -394,7 +712,7 @@ fn check_server_url(server: &str) -> Result<()> {
     match url.scheme() {
         "https" => Ok(()),
         "http" if local => Ok(()),
-        "http" => bail!("--server must be https: the token of the source would travel in clear"),
+        "http" => bail!("the server must be reached over https: what is sent would travel in clear"),
         _ => bail!("--server must be an https URL"),
     }
 }
@@ -488,12 +806,14 @@ mod tests {
 
     #[test]
     fn dpkg_gives_source_packages_of_what_is_installed() {
-        let output = "openssh\t1:9.2p1-2+deb12u3\tii \n\
-                      openssh\t1:9.2p1-2+deb12u3\tii \n\
-                      glibc\t2.36-9+deb12u9\tii \n\
-                      nginx\t1.22.1-9\trc \n\
-                      broken line\n";
-        let components = parse_dpkg(output, "Debian:12");
+        let status = "Package: openssh-client\nStatus: install ok installed\nSource: openssh\nVersion: 1:9.2p1-2+deb12u3\nDescription: secure shell\n client\n\n\
+                      Package: openssh-server\nStatus: install ok installed\nSource: openssh\nVersion: 1:9.2p1-2+deb12u3\n\n\
+                      Package: libc6\nStatus: hold ok installed\nSource: glibc\nVersion: 2.36-9+deb12u9\n\n\
+                      Package: dmsetup\nStatus: install ok installed\nSource: lvm2 (2.03.16-2)\nVersion: 2:1.02.185-2\n\n\
+                      Package: bash\nStatus: install ok installed\nVersion: 5.2.15-2+b7\n\n\
+                      Package: nginx\nStatus: deinstall ok config-files\nVersion: 1.22.1-9\n\n\
+                      broken stanza\n";
+        let components = parse_dpkg_status(status, "Debian:12");
         let summary: Vec<(&str, Option<&str>, Option<&str>)> =
             components.iter().map(|c| (c.name.as_str(), c.version.as_deref(), c.ecosystem.as_deref())).collect();
         assert_eq!(
@@ -501,17 +821,60 @@ mod tests {
             [
                 // openssh-client and openssh-server are one source package
                 ("openssh", Some("1:9.2p1-2+deb12u3"), Some("Debian:12")),
+                // a package on hold is installed all the same
                 ("glibc", Some("2.36-9+deb12u9"), Some("Debian:12")),
+                // a binary numbered on its own is reported with the version of its source
+                ("lvm2", Some("2.03.16-2"), Some("Debian:12")),
+                // rebuilt without a change of source: the mark of the rebuild is not part of the source version
+                ("bash", Some("5.2.15-2"), Some("Debian:12")),
             ]
         );
         assert_eq!(debian_release("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nVERSION_ID=\"12\"\nID=debian\n").unwrap(), "Debian:12");
         assert!(debian_release("ID=debian\nVERSION_CODENAME=forky\n").is_err());
         assert!(debian_release("ID=ubuntu\nVERSION_ID=\"24.04\"\n").is_err());
         // The epoch and the Debian revision survive the final filtering
-        let config: Config = toml::from_str("[[collect]]\ntype = \"dpkg\"\n[filter]\nexclude = [\"glibc\"]").unwrap();
+        let config: Config = toml::from_str("[[collect]]\ntype = \"dpkg\"\n[filter]\ninclude = [\"openssh\"]").unwrap();
         let sent = finalize(&config, components, &[]);
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].version.as_deref(), sent[0].ecosystem.as_deref()), (Some("1:9.2p1-2+deb12u3"), Some("Debian:12")));
+    }
+
+    #[test]
+    fn the_machine_keeps_its_key_and_never_uses_a_counter_twice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = State { dir: &dir.path().join("state") };
+        assert!(state.key().unwrap().is_none() && state.identity().unwrap().is_none());
+        // The key is generated once, readable by its owner only, and is the same afterwards
+        let key = state.key_or_new().unwrap();
+        let again = state.key_or_new().unwrap();
+        assert_eq!(key.public_key().as_ref(), again.public_key().as_ref());
+        assert_eq!(std::fs::metadata(state.key_path()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(proto::fingerprint(key.public_key().as_ref()).starts_with("SHA256:"));
+        // What it signs is what the server verifies, and nothing else
+        let body = br#"{"components":[]}"#;
+        let signature = key.sign(&proto::delivery_message("m1", 1700000000, 7, body));
+        let verifies = |machine: &str, counter: u64, body: &[u8]| {
+            proto::verify(key.public_key().as_ref(), &proto::delivery_message(machine, 1700000000, counter, body), signature.as_ref())
+        };
+        assert!(verifies("m1", 7, body));
+        assert!(!verifies("m2", 7, body) && !verifies("m1", 8, body) && !verifies("m1", 7, b"{}"));
+        // Counters only grow, across runs
+        assert_eq!((state.next_counter().unwrap(), state.next_counter().unwrap()), (1, 2));
+        assert_eq!(State { dir: &dir.path().join("state") }.next_counter().unwrap(), 3);
+        std::fs::write(state.counter_path(), "not a number").unwrap();
+        assert!(state.next_counter().is_err());
+        // The identity survives being written and read
+        let identity = Identity { server: "https://vulnizard.example.org".into(), machine: "m1".into(), name: "web01".into() };
+        state.write(&state.identity_path(), serde_json::to_string(&identity).unwrap().as_bytes()).unwrap();
+        assert_eq!(state.identity().unwrap(), Some(identity));
+        // Names a machine may have
+        for name in ["web01", "db-1.example.org", "a_b"] {
+            assert!(proto::valid_name(name), "{name}");
+        }
+        for name in ["", "Web01", "web 01", "-web", "web/01", &"a".repeat(65)] {
+            assert!(!proto::valid_name(name), "{name}");
+        }
     }
 
     #[test]

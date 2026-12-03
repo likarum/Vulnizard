@@ -9,6 +9,7 @@ mod api;
 mod charts;
 mod deadlines;
 mod inventory;
+mod machines;
 mod invitations;
 mod mfa;
 mod notifications;
@@ -596,8 +597,13 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
         };
         // Nothing about the instance is read for who is not signed in
         let defects = match &account {
-            Some(_) => db.defects()?.len(),
+            Some(_) => db.defects_with(state.config.inventory.silent_days())?.len(),
             None => 0,
+        };
+        // Machines waiting in the organizations of the account (#161): everyone there sees that some wait
+        let (machines_waiting, machines_org) = match &account {
+            Some(a) if state.config.inventory.enabled => db.waiting_machines(a.id)?,
+            _ => (0, None),
         };
         Ok((
             account,
@@ -611,6 +617,8 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
                 path,
                 invitations,
                 defects,
+                machines_waiting,
+                machines_org,
             },
         ))
     });
@@ -912,6 +920,13 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/admin/password-sign-in", post(admin::password_sign_in))
         .route("/admin/roles", get(roles::admin).post(roles::admin_save))
         .route("/admin/roles/{id}/delete", post(roles::admin_delete))
+        .route("/orgs/{org}/machines", get(machines::page))
+        .route("/orgs/{org}/machines/tokens", post(machines::token_create))
+        .route("/orgs/{org}/machines/tokens/{id}/delete", post(machines::token_delete))
+        .route("/orgs/{org}/machines/{id}/approve", post(machines::approve))
+        .route("/orgs/{org}/machines/{id}/refuse", post(machines::refuse))
+        .route("/orgs/{org}/machines/{id}/revoke", post(machines::revoke))
+        .route("/admin/machines", get(machines::admin))
         .route("/orgs/{org}/roles", post(roles::org_save))
         .route("/orgs/{org}/roles/{id}/delete", post(roles::org_delete))
         .route("/static/app.css", get(pages::stylesheet))
@@ -929,6 +944,8 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
 
     let api = Routes::new()
         .route("/inventory", post(inventory::api_ingest))
+        .route("/machines/enroll", post(machines::api_enroll))
+        .route("/machines/inventory", post(machines::api_deliver))
         .route("/cve", get(api::cve_list))
         .route("/cve/{id}", get(api::cve_detail))
         .route("/vendors", get(api::vendors))
@@ -6353,7 +6370,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 139;
+    const CLASSIFIED_ROUTES: usize = 148;
     const CLASSIFIED_TOOLS: usize = 26;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
@@ -6451,8 +6468,9 @@ mod tests {
                     assert_eq!(reply.status, StatusCode::OK, "{route}: {}", reply.body);
                     continue;
                 }
-                // The inventory endpoint takes the token of a source, never the one of an account
-                let expected: &[StatusCode] = if route == "/api/inventory" && method == "POST" {
+                // The inventory endpoint takes the token of a source, and those of machines an enrollment
+                // token or a signature: never the token of an account
+                let expected: &[StatusCode] = if ["/api/inventory", "/api/machines/enroll", "/api/machines/inventory"].contains(&route.as_str()) && method == "POST" {
                     &[StatusCode::UNAUTHORIZED]
                 } else {
                     &[StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED]
@@ -6962,5 +6980,273 @@ mod tests {
         assert!(!app.get("/admin/notifications?tab=destinations&new=ntfy", Some(&admin)).await.body.contains("api.slack.com"));
         let project = app.get("/product/default/default?view=settings&new=slack", Some(&admin)).await;
         assert!(project.status == StatusCode::OK && project.body.contains("api.slack.com/apps?new_app=1"));
+    }
+
+    /// A machine as the collector is one: its key, and what it signs
+    struct TestMachine {
+        key: ring::signature::Ed25519KeyPair,
+    }
+
+    impl TestMachine {
+        fn new() -> Self {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            TestMachine { key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap() }
+        }
+
+        fn public_key(&self) -> String {
+            use ring::signature::KeyPair;
+            crate::machine_proto::encode(self.key.public_key().as_ref())
+        }
+
+        fn fingerprint(&self) -> String {
+            use ring::signature::KeyPair;
+            crate::machine_proto::fingerprint(self.key.public_key().as_ref())
+        }
+
+        async fn enroll(&self, app: &TestApp, token: &str, name: &str) -> Reply {
+            let timestamp = chrono::Utc::now().timestamp();
+            let signature = self.key.sign(&crate::machine_proto::enroll_message(name, &self.public_key(), timestamp));
+            let body = serde_json::json!({
+                "name": name, "public_key": self.public_key(), "timestamp": timestamp,
+                "signature": crate::machine_proto::encode(signature.as_ref()), "release": "Debian:12", "collector": "test",
+            });
+            let req = HttpRequest::post("/api/machines/enroll")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            app.send(req.body(Body::from(body.to_string())).unwrap()).await
+        }
+
+        /// Delivers `body`, signed as sent at `timestamp` with `counter`
+        async fn deliver(&self, app: &TestApp, machine: &str, timestamp: i64, counter: u64, body: &str) -> Reply {
+            let signature = self.key.sign(&crate::machine_proto::delivery_message(machine, timestamp, counter, body.as_bytes()));
+            self.deliver_with(app, machine, timestamp, counter, body, &crate::machine_proto::encode(signature.as_ref())).await
+        }
+
+        async fn deliver_with(&self, app: &TestApp, machine: &str, timestamp: i64, counter: u64, body: &str, signature: &str) -> Reply {
+            let req = HttpRequest::post("/api/machines/inventory")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(crate::machine_proto::HEADER_MACHINE, machine)
+                .header(crate::machine_proto::HEADER_TIMESTAMP, timestamp.to_string())
+                .header(crate::machine_proto::HEADER_COUNTER, counter.to_string())
+                .header(crate::machine_proto::HEADER_SIGNATURE, signature);
+            app.send(req.body(Body::from(body.to_string())).unwrap()).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_enrolls_waits_for_approval_and_delivers_signed() {
+        let app = app(with_inventory());
+        let admin = app.register("root").await;
+        let viewer = app.register("viewer").await;
+        let outsider = app.register("outsider").await;
+        app.post("/orgs", Some(&admin), "name=acme").await;
+        app.post("/projects", Some(&admin), "org=acme&name=infra").await;
+        app.post("/orgs/acme/members", Some(&admin), "username=viewer&role=viewer").await;
+        app.accept_invitations("viewer");
+        let db = Database::connect(&app.db_path).unwrap();
+        let project = db.find_project("acme", "infra").unwrap().unwrap();
+        let events = |kind: &str| db.list_security_events_of(None, Some(kind), 50).unwrap();
+
+        // A destination of the organization hears of a machine that waits
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook = format!("http://{}/hook", listener.local_addr().unwrap());
+        let sink = received.clone();
+        let receiver = Router::new().route(
+            "/hook",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                sink.lock().unwrap().push(body);
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+        app.post("/admin/notifications/delivery", Some(&admin), "allow_private=1").await;
+        let form = format!("owner=organization%3Aacme&kind=webhook&name=hook&url={}", percent_encoding::utf8_percent_encode(&hook, percent_encoding::NON_ALPHANUMERIC));
+        assert_eq!(app.post("/admin/notifications/destinations", Some(&admin), &form).await.status, StatusCode::SEE_OTHER);
+
+        // Managing machines is a permission of its own: a viewer has no page and no token
+        let page = "/orgs/acme/machines";
+        assert_eq!(app.get(page, Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&format!("{page}/tokens"), Some(&viewer), "hours=24").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.get(page, Some(&outsider)).await.status, StatusCode::NOT_FOUND);
+        assert!(app.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
+        assert!(!app.get("/orgs/acme", Some(&viewer)).await.body.contains("Manage the machines"));
+        assert_eq!(app.post(&format!("{page}/tokens"), Some(&admin), "hours=9999").await.status, StatusCode::BAD_REQUEST);
+        let created = app.post(&format!("{page}/tokens"), Some(&admin), "label=fleet&hours=24").await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
+        assert!(!app.get(page, Some(&admin)).await.body.contains(&token));
+
+        // ---- Enrollment: a token, a key the machine holds, a name of its own ----
+        let web01 = TestMachine::new();
+        assert_eq!(web01.enroll(&app, "not-a-token", "web01").await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(web01.enroll(&app, &token, "Not A Name").await.status, StatusCode::BAD_REQUEST);
+        // The token of an account or of an inventory source enrolls nothing
+        let api_page = app.post("/settings/tokens", Some(&admin), "name=api&password=a-long-password").await;
+        let api = api_page.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
+        assert_eq!(web01.enroll(&app, &api, "web01").await.status, StatusCode::UNAUTHORIZED);
+        assert!(db.list_all_machines().unwrap().is_empty());
+
+        let enrolled = web01.enroll(&app, &token, "web01").await;
+        assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
+        let answer: serde_json::Value = serde_json::from_str(&enrolled.body).unwrap();
+        assert_eq!((answer["state"].as_str(), answer["fingerprint"].as_str()), (Some("pending"), Some(web01.fingerprint().as_str())));
+        let machine = answer["machine"].as_str().unwrap().to_string();
+        // Asking again changes nothing and tells no one twice
+        let again: serde_json::Value = serde_json::from_str(&web01.enroll(&app, &token, "web01").await.body).unwrap();
+        assert_eq!(again["machine"].as_str(), Some(machine.as_str()));
+        let announced = received.lock().unwrap().clone();
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        assert_eq!((announced[0]["event"].as_str(), announced[0]["title"].as_str()), (Some("machine"), Some("acme: Machine waiting for approval: web01")));
+        assert!(announced[0]["message"].as_str().unwrap().contains(&web01.fingerprint()));
+        assert_eq!(events("machine_enrolled").len(), 1);
+
+        // Another key asking for the same name is refused, and it shows in the security log
+        let impostor = TestMachine::new();
+        let refused = impostor.enroll(&app, &token, "web01").await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        let conflict = events("machine_name_conflict");
+        assert!(conflict.len() == 1 && conflict[0].level() == crate::db::Level::Warning && conflict[0].detail.as_deref().unwrap().contains(&impostor.fingerprint()));
+        // The same key under another name is refused too
+        assert_eq!(web01.enroll(&app, &token, "web02").await.status, StatusCode::CONFLICT);
+        assert_eq!(db.list_all_machines().unwrap().len(), 1);
+
+        // ---- Waiting: everyone of the organization sees the mark, who may approve is led to the page ----
+        let mark = "1 machine is waiting for approval";
+        let owner_page = app.get("/orgs", Some(&admin)).await.body;
+        assert!(owner_page.contains(&format!("<a class=\"waiting\" href=\"/orgs/acme/machines#waiting\" title=\"{mark}: approve or refuse\"")), "{owner_page}");
+        let viewer_page = app.get("/orgs", Some(&viewer)).await.body;
+        assert!(viewer_page.contains(&format!("<span class=\"waiting\" role=\"img\" title=\"{mark}.")) && !viewer_page.contains("/orgs/acme/machines"));
+        assert!(!app.get("/orgs", Some(&outsider)).await.body.contains("class=\"waiting\""));
+        let listed = app.get(page, Some(&admin)).await.body;
+        assert!(listed.contains("Waiting for approval (1)") && listed.contains(&web01.fingerprint()) && listed.contains("Debian:12"));
+
+        // Nothing a waiting machine sends is kept, and it is told why
+        let now = chrono::Utc::now().timestamp();
+        let inventory = serde_json::json!({ "collector": "0.4.0", "release": "Debian:12", "components": [
+            { "name": "openssh", "version": "1:9.2p1-2+deb12u3", "ecosystem": "Debian:12" },
+            { "name": "nginx", "version": "1.22.1-9", "ecosystem": "Debian:12" },
+        ]})
+        .to_string();
+        let waiting = web01.deliver(&app, &machine, now, 1, &inventory).await;
+        assert_eq!(waiting.status, StatusCode::FORBIDDEN, "{}", waiting.body);
+        assert!(waiting.body.contains("\"state\":\"pending\""));
+        assert!(db.list_inventory_sources(project).unwrap().is_empty());
+
+        // ---- Approval: into a project of the organization, by who may manage machines ----
+        let id = db.list_all_machines().unwrap()[0].id;
+        let approve = format!("{page}/{id}/approve");
+        assert_eq!(app.post(&approve, Some(&viewer), &format!("project_id={}", project)).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&approve, Some(&admin), "project_id=999999").await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&approve, Some(&admin), &format!("project_id={}&group=web&auto_monitor=1", project)).await.status, StatusCode::SEE_OTHER);
+        let sources = db.list_inventory_sources(project).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!((sources[0].name.as_str(), sources[0].group.as_str(), sources[0].auto_monitor), ("web01", "web", true));
+        assert!(!app.get("/orgs", Some(&admin)).await.body.contains("class=\"waiting\""));
+        assert_eq!(events("machine_approved").len(), 1);
+
+        // ---- Deliveries: signed, on time, each counter once ----
+        let delivered = web01.deliver(&app, &machine, now, 2, &inventory).await;
+        assert_eq!(delivered.status, StatusCode::OK, "{}", delivered.body);
+        let outcome: serde_json::Value = serde_json::from_str(&delivered.body).unwrap();
+        assert_eq!(outcome["received"].as_i64(), Some(2));
+        let approved = &db.list_all_machines().unwrap()[0];
+        assert_eq!((approved.state.as_str(), approved.project.as_deref(), approved.collector_version.as_deref()), ("approved", Some("infra"), Some("0.4.0")));
+        assert!(approved.last_seen_at.is_some());
+        assert!(app.get(page, Some(&admin)).await.body.contains("0.4.0"));
+        // The same delivery again, or an older counter: refused and logged
+        assert_eq!(web01.deliver(&app, &machine, now, 2, &inventory).await.status, StatusCode::CONFLICT);
+        assert_eq!(web01.deliver(&app, &machine, now, 1, &inventory).await.status, StatusCode::CONFLICT);
+        assert_eq!(events("machine_replay_refused").len(), 2);
+        // Another key, a body changed on the way, a signature of another counter: refused alike
+        let before = db.list_candidates(project).unwrap().len();
+        assert_eq!(impostor.deliver(&app, &machine, now, 3, &inventory).await.status, StatusCode::UNAUTHORIZED);
+        let signature = crate::machine_proto::encode(web01.key.sign(&crate::machine_proto::delivery_message(&machine, now, 3, inventory.as_bytes())).as_ref());
+        let changed = inventory.replace("nginx", "nginz");
+        assert_eq!(web01.deliver_with(&app, &machine, now, 3, &changed, &signature).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(web01.deliver_with(&app, &machine, now, 4, &inventory, &signature).await.status, StatusCode::UNAUTHORIZED);
+        // Signed long ago: refused even with a counter never used
+        assert_eq!(web01.deliver(&app, &machine, now - 3600, 3, &inventory).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(events("machine_signature_refused").len(), 4);
+        // A machine nobody knows learns nothing
+        let unknown = web01.deliver(&app, "0123456789abcdef0123456789abcdef", now, 3, &inventory).await;
+        assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+        assert!(!unknown.body.contains("pending") && !unknown.body.contains("revoked"));
+        assert_eq!(db.list_candidates(project).unwrap().len(), before);
+        // None of these used counter 3
+        assert_eq!(web01.deliver(&app, &machine, now, 3, &inventory).await.status, StatusCode::OK);
+
+        // ---- The source deleted in the project: the machine waits again ----
+        let source = db.list_inventory_sources(project).unwrap()[0].id;
+        assert_eq!(app.post(&format!("/orgs/acme/projects/infra/inventory/sources/{source}/delete"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        assert!(web01.deliver(&app, &machine, now, 4, &inventory).await.body.contains("\"state\":\"pending\""));
+        assert!(app.get("/orgs", Some(&admin)).await.body.contains("class=\"waiting\""));
+        assert_eq!(app.post(&approve, Some(&admin), &format!("project_id={}", project)).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(web01.deliver(&app, &machine, now, 5, &inventory).await.status, StatusCode::OK);
+
+        // ---- Revocation: the key is refused for good, the name is free for a new key ----
+        assert_eq!(app.post(&format!("{page}/{id}/revoke"), Some(&viewer), "").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.post(&format!("{page}/{id}/revoke"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        let revoked = web01.deliver(&app, &machine, now, 6, &inventory).await;
+        assert_eq!(revoked.status, StatusCode::FORBIDDEN);
+        assert!(revoked.body.contains("\"state\":\"revoked\""));
+        assert_eq!(web01.enroll(&app, &token, "web01").await.status, StatusCode::CONFLICT);
+        let reinstalled = TestMachine::new();
+        assert_eq!(reinstalled.enroll(&app, &token, "web01").await.status, StatusCode::OK);
+        // A machine refused before approval leaves nothing
+        let waiting_id = db.list_all_machines().unwrap().iter().find(|m| m.state == "pending").unwrap().id;
+        assert_eq!(app.post(&format!("{page}/{waiting_id}/refuse"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.list_all_machines().unwrap().len(), 1);
+        assert_eq!(reinstalled.enroll(&app, &token, "web01").await.status, StatusCode::OK);
+
+        // ---- The token removed: nobody enrolls with it; the overview of the instance lists the machines ----
+        let token_id: i64 = db.conn().query_row("SELECT id FROM enrollment_tokens", [], |r| r.get(0)).unwrap();
+        assert_eq!(app.post(&format!("{page}/tokens/{token_id}/delete"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(TestMachine::new().enroll(&app, &token, "db01").await.status, StatusCode::UNAUTHORIZED);
+        let overview = app.get("/admin/machines", Some(&admin)).await.body;
+        assert!(overview.contains("web01") && overview.contains("revoked") && overview.contains("waiting"));
+        assert_eq!(app.get("/admin/machines", Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        assert!(app.get("/admin/security?event=machine_revoked", Some(&admin)).await.body.contains("<td>Machine revoked — <span class=\"muted\">acme: "));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn machines_are_closed_with_the_inventory_and_a_silent_one_is_a_defect() {
+        // Closed: no page, no endpoint, no mark
+        let closed = app(open_registration());
+        let admin = closed.register("root").await;
+        closed.post("/orgs", Some(&admin), "name=acme").await;
+        assert_eq!(closed.get("/orgs/acme/machines", Some(&admin)).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(closed.post("/orgs/acme/machines/tokens", Some(&admin), "hours=24").await.status, StatusCode::NOT_FOUND);
+        assert_eq!(TestMachine::new().enroll(&closed, "x", "web01").await.status, StatusCode::NOT_FOUND);
+        assert!(closed.get("/admin/machines", Some(&admin)).await.body.contains("not enabled on this instance"));
+        assert!(!closed.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
+
+        // Open: an approved machine that stops delivering becomes a defect of the instance
+        let app = app(with_inventory());
+        let admin = app.register("root").await;
+        app.post("/orgs", Some(&admin), "name=acme").await;
+        app.post("/projects", Some(&admin), "org=acme&name=infra").await;
+        let db = Database::connect(&app.db_path).unwrap();
+        let project = db.find_project("acme", "infra").unwrap().unwrap();
+        let created = app.post("/orgs/acme/machines/tokens", Some(&admin), "hours=1").await;
+        let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
+        let web01 = TestMachine::new();
+        assert_eq!(web01.enroll(&app, &token, "web01").await.status, StatusCode::OK);
+        let id = db.list_all_machines().unwrap()[0].id;
+        app.post(&format!("/orgs/acme/machines/{id}/approve"), Some(&admin), &format!("project_id={}", project)).await;
+        let silent = |db: &Database| db.defects_with(Some(7)).unwrap().into_iter().filter(|d| d.key.starts_with("machine:")).count();
+        assert_eq!(silent(&db), 0);
+        db.conn().execute("UPDATE machines SET decided_at = datetime('now', '-8 days')", []).unwrap();
+        assert_eq!(silent(&db), 1);
+        assert!(db.defects_with(Some(7)).unwrap().iter().any(|d| d.what.contains("'web01' of acme")));
+        // Not while the inventory is closed, and not in an archived project
+        assert!(db.defects_with(None).unwrap().iter().all(|d| !d.key.starts_with("machine:")));
+        db.set_project_archived(project, true).unwrap();
+        assert_eq!(silent(&db), 0);
+        db.set_project_archived(project, false).unwrap();
+        // A delivery ends it
+        db.conn().execute("UPDATE machines SET last_seen_at = datetime('now')", []).unwrap();
+        assert_eq!(silent(&db), 0);
     }
 }

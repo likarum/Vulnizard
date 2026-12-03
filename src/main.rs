@@ -7,6 +7,7 @@ mod db;
 mod deadlines;
 mod extraction;
 mod inventory;
+mod machine_proto;
 mod mfa;
 mod secrets;
 mod trail;

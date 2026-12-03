@@ -339,6 +339,32 @@ pub fn project_event(
     Ok(())
 }
 
+/// Sends an event of an organization that is about none of its projects (a
+/// machine waiting for approval) through its destinations and those of the
+/// instance that send this kind of event.
+pub fn org_event(config: &Config, db: &Database, org_id: i64, kind: &str, title: &str, body: &str) -> Result<()> {
+    let org: String = db.conn().query_row("SELECT name FROM organizations WHERE id = ?1", [org_id], |r| r.get(0))?;
+    let title = format!("{org}: {title}");
+    for destination in db.destinations_of_org(org_id)? {
+        let n = destination.notification();
+        if !n.enabled || !n.events.iter().any(|e| e == kind) {
+            continue;
+        }
+        let sent = deliver(n.id, || match n.kind.as_str() {
+            "webhook" => url_of(&n).and_then(|url| post_json(config, url, &json!({ "event": kind, "organization": org, "title": title, "message": body }))),
+            // The body carries a name reported by a machine
+            "slack" => url_of(&n).and_then(|url| post_json(config, url, &json!({ "text": slack_plain(&format!("{title}\n{body}")) }))),
+            "ntfy" => url_of(&n).and_then(|url| post_ntfy(config, url, &title, body, 0.0, None)),
+            "email" => send_email(config, &n, &format!("[Vulnizard] {title}"), body),
+            other => Err(anyhow!("unknown notification type: {other}")),
+        });
+        if let Err(e) = sent {
+            tracing::warn!("notification to '{}' failed: {e:#}", n.name);
+        }
+    }
+    Ok(())
+}
+
 /// Sends an instance event (sync finished…) to a destination
 pub fn send_system(config: &Config, destination: &crate::db::Destination, title: &str, body: &str) -> Result<()> {
     let n = destination.notification();

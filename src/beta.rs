@@ -38,7 +38,13 @@ pub const INACTIVITY: Feature = Feature {
     untested: "never watched on an instance over months",
 };
 
-pub const ALL: &[&Feature] = &[&SSO, &PASSWORD_RESET, &INACTIVITY];
+pub const MACHINES: Feature = Feature {
+    key: "machines",
+    name: "Machines that enroll and deliver their own inventory",
+    untested: "never run on a fleet of real machines",
+};
+
+pub const ALL: &[&Feature] = &[&SSO, &PASSWORD_RESET, &INACTIVITY, &MACHINES];
 
 impl Feature {
     /// A new issue on the public repository, filled with what the software

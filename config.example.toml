@@ -19,6 +19,8 @@ sources = ["nvd", "cisa_kev", "epss", "vulnrichment", "distros"]
 # Preview, not part of the first release: inventory sources (collector, Git file),
 # groups and distribution advisories. Closed and shown greyed out unless enabled.
 # enabled = false
+# Days without a delivery before an approved machine counts as a defect of the instance (0: never)
+# machine_silent_days = 7
 
 [nvd]
 # NVD API key (optional but recommended)

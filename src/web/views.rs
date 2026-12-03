@@ -89,6 +89,10 @@ pub struct PageContext {
     /// Defects of the instance right now (`Database::defects`): how many,
     /// which is all the header says
     pub defects: usize,
+    /// Machines waiting for approval in the organizations of the account
+    pub machines_waiting: usize,
+    /// One of those organizations where the account may approve them: where the mark leads
+    pub machines_org: Option<String>,
 }
 
 impl PageContext {
@@ -310,6 +314,7 @@ pub fn icon(name: &str) -> Markup {
         ],
         // Decisions on a vulnerability
         "check" => &["M20 6L9 17l-5-5"],
+        "machine" => &["M2 3h20v7H2z", "M2 14h20v7H2z", "M6 6.5h.01", "M6 17.5h.01"],
         "shield" => &["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"],
         "ban" => &["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M4.93 4.93l14.14 14.14"],
         "undo" => &["M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13-9.36L1 10"],
@@ -337,6 +342,21 @@ fn defect_mark(count: usize, admin: bool) -> Markup {
         } @else {
             @let name = "Something is failing on this instance. Its administrators can see what.";
             span.defect role="img" title=(name) aria-label=(name) { (icon("report")) }
+        }
+    }
+}
+
+/// The mark of the header when machines wait for approval (#161): everyone of
+/// the organization sees that some wait; who may approve them is led to them
+fn machines_mark(count: usize, org: Option<&str>) -> Markup {
+    let waits = format!("{count} machine{} waiting for approval", if count == 1 { " is" } else { "s are" });
+    html! {
+        @if let Some(org) = org {
+            @let name = format!("{waits}: approve or refuse");
+            a.waiting href={ "/orgs/" (enc(org)) "/machines#waiting" } title=(name) aria-label=(name) { (icon("machine")) (count) }
+        } @else {
+            @let name = format!("{waits}. Who manages the machines of the organization can approve.");
+            span.waiting role="img" title=(name) aria-label=(name) { (icon("machine")) (count) }
         }
     }
 }
@@ -419,6 +439,7 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                         // Everyone signed in sees that something is failing; what it is, only administrators (#157)
                         @if let Some(u) = user {
                             @if ctx.defects > 0 { (defect_mark(ctx.defects, u.is_admin)) }
+                            @if ctx.machines_waiting > 0 { (machines_mark(ctx.machines_waiting, ctx.machines_org.as_deref())) }
                         }
                         div.user {
                             (mode_toggle())

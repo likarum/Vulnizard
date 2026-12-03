@@ -22,6 +22,7 @@ mod invitations;
 mod keys;
 mod lifecycle;
 mod limits;
+mod machines;
 mod mfa;
 mod osv;
 mod overdue;
@@ -45,6 +46,7 @@ pub use inventory::*;
 pub use invitations::*;
 pub use lifecycle::*;
 pub use limits::*;
+pub use machines::*;
 pub use mfa::*;
 pub use osv::*;
 pub use overdue::*;
@@ -273,7 +275,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 44;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -886,6 +888,12 @@ impl Database {
             self.migrate_archived_projects()?;
         }
 
+        if schema_version < 44 {
+            tracing::info!("Upgrading database schema to v44 (machines that deliver their inventory, permission to manage them)");
+            let _step = UpgradeStep::begin(self, 44);
+            self.migrate_machines()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -1049,6 +1057,7 @@ impl Database {
         self.migrate_append_only_audit()?;
         self.migrate_bound_secrets()?;
         self.migrate_archived_projects()?;
+        self.migrate_machines()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

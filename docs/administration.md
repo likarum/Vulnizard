@@ -39,7 +39,7 @@ configuration file and apply without restart.
   project — with the same four built-in roles, and those you compose (below). What an account
   holds through several roles adds up:
 
-  | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory | Manage members, delete |
+  | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory | Manage members, delete, manage machines |
   |---|---|---|---|---|---|
   | owner | ✓ | ✓ | ✓ | ✓ | ✓ |
   | editor | ✓ | ✓ | ✓ | ✓ | |
@@ -58,7 +58,7 @@ configuration file and apply without restart.
 
   **Composed roles.** A role is a set of permissions: the figures (every role has them), read,
   decide on CVEs, manage projects and applications, delete a project, manage members, delete the
-  organization. Besides the four built-in sets, an administrator composes roles for the whole
+  organization, manage machines (the inventory preview). Besides the four built-in sets, an administrator composes roles for the whole
   instance in *Admin → Roles*, and whoever manages the members of an organization composes roles
   for that organization and its projects on its page — a role that decides without managing, one
   that manages members and nothing else, and so on. A composed role is given wherever a built-in

@@ -1381,6 +1381,8 @@ pub async fn org_detail(State(st): St, User(user): User, Path(org): Path<String>
                     }
                 }
 
+                (super::machines::org_section(&db, &st, &org)?)
+
                 (super::deadlines::org_section(&db, &org)?)
 
                 h2 { "Members" }

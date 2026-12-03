@@ -271,6 +271,15 @@ table.list tr.archived td { color: var(--muted); }
 header.top .defect { display: inline-flex; align-items: center; color: var(--danger); padding: 2px; border-radius: 6px; }
 header.top a.defect:hover { background: var(--bg); }
 .card.defects { border-color: var(--danger); }
+/* Machines wait for approval: the mark beside the name */
+header.top .waiting { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); font-size: 13px; font-weight: 600; padding: 2px 4px; border-radius: 6px; text-decoration: none; }
+header.top a.waiting:hover { background: var(--bg); }
+code.fingerprint { font-size: 12px; overflow-wrap: anywhere; }
+.card.machine h3 { margin: 0 0 6px; }
+.card.machine p { margin: 4px 0; }
+.card.machine code.fingerprint { font-size: 14px; }
+.card.machine .row { align-items: center; margin-top: 10px; }
+.card.machine .row form { margin: 0; }
 .card.defects ul { margin: 8px 0; padding-left: 20px; }
 form.kinds { align-items: center; gap: 8px; margin-bottom: 12px; }
 form.kinds select { width: auto; max-width: 100%; }

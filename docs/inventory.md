@@ -8,6 +8,8 @@ Instead of typing versions by hand, a project can have **inventory sources** (*A
 
 - **Pushed by a collector** — the source has a token that can do one thing: deliver the inventory of
   that source (`POST /api/inventory`). Vulnizard reads nothing on your infrastructure.
+- **A machine that enrolled** *(beta)* — the machine has a key of its own and signs what it delivers;
+  someone approves it into the project. See [Machines](#machines) below.
 - **A file in a Git repository** — Vulnizard downloads **one file** over HTTPS at each sync (Forgejo,
   Gitea, GitHub, GitLab, or a direct URL), with an optional read-only token. It never clones the
   repository, reads nothing else and never writes.
@@ -70,11 +72,73 @@ sshd = "openssh"
 openssh = "openbsd"
 ```
 
+The `dpkg` collector reads `/var/lib/dpkg/status`, which anyone may read: it runs no program and
+needs no privilege. It reports the *source* package and its version, as advisories are published —
+also for a binary package that has its own numbering. `listening` runs `ss` and only sees the
+programs of other users with privileges the packaged service does not have: leave it out there, the
+well-known services are recognised by their name on the server.
+
 ```bash
 vulnizard-collector --config collector.toml --dry-run            # show what would be sent
 vulnizard-collector --config collector.toml --output inv.json    # write the file of a Git source
 VULNIZARD_TOKEN=… vulnizard-collector --config collector.toml --server https://vulnizard.example.org
 ```
+
+## Machines
+
+*(beta — tried on a test instance, never on a fleet)*
+
+A machine that runs the collector can have an identity of its own instead of sharing the token of
+a source. What it is built to guarantee:
+
+- **It only ever sends.** The collector opens no port, and nothing the server answers is acted on:
+  no command, no configuration, no update comes back. A compromised server cannot make a machine
+  do anything.
+- **It knows only what it must.** The name of the machine, its release, and the source packages
+  with their version. `--dry-run` prints exactly what would leave.
+- **No privilege.** The packaged service (`packaging/`) runs as a user of its own with no
+  capability, a read-only system, no home, no device.
+- **A key that never leaves.** `enroll` generates an Ed25519 key on the machine. The server holds
+  the public half only: a copy of its database lets nobody deliver as a machine.
+- **Nobody takes the place of a machine.** Each delivery is signed with the identifier of the
+  machine, the time, a counter that only grows and the hash of the body. A changed body, a wrong
+  key, a time too far from now or a counter already used is refused and written in the security
+  log. A name already held by another key in the organization is refused.
+- **Nothing appears by itself.** A machine waits until someone approves it into a project; nothing
+  it sends is kept before that.
+
+**1. An enrollment token** — in the organization, *Machines → Create an enrollment token* (needs
+the permission *manage machines*, which the owner role holds). It expires (an hour to thirty days),
+can be removed, and gives nothing but the right to ask: it reads nothing and delivers nothing.
+
+**2. On the machine**
+
+```bash
+VULNIZARD_ENROLLMENT_TOKEN=… vulnizard-collector enroll --server https://vulnizard.example.org
+vulnizard-collector fingerprint       # prints the fingerprint again
+```
+
+The key and the identity are kept in `/var/lib/vulnizard-collector` (`--state-dir`), readable by
+the user of the collector only. The token is not kept. `--name` gives another name than the host
+name; `--ca-file` trusts the certificate authority of an internal PKI. The server must be reached
+over HTTPS.
+
+**3. Approval** — the machine shows in *Machines* of the organization, and a mark beside
+"Vulnizard" tells every member that a machine waits. Destinations that send the event *Machine
+waiting for approval* are told. Compare the fingerprint with the one the machine printed, then
+choose the project, the group (machines of a group are triaged together) and whether everything
+it reports is monitored. This creates the inventory source of the machine in the project.
+
+**4. Deliveries** — the timer runs `vulnizard-collector --config …` four times a day. Until the
+machine is approved, the collector says so and nothing is kept.
+
+**Revoking** a machine refuses its deliveries and its key for good; what it reported stays in the
+project until its inventory source is deleted there. A machine that was reinstalled, or whose key
+may have been copied, is revoked, then enrolls again with `enroll --new-key`. Deleting the
+inventory source of a machine in its project sends the machine back to waiting.
+
+A machine that delivered nothing for `[inventory] machine_silent_days` days (7 by default) is a
+defect of the instance, shown beside the name like the others.
 
 ---
 [← Back to the README](../README.md)

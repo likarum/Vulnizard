@@ -43,6 +43,7 @@ pub(super) fn admin_tabs(active: &str) -> maud::Markup {
         ("/admin/mcp", "MCP", active == "mcp"),
         ("/admin/users", "Users", active == "users"),
         ("/admin/roles", "Roles", active == "roles"),
+        ("/admin/machines", "Machines", active == "machines"),
         ("/admin/sso", "Single sign-on", active == "sso"),
         ("/admin/security", "Security log", active == "security"),
     ])
@@ -80,7 +81,7 @@ pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
                 h1 { "Administration" }
                 (admin_tabs("status"))
                 // What the warning of the header is about (#157)
-                @let defects = db.defects()?;
+                @let defects = db.defects_with(st.config.inventory.silent_days())?;
                 section #defects {
                     @if defects.is_empty() {
                         p.muted { span.dot {} " Nothing is failing: synchronization, sources and notification destinations answer." }

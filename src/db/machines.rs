@@ -1,0 +1,603 @@
+//! Machines that deliver their own inventory (#160, schema v44).
+//!
+//! A machine running the collector has an identity of its own: an Ed25519
+//! key it generated, whose public half is all the server holds. It enrolls
+//! with an **enrollment token** of an organization, which only gives the
+//! right to wait: the machine is *pending* until someone who may manage
+//! machines compares its fingerprint and assigns it to a project, which
+//! creates the inventory source it feeds. Nothing a machine sends is kept
+//! before that, and a machine never appears in a project by itself.
+//!
+//! A name belongs to one key in an organization: another key asking for it
+//! is refused. A revoked machine keeps its line, so its key stays refused.
+//!
+//! The same schema step widens the sets of permissions to an eighth one,
+//! `Permission::ManageMachines`.
+
+use anyhow::{anyhow, bail, Result};
+use rusqlite::{params, OptionalExtension};
+
+use super::{Actor, Database};
+use crate::machine_proto as proto;
+
+const MACHINES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS machines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- what the machine names itself with at each delivery: given at enrollment, never reused
+    uid TEXT NOT NULL UNIQUE,
+    organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    -- raw Ed25519 public key, base64
+    public_key TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'approved', 'revoked')),
+    release TEXT,
+    collector_version TEXT,
+    enrolled_from TEXT,
+    enrolled_with INTEGER REFERENCES enrollment_tokens(id) ON DELETE SET NULL,
+    -- highest counter of an accepted delivery: a delivery must be above it
+    counter INTEGER NOT NULL DEFAULT 0,
+    -- the inventory source it feeds once approved; gone with it, the machine waits again
+    source_id INTEGER REFERENCES inventory_sources(id) ON DELETE SET NULL,
+    enrolled_at TEXT NOT NULL DEFAULT (datetime('now')),
+    decided_at TEXT,
+    decided_by TEXT,
+    last_seen_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_machines_name ON machines(organization_id, name) WHERE state != 'revoked';
+CREATE INDEX IF NOT EXISTS idx_machines_source ON machines(source_id);
+"#;
+
+/// Machines an organization may have waiting at once: beyond it, enrollment
+/// waits until some are approved or refused
+pub const MAX_PENDING_MACHINES: i64 = 200;
+
+/// How long an enrollment token may live
+pub const ENROLLMENT_TOKEN_HOURS: std::ops::RangeInclusive<i64> = 1..=24 * 30;
+
+#[derive(Debug, Clone)]
+pub struct EnrollmentToken {
+    pub id: i64,
+    pub label: String,
+    pub created_by: String,
+    pub expires_at: String,
+    pub expired: bool,
+    /// Machines that enrolled with it
+    pub enrolled: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Machine {
+    pub id: i64,
+    pub org: String,
+    pub name: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    /// pending | approved | revoked. An approved machine whose inventory
+    /// source was deleted is pending again.
+    pub state: String,
+    pub release: Option<String>,
+    pub collector_version: Option<String>,
+    pub enrolled_from: Option<String>,
+    pub enrolled_at: String,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub source_id: Option<i64>,
+    /// Project it delivers to, once approved
+    pub project: Option<String>,
+}
+
+/// What a machine says of itself when it enrolls
+#[derive(Debug, Clone)]
+pub struct EnrollmentRequest<'a> {
+    pub name: &'a str,
+    /// Raw Ed25519 public key
+    pub public_key: &'a [u8],
+    pub release: Option<&'a str>,
+    pub collector_version: Option<&'a str>,
+    /// Address the request came from
+    pub from: Option<&'a str>,
+}
+
+/// Why an enrollment is refused
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollRefusal {
+    /// Unknown, expired or revoked enrollment token
+    Token,
+    /// Not a machine name, or not a key
+    Invalid,
+    /// The name is held by another key in this organization
+    NameTaken,
+    /// The key is known under another name or organization, or was revoked
+    KeyKnown,
+    /// Too many machines are waiting in this organization
+    TooMany,
+}
+
+impl EnrollRefusal {
+    pub fn message(&self) -> &'static str {
+        match self {
+            EnrollRefusal::Token => "unknown or expired enrollment token",
+            EnrollRefusal::Invalid => "invalid machine name or key",
+            EnrollRefusal::NameTaken => "a machine with this name is already enrolled in this organization",
+            EnrollRefusal::KeyKnown => "this key is already known under another name, or was revoked",
+            EnrollRefusal::TooMany => "too many machines are waiting for approval in this organization",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Enrolled {
+    pub uid: String,
+    pub state: String,
+    pub fingerprint: String,
+    pub org_id: i64,
+    pub org: String,
+    /// False when this key had already enrolled under this name: nothing changed
+    pub new: bool,
+}
+
+/// Columns of a machine, its state as it is in effect
+const MACHINE_SELECT: &str = "
+    SELECT m.id, m.uid, m.organization_id, o.name, m.name, m.public_key, m.fingerprint,
+           CASE WHEN m.state = 'approved' AND m.source_id IS NULL THEN 'pending' ELSE m.state END,
+           m.release, m.collector_version, m.enrolled_from, m.enrolled_at, m.decided_at, m.decided_by, m.last_seen_at,
+           m.source_id, p.name, p.id
+    FROM machines m
+    JOIN organizations o ON o.id = m.organization_id
+    LEFT JOIN inventory_sources s ON s.id = m.source_id
+    LEFT JOIN projects p ON p.id = s.project_id";
+
+/// SQL: the machine `m` waits for someone to assign it
+const WAITING: &str = "(m.state = 'pending' OR (m.state = 'approved' AND m.source_id IS NULL))";
+
+fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
+    Ok(Machine {
+        id: r.get(0)?,
+        org: r.get(3)?,
+        name: r.get(4)?,
+        public_key: r.get(5)?,
+        fingerprint: r.get(6)?,
+        state: r.get(7)?,
+        release: r.get(8)?,
+        collector_version: r.get(9)?,
+        enrolled_from: r.get(10)?,
+        enrolled_at: r.get(11)?,
+        decided_at: r.get(12)?,
+        decided_by: r.get(13)?,
+        last_seen_at: r.get(14)?,
+        source_id: r.get(15)?,
+        project: r.get(16)?,
+    })
+}
+
+/// What a machine reports about itself, kept short and printable
+fn reported(value: Option<&str>, max: usize) -> Option<String> {
+    let cleaned: String = value?.chars().filter(|c| !c.is_control()).take(max).collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+impl Database {
+    /// v44: machines and enrollment tokens; the sets of permissions hold an
+    /// eighth one (managing machines), which the owner role has.
+    pub(super) fn migrate_machines(&self) -> Result<()> {
+        // Rebuilding a table must not cascade to the rows that reference it
+        self.conn().execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
+        let result = (|| -> Result<()> {
+            let tx = self.write_tx()?;
+            tx.execute_batch(
+                "DROP VIEW IF EXISTS project_access; DROP VIEW IF EXISTS org_access;
+                 DROP VIEW IF EXISTS project_summary_access; DROP VIEW IF EXISTS org_summary_access;",
+            )?;
+            super::executive::rebuild_table(&tx, "custom_roles", |sql| sql.replace("BETWEEN 1 AND 127", "BETWEEN 1 AND 255"))?;
+            let widened: bool = tx.query_row(
+                "SELECT instr(sql, 'BETWEEN 1 AND 255') > 0 FROM sqlite_master WHERE type = 'table' AND name = 'custom_roles'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !widened {
+                bail!("schema v44: the permissions of custom_roles are not where they were expected");
+            }
+            tx.execute_batch(MACHINES_SCHEMA)?;
+            tx.execute_batch(&super::custom_roles::access_views(true))?;
+            let broken: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if broken > 0 {
+                bail!("schema v44: {broken} broken references after rebuilding the roles");
+            }
+            tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '44')", [])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        self.conn().execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")?;
+        result
+    }
+
+    // ---------- enrollment tokens ----------
+
+    /// Creates an enrollment token of the organization, valid for `hours`.
+    /// Returns the token, shown once: only its hash is stored.
+    pub fn create_enrollment_token(&self, org_id: i64, label: &str, hours: i64, actor: &Actor) -> Result<String> {
+        if !ENROLLMENT_TOKEN_HOURS.contains(&hours) {
+            bail!("An enrollment token lives between one hour and thirty days");
+        }
+        let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
+        let (token, hash) = crate::auth::new_token();
+        self.conn().execute(
+            "INSERT INTO enrollment_tokens (organization_id, token_hash, label, created_by, expires_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now', ?5))",
+            params![org_id, hash, label.trim(), actor.name, format!("+{hours} hours")],
+        )?;
+        let org = self.org_name(org_id)?;
+        self.log_security_event(actor, None, "enrollment_token", Some(&format!("created in {org}, valid {hours} h: {}", label.trim())))?;
+        Ok(token)
+    }
+
+    pub fn list_enrollment_tokens(&self, org_id: i64) -> Result<Vec<EnrollmentToken>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT t.id, t.label, t.created_by, t.expires_at, t.expires_at <= datetime('now'),
+                    (SELECT COUNT(*) FROM machines m WHERE m.enrolled_with = t.id)
+             FROM enrollment_tokens t WHERE t.organization_id = ?1 ORDER BY t.id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![org_id], |r| {
+                Ok(EnrollmentToken {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    created_by: r.get(2)?,
+                    expires_at: r.get(3)?,
+                    expired: r.get(4)?,
+                    enrolled: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes an enrollment token: no machine enrolls with it any more.
+    /// Those that did stay as they are.
+    pub fn revoke_enrollment_token(&self, org_id: i64, id: i64, actor: &Actor) -> Result<bool> {
+        let removed = self.conn().execute("DELETE FROM enrollment_tokens WHERE id = ?1 AND organization_id = ?2", params![id, org_id])?;
+        if removed > 0 {
+            let org = self.org_name(org_id)?;
+            self.log_security_event(actor, None, "enrollment_token", Some(&format!("removed in {org}")))?;
+        }
+        Ok(removed > 0)
+    }
+
+    fn org_name(&self, org_id: i64) -> Result<String> {
+        Ok(self.conn().query_row("SELECT name FROM organizations WHERE id = ?1", params![org_id], |r| r.get(0)).optional()?.unwrap_or_default())
+    }
+
+    // ---------- enrollment ----------
+
+    /// True for an enrollment token that still enrolls
+    pub fn enrollment_token_valid(&self, token_hash: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM enrollment_tokens WHERE token_hash = ?1 AND expires_at > datetime('now'))",
+            params![token_hash],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Enrolls a machine: it waits for approval. The caller checked that the
+    /// machine holds the key. The same key asking again under the same name
+    /// gets what it already has; a refusal that may be an attempt to take the
+    /// place of a machine is written to the security log.
+    pub fn enroll_machine(&self, token_hash: &str, request: &EnrollmentRequest) -> Result<std::result::Result<Enrolled, EnrollRefusal>> {
+        let token: Option<(i64, i64, String)> = self
+            .conn()
+            .query_row(
+                "SELECT t.id, t.organization_id, o.name FROM enrollment_tokens t JOIN organizations o ON o.id = t.organization_id
+                 WHERE t.token_hash = ?1 AND t.expires_at > datetime('now')",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((token_id, org_id, org)) = token else {
+            return Ok(Err(EnrollRefusal::Token));
+        };
+        if !proto::valid_name(request.name) || request.public_key.len() != proto::PUBLIC_KEY_BYTES {
+            return Ok(Err(EnrollRefusal::Invalid));
+        }
+        let key = proto::encode(request.public_key);
+        let fingerprint = proto::fingerprint(request.public_key);
+        let from = request.from.unwrap_or("unknown address");
+        let actor = Actor::system("system");
+
+        let tx = self.write_tx()?;
+        let known: Option<(String, i64, String, String)> = tx
+            .query_row("SELECT uid, organization_id, name, state FROM machines WHERE public_key = ?1", params![key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        if let Some((uid, known_org, known_name, state)) = known {
+            drop(tx);
+            if known_org == org_id && known_name == request.name && state != "revoked" {
+                return Ok(Ok(Enrolled { uid, state, fingerprint, org_id, org, new: false }));
+            }
+            self.log_security_event(
+                &actor,
+                None,
+                "machine_refused",
+                Some(&format!("{org}: the key {fingerprint} asked for '{}' from {from}; it is known as '{known_name}' ({state})", request.name)),
+            )?;
+            return Ok(Err(EnrollRefusal::KeyKnown));
+        }
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM machines WHERE organization_id = ?1 AND name = ?2 AND state != 'revoked')",
+            params![org_id, request.name],
+            |r| r.get(0),
+        )?;
+        if taken {
+            drop(tx);
+            self.log_security_event(
+                &actor,
+                None,
+                "machine_name_conflict",
+                Some(&format!("{org}: another key ({fingerprint}) asked for the name '{}' from {from}", request.name)),
+            )?;
+            return Ok(Err(EnrollRefusal::NameTaken));
+        }
+        let waiting: i64 =
+            tx.query_row(&format!("SELECT COUNT(*) FROM machines m WHERE m.organization_id = ?1 AND {WAITING}"), params![org_id], |r| r.get(0))?;
+        if waiting >= MAX_PENDING_MACHINES {
+            return Ok(Err(EnrollRefusal::TooMany));
+        }
+        let (uid, _) = crate::auth::new_token();
+        let uid = uid[..32].to_string();
+        tx.execute(
+            "INSERT INTO machines (uid, organization_id, name, public_key, fingerprint, release, collector_version, enrolled_from, enrolled_with)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                uid,
+                org_id,
+                request.name,
+                key,
+                fingerprint,
+                reported(request.release, 40),
+                reported(request.collector_version, 40),
+                reported(request.from, 64),
+                token_id
+            ],
+        )?;
+        tx.commit()?;
+        self.log_security_event(&actor, None, "machine_enrolled", Some(&format!("{org}: '{}' ({fingerprint}) from {from}, waiting for approval", request.name)))?;
+        Ok(Ok(Enrolled { uid, state: "pending".into(), fingerprint, org_id, org, new: true }))
+    }
+
+    // ---------- reading ----------
+
+    fn machines_where(&self, condition: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Machine>> {
+        let mut stmt = self.conn().prepare(&format!("{MACHINE_SELECT} WHERE {condition} ORDER BY o.name, m.name, m.id"))?;
+        let rows = stmt.query_map(args, machine_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The machine a delivery names
+    pub fn machine_by_uid(&self, uid: &str) -> Result<Option<Machine>> {
+        Ok(self.machines_where("m.uid = ?1", &[&uid])?.pop())
+    }
+
+    pub fn list_machines(&self, org_id: i64) -> Result<Vec<Machine>> {
+        self.machines_where("m.organization_id = ?1", &[&org_id])
+    }
+
+    /// Every machine of the instance (its administrators)
+    pub fn list_all_machines(&self) -> Result<Vec<Machine>> {
+        self.machines_where("1", &[])
+    }
+
+    /// Machines waiting for approval in the organizations the account
+    /// belongs to: how many, and an organization where the account may
+    /// approve them (the one with the most recent, if any)
+    pub fn waiting_machines(&self, user_id: i64) -> Result<(usize, Option<String>)> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT o.name, a.perms & 128 != 0, COUNT(*) FROM machines m
+             JOIN org_summary_access a ON a.organization_id = m.organization_id AND a.user_id = ?1
+             JOIN organizations o ON o.id = m.organization_id
+             WHERE {WAITING} GROUP BY o.id ORDER BY MAX(m.id) DESC"
+        ))?;
+        let rows = stmt
+            .query_map(params![user_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let count = rows.iter().map(|(_, _, n)| *n as usize).sum();
+        let managed = rows.into_iter().find(|(_, may, _)| *may).map(|(org, _, _)| org);
+        Ok((count, managed))
+    }
+
+    // ---------- deciding ----------
+
+    /// Approves a waiting machine into a project of its organization: creates
+    /// the inventory source it feeds, named after it.
+    pub fn approve_machine(&self, org_id: i64, machine_id: i64, project_id: i64, group: &str, auto_monitor: bool, actor: &Actor) -> Result<()> {
+        let machine = self
+            .machines_where("m.id = ?1 AND m.organization_id = ?2", &[&machine_id, &org_id])?
+            .pop()
+            .ok_or_else(|| anyhow!("Unknown machine"))?;
+        if machine.state != "pending" {
+            bail!("This machine is not waiting for approval");
+        }
+        let project: Option<(String, bool)> = self
+            .conn()
+            .query_row(
+                "SELECT name, archived_at IS NOT NULL FROM projects WHERE id = ?1 AND organization_id = ?2",
+                params![project_id, org_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((project, archived)) = project else {
+            bail!("Unknown project");
+        };
+        if archived {
+            bail!("The project is archived: it no longer receives inventories");
+        }
+        let tx = self.write_tx()?;
+        let source_id =
+            self.create_inventory_source(project_id, &machine.name, group, "push", &serde_json::json!({ "auto_monitor": auto_monitor, "machine": true }), None)?;
+        tx.execute(
+            "UPDATE machines SET state = 'approved', source_id = ?2, decided_at = datetime('now'), decided_by = ?3 WHERE id = ?1",
+            params![machine_id, source_id, actor.name],
+        )?;
+        tx.commit()?;
+        self.log_security_event(
+            actor,
+            None,
+            "machine_approved",
+            Some(&format!("{}: '{}' ({}) delivers to the project {project}", machine.org, machine.name, machine.fingerprint)),
+        )
+    }
+
+    /// Refuses a waiting machine that was never approved: its line is
+    /// removed, its name and its key are free again.
+    pub fn refuse_machine(&self, org_id: i64, machine_id: i64, actor: &Actor) -> Result<bool> {
+        let machine = self.machines_where("m.id = ?1 AND m.organization_id = ?2 AND m.state = 'pending'", &[&machine_id, &org_id])?.pop();
+        let Some(machine) = machine else {
+            return Ok(false);
+        };
+        self.conn().execute("DELETE FROM machines WHERE id = ?1 AND state = 'pending'", params![machine_id])?;
+        self.log_security_event(actor, None, "machine_refused", Some(&format!("{}: '{}' ({}) was not approved", machine.org, machine.name, machine.fingerprint)))?;
+        Ok(true)
+    }
+
+    /// Revokes a machine: its deliveries are refused from now on and its key
+    /// stays refused. Its name is free for a machine that enrolls again; the
+    /// inventory source it fed stays in the project until it is deleted there.
+    pub fn revoke_machine(&self, org_id: i64, machine_id: i64, actor: &Actor) -> Result<bool> {
+        let machine = self.machines_where("m.id = ?1 AND m.organization_id = ?2 AND m.state != 'revoked'", &[&machine_id, &org_id])?.pop();
+        let Some(machine) = machine else {
+            return Ok(false);
+        };
+        self.conn().execute(
+            "UPDATE machines SET state = 'revoked', source_id = NULL, decided_at = datetime('now'), decided_by = ?2 WHERE id = ?1",
+            params![machine_id, actor.name],
+        )?;
+        self.log_security_event(actor, None, "machine_revoked", Some(&format!("{}: '{}' ({})", machine.org, machine.name, machine.fingerprint)))?;
+        Ok(true)
+    }
+
+    // ---------- deliveries ----------
+
+    /// Takes the counter of a delivery whose signature was verified: true
+    /// when it is above every counter accepted before. A counter that does
+    /// not grow is a delivery sent twice, or a copy of the machine.
+    pub fn accept_delivery(&self, machine_id: i64, counter: u64) -> Result<bool> {
+        let counter = i64::try_from(counter).map_err(|_| anyhow!("counter out of range"))?;
+        let taken = self.conn().execute(
+            "UPDATE machines SET counter = ?2, last_seen_at = datetime('now') WHERE id = ?1 AND counter < ?2",
+            params![machine_id, counter],
+        )?;
+        Ok(taken == 1)
+    }
+
+    /// What the machine says of itself at a delivery: its release and the version of its collector
+    pub fn machine_reported(&self, machine_id: i64, release: Option<&str>, collector_version: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE machines SET release = COALESCE(?2, release), collector_version = COALESCE(?3, collector_version) WHERE id = ?1",
+            params![machine_id, reported(release, 40), reported(collector_version, 40)],
+        )?;
+        Ok(())
+    }
+
+    /// Approved machines that delivered nothing for `days` days, in projects
+    /// that still receive: (identifier, organization, name, last delivery)
+    pub fn silent_machines(&self, days: i64) -> Result<Vec<(i64, String, String, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT m.id, o.name, m.name, COALESCE(m.last_seen_at, m.decided_at) FROM machines m
+             JOIN organizations o ON o.id = m.organization_id
+             JOIN inventory_sources s ON s.id = m.source_id
+             JOIN projects p ON p.id = s.project_id AND p.archived_at IS NULL
+             WHERE m.state = 'approved' AND COALESCE(m.last_seen_at, m.decided_at) < datetime('now', ?1)
+             ORDER BY m.id",
+        )?;
+        let rows = stmt
+            .query_map(params![format!("-{days} days")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rbac::{Permission, Role};
+
+    #[test]
+    fn version_44_widens_the_permissions_and_runs_again() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let org = db.create_org("acme", owner).unwrap();
+        let actor = Actor::user(owner, "owner");
+        // A role composed before, with every permission there was then
+        db.conn().execute("INSERT INTO custom_roles (organization_id, name, permissions) VALUES (?1, 'everything', 127)", params![org]).unwrap();
+        db.migrate_machines().unwrap();
+        db.migrate_machines().unwrap();
+        let kept: u8 = db.conn().query_row("SELECT permissions FROM custom_roles WHERE name = 'everything'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 127);
+        assert!(!Role::from_bits(kept).unwrap().allows(Permission::ManageMachines));
+        // The eighth permission is stored, and nothing beyond the eight
+        let fleet = db.save_custom_role(None, Some(org), "fleet", Role::of(&[Permission::ManageMachines]), &actor).unwrap();
+        assert!(fleet > 0);
+        assert!(db.conn().execute("UPDATE custom_roles SET permissions = 256 WHERE id = ?1", params![fleet]).is_err());
+        // The owner of an organization manages its machines; a role composed for it too, and no other
+        assert!(db.get_org("acme", owner).unwrap().unwrap().can(Permission::ManageMachines));
+        let keeper = db.create_account("keeper", None, "h", false).unwrap();
+        let editor = db.create_account("editor", None, "h", false).unwrap();
+        db.add_member(org, "keeper", &format!("custom:{fleet}")).unwrap();
+        db.add_member(org, "editor", "editor").unwrap();
+        let held = |user: i64| db.get_org("acme", user).unwrap().unwrap();
+        assert!(held(keeper).can(Permission::ManageMachines) && !held(keeper).can(Permission::ManageProjects));
+        assert!(!held(editor).can(Permission::ManageMachines));
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn an_enrollment_token_expires_and_a_machine_waits_where_its_token_belongs() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let acme = db.create_org("acme", owner).unwrap();
+        let globex = db.create_org("globex", owner).unwrap();
+        let actor = Actor::user(owner, "owner");
+        assert!(db.create_enrollment_token(acme, "x", 0, &actor).is_err());
+        assert!(db.create_enrollment_token(acme, "x", 24 * 31, &actor).is_err());
+        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, "fleet", 1, &actor).unwrap());
+        let other = crate::auth::hash_token(&db.create_enrollment_token(globex, "", 1, &actor).unwrap());
+        let key = |n: u8| [n; proto::PUBLIC_KEY_BYTES];
+        let ask = |token: &str, name: &str, k: u8| {
+            let key = key(k);
+            db.enroll_machine(token, &EnrollmentRequest { name, public_key: &key, release: Some("Debian:12\n"), collector_version: None, from: None }).unwrap()
+        };
+        let web = ask(&token, "web01", 1).unwrap();
+        assert!(web.new && web.state == "pending" && web.org == "acme");
+        // The same name is free in another organization, under another key; a key belongs to one machine
+        assert_eq!(ask(&other, "web01", 2).unwrap().org, "globex");
+        assert_eq!(ask(&other, "web01", 1), Err(EnrollRefusal::KeyKnown));
+        assert_eq!(ask(&token, "web01", 3), Err(EnrollRefusal::NameTaken));
+        assert_eq!(ask(&token, "Web 01", 4), Err(EnrollRefusal::Invalid));
+        assert_eq!(ask("unknown", "db01", 5), Err(EnrollRefusal::Token));
+        // What a machine says of itself is kept printable
+        assert_eq!(db.list_machines(acme).unwrap()[0].release.as_deref(), Some("Debian:12"));
+        // An expired token enrolls nobody; who enrolled with it stays
+        db.conn().execute("UPDATE enrollment_tokens SET expires_at = datetime('now', '-1 minute') WHERE organization_id = ?1", params![acme]).unwrap();
+        assert_eq!(ask(&token, "db01", 6), Err(EnrollRefusal::Token));
+        assert!(!db.enrollment_token_valid(&token).unwrap() && db.enrollment_token_valid(&other).unwrap());
+        let listed = db.list_enrollment_tokens(acme).unwrap();
+        assert!(listed.len() == 1 && listed[0].expired && listed[0].enrolled == 1);
+        assert_eq!(db.list_machines(acme).unwrap().len(), 1);
+        // Counters only grow
+        let id = db.list_machines(acme).unwrap()[0].id;
+        assert!(db.accept_delivery(id, 5).unwrap() && !db.accept_delivery(id, 5).unwrap() && !db.accept_delivery(id, 4).unwrap());
+        assert!(db.accept_delivery(id, 6).unwrap());
+    }
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Delivers the list of installed packages to Vulnizard, four times a day
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+# Machines do not all deliver at the same minute
+RandomizedDelaySec=1h
+# A delivery missed while the machine was off is made when it comes back
+Persistent=true
+
+[Install]
+WantedBy=timers.target

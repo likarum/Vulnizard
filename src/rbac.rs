@@ -16,7 +16,7 @@ pub struct Role(u8);
 #[allow(non_upper_case_globals)]
 impl Role {
     /// Full control, including members and deletion of the organization
-    pub const Owner: Role = Role(0b111_1111);
+    pub const Owner: Role = Role(0b1111_1111);
     /// Manages projects, applications, subscriptions, notifications; triages CVEs
     pub const Editor: Role = Role(0b000_1111);
     /// Read-only access
@@ -42,10 +42,12 @@ pub enum Permission {
     ManageMembers,
     /// Delete the organization
     DeleteOrganization,
+    /// Let machines enroll, approve them into a project, revoke them
+    ManageMachines,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 7] = [
+    pub const ALL: [Permission; 8] = [
         Permission::Summary,
         Permission::View,
         Permission::Triage,
@@ -53,6 +55,7 @@ impl Permission {
         Permission::DeleteProject,
         Permission::ManageMembers,
         Permission::DeleteOrganization,
+        Permission::ManageMachines,
     ];
 
     /// Its bit in a set, which is how sets are stored and combined in SQL
@@ -65,6 +68,7 @@ impl Permission {
             Permission::DeleteProject => 16,
             Permission::ManageMembers => 32,
             Permission::DeleteOrganization => 64,
+            Permission::ManageMachines => 128,
         }
     }
 
@@ -78,6 +82,7 @@ impl Permission {
             Permission::DeleteProject => "delete_project",
             Permission::ManageMembers => "manage_members",
             Permission::DeleteOrganization => "delete_organization",
+            Permission::ManageMachines => "manage_machines",
         }
     }
 
@@ -90,6 +95,7 @@ impl Permission {
             Permission::DeleteProject => "delete a project",
             Permission::ManageMembers => "invite and remove members, change their role, define roles",
             Permission::DeleteOrganization => "delete the organization",
+            Permission::ManageMachines => "let machines enroll, approve them into a project, revoke them",
         }
     }
 }
@@ -112,7 +118,7 @@ impl Role {
 
     /// A set from its bits: nothing for no permission at all or for bits that are none
     pub fn from_bits(bits: u8) -> Option<Role> {
-        (bits != 0 && bits <= Role::Owner.0).then_some(Role(bits))
+        (bits != 0).then_some(Role(bits))
     }
 
     /// The set made of these permissions, completed with what they need:
@@ -257,7 +263,11 @@ mod tests {
         // As the access views give it, and back
         assert_eq!(Role::parse(&format!("rights:{}", triager.bits())), Some(triager));
         assert_eq!(Role::parse("rights:0"), None);
-        assert_eq!(Role::parse("rights:128"), None);
+        assert_eq!(Role::parse("rights:256"), None);
+        // Managing machines is a permission like the others: the owner holds it, no other built-in role does
+        assert!(Role::Owner.allows(ManageMachines) && !Role::Editor.allows(ManageMachines));
+        assert_eq!(Role::parse("rights:255"), Some(Role::Owner));
+        assert_eq!(Role::of(&[ManageMachines]).permissions(), [Summary, View, ManageMachines]);
         assert_eq!(Role::parse("rights:x"), None);
     }
 

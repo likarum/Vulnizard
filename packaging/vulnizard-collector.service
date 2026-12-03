@@ -1,0 +1,49 @@
+# Runs the collector once: it reads the list of installed packages and
+# delivers it, signed. It needs nothing but to read the dpkg status file and
+# to reach the server: everything else is closed.
+[Unit]
+Description=Vulnizard collector (delivers the list of installed packages)
+Documentation=https://github.com/likarum/Vulnizard/blob/main/docs/inventory.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/vulnizard-collector --config /etc/vulnizard-collector/collector.toml
+
+# A user of its own, that owns nothing but its key and its counter
+User=vulnizard-collector
+Group=vulnizard-collector
+StateDirectory=vulnizard-collector
+StateDirectoryMode=0700
+UMask=0077
+
+# No privilege, and no way to gain one
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# The system is read-only, homes and devices are not there
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# It only talks to the network, outwards (AF_UNIX and AF_NETLINK: name resolution)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

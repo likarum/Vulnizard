@@ -1,0 +1,2 @@
+# The user the collector runs as: no shell, no home, no group but its own
+u vulnizard-collector - "Vulnizard collector" /var/lib/vulnizard-collector /usr/sbin/nologin

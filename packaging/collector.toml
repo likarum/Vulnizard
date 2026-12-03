@@ -1,0 +1,10 @@
+# What this machine tells Vulnizard: the source packages that are installed,
+# with their version, and nothing else. `vulnizard-collector --config
+# /etc/vulnizard-collector/collector.toml --dry-run` prints exactly what
+# would be sent.
+
+[[collect]]
+type = "dpkg"
+
+# [filter]
+# exclude = ["internal-*"]

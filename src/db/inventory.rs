@@ -242,6 +242,11 @@ impl Database {
     }
 
     /// Source a push token belongs to
+    /// A source by its identifier alone: for a machine, which is tied to its source
+    pub fn inventory_source(&self, id: i64) -> Result<Option<InventorySource>> {
+        Ok(self.sources_where("s.id = ?1", &[&id])?.pop())
+    }
+
     pub fn inventory_source_by_token(&self, token_hash: &str) -> Result<Option<InventorySource>> {
         Ok(self.sources_where("s.token_hash = ?1 AND s.kind = 'push'", &[&token_hash])?.pop())
     }

@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn an_archived_project_keeps_reading_and_deleting_and_nothing_else() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 43);
+        assert!(db.schema_version().unwrap() >= 43);
         let owner = db.create_account("owner", None, "h", false).unwrap();
         let editor = db.create_account("editor", None, "h", false).unwrap();
         let org = db.create_org("acme", owner).unwrap();

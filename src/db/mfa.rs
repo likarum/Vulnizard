@@ -151,6 +151,14 @@ pub const SECURITY_EVENTS: &[(&str, &str, Level)] = &[
     ("close_refused", "Closing by hand refused: the application is reported by a collector", Level::Warning),
     ("defect_found", "Defect of the instance", Level::Error),
     ("defect_cleared", "Defect of the instance over", Level::Info),
+    ("enrollment_token", "Enrollment token of machines created or removed", Level::Info),
+    ("machine_enrolled", "Machine enrolled, waiting for approval", Level::Info),
+    ("machine_approved", "Machine approved into a project", Level::Info),
+    ("machine_revoked", "Machine revoked", Level::Info),
+    ("machine_refused", "Machine refused", Level::Warning),
+    ("machine_name_conflict", "Enrollment refused: the name belongs to another machine", Level::Warning),
+    ("machine_signature_refused", "Delivery refused: wrong signature or time", Level::Warning),
+    ("machine_replay_refused", "Delivery refused: sent twice, or the machine was copied", Level::Warning),
 ];
 
 /// Level of a kind of event; one this version does not know is information
