@@ -64,6 +64,8 @@ pub fn spawn(db_path: PathBuf, base: Config, trigger: Receiver<SyncOrder>, queue
             suspend_inactive_accounts(&db_path);
             let mut last_review = Instant::now();
             loop {
+                // At every turn: a defect is logged within a tick of appearing
+                check_health(&db_path);
                 if last_review.elapsed() >= ACCEPTANCE_REVIEW {
                     review_acceptances(&db_path, &base);
                     send_overdue_digests(&db_path, &base, chrono::Utc::now());
@@ -254,6 +256,20 @@ fn owner_of(destination: &crate::db::Notification, org: &str) -> Option<String> 
 }
 
 /// Suspends the accounts not used for the delay the instance sets (none by default)
+/// Writes how the last sends ended, then the defects that appeared or are
+/// over in the security log (#157)
+fn check_health(db_path: &Path) {
+    let checked = Database::connect(db_path).and_then(|db| {
+        for (destination, error) in crate::notify::take_outcomes() {
+            db.destination_outcome(destination, error.as_deref())?;
+        }
+        db.log_defects()
+    });
+    if let Err(e) = checked {
+        tracing::warn!("scheduler: health of the instance not checked: {e:#}");
+    }
+}
+
 fn suspend_inactive_accounts(db_path: &Path) {
     let suspended = Database::connect(db_path).and_then(|db| db.suspend_inactive(chrono::Utc::now()));
     match suspended {

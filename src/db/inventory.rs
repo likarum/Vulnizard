@@ -232,9 +232,9 @@ impl Database {
         self.sources_where("s.project_id = ?1", &[&project_id])
     }
 
-    /// Git sources of every project (pulled by the scheduler)
+    /// Git sources of every project that is not archived (pulled by the scheduler)
     pub fn list_git_sources(&self) -> Result<Vec<InventorySource>> {
-        self.sources_where("s.kind = 'git'", &[])
+        self.sources_where("s.kind = 'git' AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id AND p.archived_at IS NOT NULL)", &[])
     }
 
     pub fn get_inventory_source(&self, project_id: i64, id: i64) -> Result<Option<InventorySource>> {
@@ -440,6 +440,9 @@ impl Database {
     pub fn ingest_inventory(&self, source: &InventorySource, components: &[Component]) -> Result<IngestOutcome> {
         if components.len() > MAX_COMPONENTS {
             return Err(anyhow!("too many components (at most {MAX_COMPONENTS})"));
+        }
+        if self.project_archived_at(source.project_id)?.is_some() {
+            return Err(anyhow!("the project is archived: it no longer receives inventories (unarchive it first)"));
         }
         // ':' cannot appear in a username: this author cannot be impersonated
         let actor = Actor::system(&format!("inventory:{}", source.name));

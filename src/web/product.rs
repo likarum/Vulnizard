@@ -349,7 +349,13 @@ fn render(
         html! {
             div.head {
                 h1 { (heading) " " span.muted { "— " (title) } }
-                @if let Some((org, _)) = &scope.project { span.muted { "Your role: " (views::held_role(&org.role)) } }
+                @if let Some((org, project)) = &scope.project {
+                    @if project.archived {
+                        span.tag title="Nothing in it changes until it is unarchived (Projects page)" { "archived — read-only" }
+                    } @else {
+                        span.muted { "Your role: " (views::held_role(&org.role)) }
+                    }
+                }
             }
             (body)
         },
@@ -395,22 +401,23 @@ fn triage_actions(item: &TriageItem) -> Markup {
         item.entry_id
     );
     let back = current_path();
-    let quick = |status: &str, label: &str, class: &str| -> Markup {
+    // Each decision is an icon; its name is the tooltip and what assistive tools read (#154)
+    let quick = |status: &str, name: &str, icon: &str| -> Markup {
         html! {
             form.inline method="post" action=(action) {
                 input type="hidden" name="status" value=(status);
                 input type="hidden" name="back" value=(back);
-                button class=(class) type="submit" { (label) }
+                button.icon type="submit" title=(name) aria-label=(name) { (views::icon(icon)) }
             }
             " "
         }
     };
     // Accepting a risk, or accepting it again: why, and until when if it is to be evaluated again
     let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1)).to_string();
-    let accept = |summary: &str, button: &str| -> Markup {
+    let accept = |name: &str, button: &str| -> Markup {
         html! {
             details.inline {
-                summary { span.btn { (summary) } }
+                summary title=(name) aria-label=(name) { span.btn.icon { (views::icon("shield")) } }
                 form.row method="post" action=(action) {
                     input type="hidden" name="status" value="accepted";
                     input type="hidden" name="back" value=(back);
@@ -427,12 +434,14 @@ fn triage_actions(item: &TriageItem) -> Markup {
     };
     html! {
         @if item.status == "untreated" {
-            (quick("treated", "Close", "small"))
+            // An application reported by a collector is not closed by hand (#155): its next
+            // report gives the version it runs, and the entry goes away when that one is not affected
+            @if item.group.is_empty() { (quick("treated", "Close: fixed, or no longer present", "check")) }
             (accept("Accept risk…", "Accept risk"))
-            (quick("not_applicable", "Not applicable", "small secondary"))
+            (quick("not_applicable", "Not applicable", "ban"))
         } @else {
             @if item.status == "accepted" { (accept("Accept again…", "Accept again")) }
-            (quick("untreated", "Reopen", "small secondary"))
+            (quick("untreated", "Reopen", "undo"))
         }
     }
 }
@@ -910,8 +919,9 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
     );
     let shown = if overdue { "&show=overdue" } else if handled { "&show=handled" } else { "" };
     let total = items.len();
-    // Default order: most urgent first (known exploited, then CVSS); the most overdue first among the overdue
-    let listing = if overdue { Listing::from_page("due", false) } else { Listing::from_page("urgency", true) };
+    // Default order: the most severe first (#153; at the same score, the known exploited ones lead);
+    // the most overdue first among the overdue
+    let listing = if overdue { Listing::from_page("due", false) } else { Listing::from_page("cvss", true) };
     listing.apply(&mut items, views::triage_text, views::triage_key);
     let base = scope.url("vulnerabilities");
     // One project follows the delays of its organization; "all projects" may mix several

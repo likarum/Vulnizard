@@ -195,18 +195,19 @@ fn trail_of(db: &Database, user_id: i64, event: &str) -> Result<(), AppError> {
 pub(super) fn events_table(events: &[SecurityEvent], with_account: bool) -> Markup {
     html! {
         table.list.fit {
-            (super::views::columns(if with_account { "when - name name" } else { "when - name" }, true))
-            thead { tr { th { "When (UTC)" } th { "Event" } @if with_account { th { "Account" } } th { "By" } } }
+            (super::views::columns(if with_account { "when kind - name name" } else { "when kind - name" }, true))
+            thead { tr { th { "When (UTC)" } th { "Level" } th { "Event" } @if with_account { th { "Account" } } th { "By" } } }
             tbody {
                 @for e in events {
                     tr {
                         td.nowrap { (e.at) }
+                        td { span class={ "level " (e.level().as_str()) } { (e.level().as_str()) } }
                         td { (e.label()) @if let Some(d) = &e.detail { " — " span.muted { (d) } } }
                         @if with_account { td { (e.username) } }
                         td { (e.actor) }
                     }
                 }
-                @if events.is_empty() { tr { td colspan=(if with_account { "4" } else { "3" }) .muted { "Nothing yet." } } }
+                @if events.is_empty() { tr { td colspan=(if with_account { "5" } else { "4" }) .muted { "Nothing yet." } } }
             }
         }
     }
@@ -518,18 +519,22 @@ fn password_field() -> Markup {
 pub(super) fn settings_summary(db: &Database, user: &Account) -> Result<Markup, AppError> {
     let status = db.mfa_status(user.id)?;
     Ok(html! {
-        h2 { "Two-step sign-in" }
-        p {
-            @if !db.has_password(user.id)? {
-                span.muted { "You sign in through single sign-on: the second step is handled by your identity provider." }
-            } @else if status.enrolled() {
-                "Enabled"
-                @if status.totp { " — authenticator app" }
-                @if !status.passkeys.is_empty() { " — " (status.passkeys.len()) " passkey(s)" }
-                ". "
-                a href="/settings/mfa" { "Manage" }
-            } @else {
-                "Not enabled. " a href="/settings/mfa" { "Set it up" }
+        // A passkey is a way to sign in, not only a second step: it is named, with its own link (#150)
+        h2 #sign-in { "Passkeys and two-step sign-in" }
+        @if !db.has_password(user.id)? {
+            p.muted { "You sign in through single sign-on: passkeys and the second step are handled by your identity provider." }
+        } @else {
+            ul.plain.sign-in {
+                li {
+                    strong { "Passkeys" } " — sign in without your password, or as the second step after it. "
+                    @if status.passkeys.is_empty() { "None yet. " a href="/settings/mfa#passkeys" { "Add a passkey" } }
+                    @else { (status.passkeys.len()) " registered. " a href="/settings/mfa#passkeys" { "Manage passkeys" } }
+                }
+                li {
+                    strong { "Authenticator app" } " — a code asked after your password. "
+                    @if status.totp { "Enabled. " a href="/settings/mfa#authenticator" { "Manage" } }
+                    @else { "Not set up. " a href="/settings/mfa#authenticator" { "Set it up" } }
+                }
             }
         }
     })
@@ -543,11 +548,11 @@ fn manage_page(st: &AppState, db: &Database, user: &Account, message: Option<Mar
     let events = db.list_security_events(Some(user.id), 20)?;
     let awaiting = db.orgs_awaiting_mfa(user.id)?;
     Ok(page(
-        "Two-step sign-in",
+        "Passkeys and two-step sign-in",
         Some(user),
         html! {
             p { a href="/settings" { "← Settings" } }
-            h1 { "Two-step sign-in" }
+            h1 { "Passkeys and two-step sign-in" }
             @if let Some(m) = message { (m) }
             @if !has_password {
                 p { "You sign in through single sign-on: the second step is handled by your identity provider." }
@@ -564,25 +569,12 @@ fn manage_page(st: &AppState, db: &Database, user: &Account, message: Option<Mar
                     p.muted { "Required by: " (awaiting.join(", ")) ". These organizations require two-step sign-in from their members." }
                 }
                 p.muted {
-                    "After your password, Vulnizard asks for a code of an authenticator app, or a passkey. "
+                    "With a second factor, Vulnizard asks after your password for a passkey or a code of an authenticator app. "
                     "API tokens are not concerned; signing in to the API with your password stops working."
                 }
 
-                h2 { "Authenticator app" }
-                @if status.totp {
-                    p { "Enabled." }
-                    form.row method="post" action="/settings/mfa/totp/delete" {
-                        (password_field())
-                        button.danger type="submit" { "Remove the authenticator app" }
-                    }
-                } @else {
-                    form.row method="post" action="/settings/mfa/totp" {
-                        (password_field())
-                        button type="submit" { "Set up an authenticator app" }
-                    }
-                }
-
-                h2 { "Passkeys and security keys" }
+                h2 #passkeys { "Passkeys and security keys" }
+                p.muted { "A passkey (fingerprint, face, PIN of the device, or a security key) signs you in by itself with “Log in with a passkey”, and also answers the second step after your password." }
                 @if !status.passkeys.is_empty() {
                     table.list.fit {
                         (super::views::columns("- when when act", true))
@@ -616,6 +608,20 @@ fn manage_page(st: &AppState, db: &Database, user: &Account, message: Option<Mar
                     }
                     Err(reason) => {
                         p.muted { "Passkeys are not available on this instance: " (reason) "." }
+                    }
+                }
+
+                h2 #authenticator { "Authenticator app" }
+                @if status.totp {
+                    p { "Enabled." }
+                    form.row method="post" action="/settings/mfa/totp/delete" {
+                        (password_field())
+                        button.danger type="submit" { "Remove the authenticator app" }
+                    }
+                } @else {
+                    form.row method="post" action="/settings/mfa/totp" {
+                        (password_field())
+                        button type="submit" { "Set up an authenticator app" }
                     }
                 }
 
@@ -659,7 +665,7 @@ fn totp_setup_page(st: &AppState, user: &Account, secret: &str, error: Option<&s
         "Authenticator app",
         Some(user),
         html! {
-            p { a href="/settings/mfa" { "← Two-step sign-in" } }
+            p { a href="/settings/mfa" { "← Passkeys and two-step sign-in" } }
             h1 { "Set up an authenticator app" }
             @if let Some(e) = error { p.error { (e) } }
             div.card {
@@ -713,7 +719,7 @@ pub async fn totp_confirm(State(st): St, User(user): User, Form(form): Form<Code
         // A key shown and never confirmed does not wait for ever: past its time, the
         // enrolment starts again, with the password
         if db.expire_pending_totp(user.id)? {
-            return Err(AppError::Bad("This setup has expired. Start again from Two-step sign-in.".into()));
+            return Err(AppError::Bad("This setup has expired. Start again from Passkeys and two-step sign-in.".into()));
         }
         let Some((secret, false, _)) = db.totp(user.id)? else {
             return Ok(redirect("/settings/mfa".into()));
@@ -906,7 +912,7 @@ pub async fn org_requirement(
         if db.org_requires_mfa(org.id)? != form.required() {
             // Whoever turns it on must pass it, or they would close the organization on themselves
             if form.required() && db.has_password(user.id)? && !db.has_second_factor(user.id)? {
-                return Err(AppError::Bad("Set up two-step sign-in for your own account first (Settings → Two-step sign-in).".into()));
+                return Err(AppError::Bad("Set up two-step sign-in for your own account first (Settings → Passkeys and two-step sign-in).".into()));
             }
             db.set_org_requires_mfa(org.id, form.required())?;
             let detail = format!("organization {}: {}", org.name, if form.required() { "required" } else { "not required" });

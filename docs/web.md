@@ -5,7 +5,7 @@ vulnerability monitoring platform, with no external service (no PostgreSQL,
 Redis, Airflow or JS build): pages are compiled into the binary and the
 scheduler runs in-process.
 
-![Overview of all projects: counters, charts by project and severity, CVEs to review first](overview.png)
+![A tour of the interface on demonstration data: Overview, Vulnerabilities, Overdue, Applications, History, Audit and Projects](tour.gif)
 
 ```bash
 vulnizard sync                      # initial import (once)
@@ -36,8 +36,12 @@ database behind the three-line button, which unrolls them as a menu over the pag
     to the list of what it counts. The same figures are drawn above the table: open by
     severity, in time or overdue, average time to resolve, resolutions of the period
   - *Vulnerabilities*: CVEs affecting the deployed versions. Those still to review are listed
-    first (the default filter); the other filters list those overdue and those already decided.
+    first (the default filter), the most severe at the top; the other filters list those overdue
+    and those already decided. The decisions are icons, named by their tooltip:
     **Close** once fixed, **accept the risk** with a justification, or mark **not applicable**.
+    *Close* is offered for applications added by hand only: one reported by a collector closes
+    by itself when the version reported is no longer affected (asked all the same, it is refused
+    and written in the security log).
     A risk can be accepted **until a day**: the day after, the entry goes back to review by
     itself (the history names `expiry`), so that the risk is evaluated again; without a day it
     holds until someone decides otherwise. A risk already accepted can be accepted again, which

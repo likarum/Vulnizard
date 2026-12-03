@@ -246,7 +246,8 @@ impl Database {
                 &format!(
                     "SELECT o.id, o.name, {role}, p.id, p.name,
                             CASE WHEN pa.perms & 2 != 0 THEN p.description END,
-                            CASE WHEN pa.perms & 2 != 0 THEN (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id) ELSE 0 END
+                            CASE WHEN pa.perms & 2 != 0 THEN (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id) ELSE 0 END,
+                            p.archived_at IS NOT NULL
                      FROM projects p
                      JOIN organizations o ON o.id = p.organization_id
                      JOIN {view} pa ON pa.project_id = p.id AND pa.user_id = ?3
@@ -267,6 +268,7 @@ impl Database {
                             name: r.get(4)?,
                             description: r.get(5)?,
                             subscriptions: r.get(6)?,
+                            archived: r.get(7)?,
                         },
                     ))
                 },

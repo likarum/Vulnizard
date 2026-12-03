@@ -219,9 +219,10 @@ anybody whether a name is taken.
   (*Admin → Users*) or on the server with `vulnizard user passwd <name>`; for the only
   administrator, the command line is the only way.
 
-## Two-step sign-in
+## Passkeys and two-step sign-in
 
-Accounts that sign in with a password can add a second step (*Settings → Two-step sign-in*):
+Accounts that sign in with a password can add passkeys and a second step (*Settings → Passkeys and
+two-step sign-in*, which names each with its own link):
 
 - an **authenticator app** (TOTP codes), set up by scanning a QR code;
 - **passkeys and security keys** (WebAuthn), as many as needed. A passkey also **signs in on its
@@ -283,6 +284,39 @@ Two logs are chained: the **security log** (one chain for the instance) and the 
 decisions** (one chain per organization). Each entry stores a hash of its content and of the
 previous entry, so changing, removing or reordering an entry breaks the chain from there on. The
 pages (*Admin → Security log*, and an organization's page) say whether the chain is intact.
+
+Each line of the security log has a **level**: *error* for a defect of the instance, *warning* for
+what weakens an account or was refused (a second factor reset, a recovery code used, an account
+suspended, an administrator right given, a closing by hand refused), *info* for the rest; *debug*
+exists and nothing uses it yet. The level comes from the kind of event: nothing is stored with the
+line, so older lines have one too and the chain is unchanged (the signed export does not carry it).
+The page and the MCP tool `get_security_log` narrow to a level and above, and to one kind of event
+(the name each line stores: `defect_found`, `close_refused`, `right_changed`…); the two combine.
+
+## Defects of the instance
+
+A warning sign beside *Vulnizard*, at the top of every page, says that something is failing:
+
+- no synchronization completed for more than 24 hours (or none ever);
+- a source whose last synchronization failed;
+- a notification destination that failed three times in a row, until it answers again.
+
+Every signed-in account sees the sign. Only administrators are told what is wrong: for them it
+leads to *Admin → Status*, which lists the defects. Each defect is written in the security log
+when it appears (*error*) and when it is over (*info*), within about twenty seconds.
+
+## Archived projects
+
+On the *Projects* page, who may delete a project may also **archive** it. Both ask, in a
+confirmation over the page, to type the name of the project. An archived project is **read-only**:
+
+- its lists, figures, history and audit stay readable, by the same accounts;
+- nobody decides on its vulnerabilities, adds or changes anything in it (web, API, MCP);
+- it is left out of the rescans (no new vulnerability, none closed), it refuses the reports of
+  its collectors, its accepted risks do not expire and it sends no digest.
+
+**Unarchive** (same page, same right) brings it back as it was; the next synchronization
+rescans it. Archiving and unarchiving are written in the security log.
 
 Both export as **signed JSON** — from the page, from the API (`/api/security-log`,
 `/api/organizations/{org}/audit`) — and as CSV for reading. The JSON carries every entry, the last

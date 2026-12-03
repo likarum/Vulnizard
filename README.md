@@ -11,7 +11,7 @@ decide what to do about each one, and keep the trace of who decided what.
 > tried against the real third-party service, and it should not be exposed to the Internet. Read
 > the full [disclaimer](DISCLAIMER.md) and [what has been tested](https://github.com/likarum/Vulnizard/wiki/What-has-been-tested).
 
-![Overview of all projects: counters, charts by project and severity, CVEs to review first](docs/overview.png)
+![A tour of the interface on demonstration data: Overview, Vulnerabilities, Overdue, Applications, History, Audit and Projects](docs/tour.gif)
 
 ## Why
 

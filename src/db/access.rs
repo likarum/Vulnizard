@@ -97,6 +97,8 @@ pub struct ProjectSummary {
     pub subscriptions: i64,
     pub untreated: i64,
     pub last_report: Option<String>,
+    /// Read-only: nothing in it changes until it is unarchived
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -658,7 +660,7 @@ impl Database {
                     (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id),
                     (SELECT COUNT(*) FROM watchlist_entries w JOIN applications a ON a.id = w.app_id
                       WHERE a.project_id = p.id AND w.status = 'untreated'),
-                    (SELECT MAX(day) FROM reports r WHERE r.project_id = p.id)
+                    (SELECT MAX(day) FROM reports r WHERE r.project_id = p.id), p.archived_at IS NOT NULL
              FROM projects p
              JOIN organizations o ON o.id = p.organization_id
              JOIN project_access pa ON pa.project_id = p.id AND pa.user_id = ?1
@@ -677,6 +679,7 @@ impl Database {
                     subscriptions: r.get(6)?,
                     untreated: r.get(7)?,
                     last_report: r.get(8)?,
+                    archived: r.get(9)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;

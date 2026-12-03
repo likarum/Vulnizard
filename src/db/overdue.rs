@@ -124,7 +124,7 @@ impl Database {
                  JOIN projects p ON p.id = a.project_id
                  LEFT JOIN organizations o ON o.id = p.organization_id
                  LEFT JOIN cves c ON c.cve_id = w.cve_id
-                 WHERE w.status = 'untreated'",
+                 WHERE w.status = 'untreated' AND p.archived_at IS NULL",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {

@@ -169,6 +169,8 @@ pub struct OrgProject {
     pub name: String,
     pub description: Option<String>,
     pub subscriptions: i64,
+    /// Read-only: nothing in it changes until it is unarchived
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -820,7 +822,7 @@ impl Database {
     pub fn list_org_projects(&self, org_id: i64) -> Result<Vec<OrgProject>> {
         let mut stmt = self.conn().prepare(
             "SELECT p.id, p.name, p.description,
-                    (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id)
+                    (SELECT COUNT(*) FROM subscriptions s WHERE s.project_id = p.id), p.archived_at IS NOT NULL
              FROM projects p WHERE p.organization_id = ?1 ORDER BY p.name",
         )?;
         let rows = stmt
@@ -830,6 +832,7 @@ impl Database {
                     name: r.get(1)?,
                     description: r.get(2)?,
                     subscriptions: r.get(3)?,
+                    archived: r.get(4)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;

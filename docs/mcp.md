@@ -23,7 +23,11 @@ claude mcp add vulnizard -- /path/to/vulnizard --db /path/to/vulnizard.db mcp
 Read tools: `search_cves`, `get_cve`, `list_vendors`, `list_products`, `list_weaknesses`,
 `list_projects`, `list_reports`, `get_report`, `list_applications`, `list_watchlist`, `get_evolution`,
 `get_summary`, `get_state_at`, `get_audit_log`, `list_inventory`, `list_notifications`,
-`get_security_log` (administrators), `database_status`.
+`get_security_log` (administrators; each entry has a `level`, and `level` narrows to that level and
+above), `database_status`.
+
+`set_cve_status` refuses `treated` for an application reported by a collector: its entry closes when
+the reported version is no longer affected. An archived project is read, never written.
 
 `get_summary` gives the figures of the *Overview* and nothing else — no CVE, no application, no
 name — for one project (`org`, `project`), for every project the caller holds a role on (no

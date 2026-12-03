@@ -8,12 +8,14 @@ mod acceptance;
 mod access;
 mod admin_ops;
 mod append_only;
+mod archive;
 mod bound;
 mod custom_roles;
 mod deadlines;
 mod destinations;
 mod distro;
 mod executive;
+mod health;
 mod inactivity;
 mod inventory;
 mod invitations;
@@ -271,7 +273,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 42;
+pub const SCHEMA_VERSION: i64 = 43;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -878,6 +880,12 @@ impl Database {
             tracing::info!("{bound} stored secret(s) sealed again at their place");
         }
 
+        if schema_version < 43 {
+            tracing::info!("Upgrading database schema to v43 (archived projects, failing notification destinations)");
+            let _step = UpgradeStep::begin(self, 43);
+            self.migrate_archived_projects()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -1040,6 +1048,7 @@ impl Database {
         self.migrate_custom_roles()?;
         self.migrate_append_only_audit()?;
         self.migrate_bound_secrets()?;
+        self.migrate_archived_projects()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

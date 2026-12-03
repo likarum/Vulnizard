@@ -51,7 +51,16 @@ const WITHOUT_SECOND_FACTOR: &str = "o.require_mfa = 1 AND u.password_hash IS NO
       AND NOT EXISTS (SELECT 1 FROM mfa_totp t WHERE t.user_id = u.id AND t.confirmed = 1)
       AND NOT EXISTS (SELECT 1 FROM mfa_passkeys k WHERE k.user_id = u.id)";
 
-fn access_views() -> String {
+/// SQL: what is left of the rights on a project: everything, or on an
+/// archived one the figures, reading and deleting (1 | 2 | 16)
+const ARCHIVED_KEEPS: &str = "(SELECT CASE WHEN p.archived_at IS NULL THEN 127 ELSE 19 END FROM projects p WHERE p.id = a.project_id)";
+
+/// SQL: the views of the rights. `archived` (schema v43 on): on an archived
+/// project every account keeps reading, and who could delete it still can
+/// (which is also what unarchiving asks for); nothing else is left, so that
+/// every check made through these views refuses a change.
+pub(super) fn access_views(archived: bool) -> String {
+    let kept = if archived { ARCHIVED_KEEPS } else { "127" };
     format!(
         r#"
 DROP VIEW IF EXISTS project_access;
@@ -86,7 +95,7 @@ SELECT user_id, organization_id, perms FROM org_summary_access WHERE perms & 2 !
 
 -- What an account holds on a project: what it holds on its organization, and its roles on the project
 CREATE VIEW project_summary_access AS
-SELECT a.user_id, a.project_id, a.perms FROM (
+SELECT a.user_id, a.project_id, a.perms & {kept} AS perms FROM (
     SELECT user_id, project_id, {union} AS perms FROM (
         SELECT a.user_id, p.id AS project_id, a.perms
         FROM org_summary_access a JOIN projects p ON p.organization_id = a.organization_id
@@ -119,6 +128,7 @@ SELECT user_id, project_id, perms FROM project_summary_access WHERE perms & 2 !=
         project_member = perms_of("pm.role", "p.organization_id"),
         project_group = perms_of("gr.role", "p.organization_id"),
         closed = WITHOUT_SECOND_FACTOR,
+        kept = kept,
     )
 }
 
@@ -200,7 +210,7 @@ impl Database {
                     bail!("schema v40: the roles of {table} are not where they were expected (rebuilt: {rebuilt})");
                 }
             }
-            tx.execute_batch(&access_views())?;
+            tx.execute_batch(&access_views(false))?;
             let broken: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
             if broken > 0 {
                 bail!("schema v40: {broken} broken references after rebuilding the role tables");
