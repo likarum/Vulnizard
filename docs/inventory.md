@@ -1,8 +1,8 @@
-# Collecting what is deployed (preview)
+# Collecting what is deployed (beta)
 
-> **Preview — not part of the first release.** This feature is closed by default: the interface shows
-> it greyed out, and its endpoints and MCP tools answer "not found". To try it, set
-> `[inventory] enabled = true` in the configuration file.
+> **Beta.** This feature is open by default. An instance that does not want it sets
+> `[inventory] enabled = false` in the configuration file: the interface then shows it greyed out,
+> and its endpoints and MCP tools answer "not found".
 
 Instead of typing versions by hand, a project can have **inventory sources** (*Applications* view):
 

@@ -29,13 +29,14 @@ pub struct Config {
     pub inventory: InventoryConfig,
 }
 
-/// Inventory sources are not part of the first release: the feature is shown
-/// greyed out and its endpoints are closed unless explicitly enabled.
+/// Inventory sources (beta) are open unless the instance closes them
+/// (`enabled = false`): the feature is then shown greyed out and its
+/// endpoints answer "not found".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InventoryConfig {
-    /// Preview: sources pushed by a collector or read from Git, groups,
-    /// distribution advisories
+    /// Sources pushed by a collector or read from Git, machines, groups,
+    /// distribution advisories. On by default; `false` closes all of it
     pub enabled: bool,
     /// Days without a delivery before an approved machine is a defect of the
     /// instance (0: never)
@@ -44,7 +45,7 @@ pub struct InventoryConfig {
 
 impl Default for InventoryConfig {
     fn default() -> Self {
-        InventoryConfig { enabled: false, machine_silent_days: 7 }
+        InventoryConfig { enabled: true, machine_silent_days: 7 }
     }
 }
 

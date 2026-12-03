@@ -44,7 +44,13 @@ pub const MACHINES: Feature = Feature {
     untested: "never run on a fleet of real machines",
 };
 
-pub const ALL: &[&Feature] = &[&SSO, &PASSWORD_RESET, &INACTIVITY, &MACHINES];
+pub const INVENTORY: Feature = Feature {
+    key: "inventory",
+    name: "Inventory sources: what a collector pushes or a file in a Git repository lists, distribution advisories",
+    untested: "tried on a few test machines only, never on a real inventory over time",
+};
+
+pub const ALL: &[&Feature] = &[&SSO, &PASSWORD_RESET, &INACTIVITY, &MACHINES, &INVENTORY];
 
 impl Feature {
     /// A new issue on the public repository, filled with what the software

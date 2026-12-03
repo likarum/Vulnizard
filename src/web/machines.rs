@@ -21,7 +21,7 @@ use crate::db::{Actor, Database, EnrollRefusal, EnrollmentRequest, Machine, Org}
 use crate::machine_proto as proto;
 use crate::rbac::Permission;
 
-/// Machines are part of the inventory preview: closed unless it is enabled
+/// Machines are part of the inventory: closed when the instance closes it
 fn require_enabled(st: &AppState) -> Result<(), AppError> {
     if st.config.inventory.enabled {
         Ok(())
@@ -386,7 +386,7 @@ pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
                 (admin_tabs("machines"))
                 h2 { "Machines " (views::beta(&crate::beta::MACHINES)) }
                 @if !st.config.inventory.enabled {
-                    p.muted { "The inventory is not enabled on this instance (" code { "[inventory] enabled = true" } "): no machine can enroll." }
+                    p.muted { "The inventory is closed on this instance (" code { "[inventory] enabled = false" } "): no machine can enroll." }
                 } @else {
                     p.muted {
                         "Every machine that enrolled on this instance. They are approved, refused and revoked in their organization, "

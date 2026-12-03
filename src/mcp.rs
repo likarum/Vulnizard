@@ -45,7 +45,7 @@ pub struct Mcp<'a> {
     /// Asks the running server for a synchronization (None: no server, e.g. stdio).
     /// The argument is one source, or None for every enabled source.
     pub request_sync: Option<&'a dyn Fn(Option<String>) -> std::result::Result<Vec<String>, String>>,
-    /// Inventory tools are offered (`[inventory] enabled`)
+    /// Inventory tools are offered (unless `[inventory] enabled = false`)
     pub inventory: bool,
 }
 

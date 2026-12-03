@@ -58,7 +58,7 @@ Details: [MCP server](docs/mcp.md)
 
 - **Read-only REST API** with personal tokens
 - **Command line** to synchronize, search and print CVEs without the web server
-- **Inventory collection** (preview, off by default): machines report what they run instead of
+- **Inventory collection** (beta): machines report what they run instead of
   typing versions by hand — [details](docs/inventory.md)
 
 ## Quick start
@@ -103,7 +103,7 @@ sign in, and add what you run. Reverse proxy, HTTPS and settings: [deployment](d
 - [MCP server](docs/mcp.md)
 - [Deployment and configuration](docs/deployment.md)
 - [Command line](docs/cli.md)
-- [Inventory collection (preview)](docs/inventory.md)
+- [Inventory collection (beta)](docs/inventory.md)
 - [What has been tested](https://github.com/likarum/Vulnizard/wiki/What-has-been-tested) — how far each feature was really verified
 
 ## Project

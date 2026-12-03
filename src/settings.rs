@@ -136,7 +136,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let base = Config::default();
         let before = effective(&base, &db).unwrap();
-        assert_eq!(before.sync.sources, ["nvd", "cisa_kev", "epss", "vulnrichment"]);
+        assert_eq!(before.sync.sources, ["nvd", "cisa_kev", "epss", "vulnrichment", "distros"]);
         assert_eq!(before.web.sync_interval_minutes, 60);
 
         set_source_enabled(&base, &db, "osv", true).unwrap();
@@ -146,11 +146,11 @@ mod tests {
         set_nvd_api_key(&db, "key-123").unwrap();
         set_private_webhooks(&db, true).unwrap();
         let after = effective(&base, &db).unwrap();
-        // Canonical order, unknown names ignored; distribution advisories only with the inventory
-        assert_eq!(after.sync.sources, ["nvd", "cisa_kev", "vulnrichment", "osv"]);
-        let mut preview = base.clone();
-        preview.inventory.enabled = true;
-        assert_eq!(effective(&preview, &db).unwrap().sync.sources, ["nvd", "cisa_kev", "vulnrichment", "osv", "distros"]);
+        // Canonical order, unknown names ignored; distribution advisories go with the inventory, closed with it
+        assert_eq!(after.sync.sources, ["nvd", "cisa_kev", "vulnrichment", "osv", "distros"]);
+        let mut closed = base.clone();
+        closed.inventory.enabled = false;
+        assert_eq!(effective(&closed, &db).unwrap().sync.sources, ["nvd", "cisa_kev", "vulnrichment", "osv"]);
         assert_eq!(after.web.sync_interval_minutes, 15);
         assert_eq!(after.nvd.api_key.as_deref(), Some("key-123"));
         assert!(after.web.allow_private_webhooks);

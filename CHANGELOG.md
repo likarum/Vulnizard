@@ -7,6 +7,11 @@ before 1.0, a minor version may change behaviour.
 
 ### Upgrade notes
 
+- **The inventory is open by default** (it was closed unless `[inventory] enabled = true`): the
+  pages *Machines*, the inventory sources, their endpoints and their MCP tools are there after the
+  upgrade, marked beta. Nothing is collected until an owner or editor creates a source or an
+  enrollment token. To keep it closed, set `[inventory] enabled = false`. The inventory sources
+  now carry the beta mark, as the machines do (`inventory` in `database_status` and `/api/beta`).
 - **Schema v44, from v43**: two tables (machines, enrollment tokens); the sets of permissions hold
   an eighth one, so the table of composed roles and the views of the rights are rebuilt. Immediate.
 - The roles **owner** and **editor** gain the permission *manage machines*: who may write in an
@@ -24,8 +29,8 @@ before 1.0, a minor version may change behaviour.
   passes it by itself, a Docker build takes `--build-arg VULNIZARD_COMMIT=…`. The branch `staging`
   carries a version marked as such (`0.3.11-staging`), and an instance running one shows a
   **staging** mark next to its name to who is signed in. The CI refuses such a version on `main`.
-- **Machines enroll, wait for approval and deliver signed** (#160, #162; part of the inventory
-  preview, beta). `vulnizard-collector enroll` generates an Ed25519 key that never leaves the
+- **Machines enroll, wait for approval and deliver signed** (#160, #162; part of the inventory,
+  beta). `vulnizard-collector enroll` generates an Ed25519 key that never leaves the
   machine and asks to be approved with an **enrollment token** of an organization, which gives
   nothing but the right to wait. Who may *manage machines* compares the fingerprint and approves
   the machine into a project, which creates the inventory source it feeds; nothing a machine

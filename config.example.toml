@@ -16,9 +16,10 @@ sources = ["nvd", "cisa_kev", "epss", "vulnrichment", "distros"]
 # there is one, is sent to GitHub (and nowhere else) to raise its request limit.
 
 [inventory]
-# Preview, not part of the first release: inventory sources (collector, Git file),
-# groups and distribution advisories. Closed and shown greyed out unless enabled.
-# enabled = false
+# Beta: inventory sources (collector, Git file), machines, groups and distribution
+# advisories. Open by default; false closes it (greyed out, endpoints and MCP tools
+# answer "not found").
+# enabled = true
 # Days without a delivery before an approved machine counts as a defect of the instance (0: never)
 # machine_silent_days = 7
 

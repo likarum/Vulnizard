@@ -1090,10 +1090,17 @@ mod tests {
         config
     }
 
-    /// The inventory is a preview, closed by default
+    /// The inventory is open unless the instance closes it
     fn with_inventory() -> Config {
+        let config = open_registration();
+        assert!(config.inventory.enabled);
+        config
+    }
+
+    /// An instance that closed the inventory (`[inventory] enabled = false`)
+    fn without_inventory() -> Config {
         let mut config = open_registration();
-        config.inventory.enabled = true;
+        config.inventory.enabled = false;
         config
     }
 
@@ -2271,7 +2278,7 @@ mod tests {
     async fn administrators_manage_sources_and_notifications() {
         use crate::scheduler::SyncRequest;
 
-        let app = app(open_registration());
+        let app = app(without_inventory());
         let admin = app.register("root").await;
         let user = app.register("user").await;
         let db = Database::connect(&app.db_path).unwrap();
@@ -2298,11 +2305,11 @@ mod tests {
         assert_eq!(app.post("/admin/sources/osv", Some(&admin), "action=enable").await.status, StatusCode::SEE_OTHER);
         assert_eq!(app.post("/admin/sources/epss", Some(&admin), "action=disable").await.status, StatusCode::SEE_OTHER);
         assert_eq!(app.post("/admin/sources/bogus", Some(&admin), "action=enable").await.status, StatusCode::NOT_FOUND);
-        let effective = crate::settings::effective(&Config::default(), &db).unwrap();
+        let effective = crate::settings::effective(&without_inventory(), &db).unwrap();
         assert_eq!(effective.sync.sources, ["nvd", "cisa_kev", "vulnrichment", "osv"]);
         // The source of the inventory is closed with it
         assert_eq!(app.post("/admin/sources/distros", Some(&admin), "action=sync").await.status, StatusCode::NOT_FOUND);
-        assert!(app.get("/admin/sources", Some(&admin)).await.body.contains("Not in this release"));
+        assert!(app.get("/admin/sources", Some(&admin)).await.body.contains("Closed on this instance"));
         // The page says how often each source downloads and what, and that "Sync now" does not wait
         let sources = app.get("/admin/sources", Some(&admin)).await.body;
         for shown in ["At every cycle: only the CVEs changed", "At most every 12 h: only the advisories changed", "At most every 24 h: the whole file of scores", "At most every 6 h", "downloads at once, without waiting"] {
@@ -3200,16 +3207,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn inventory_is_greyed_out_unless_enabled() {
-        let app = app(open_registration());
+    async fn inventory_is_greyed_out_when_the_instance_closes_it() {
+        let app = app(without_inventory());
         let admin = app.register("root").await;
         app.post("/orgs", Some(&admin), "name=acme").await;
         app.post("/projects", Some(&admin), "org=acme&name=infra").await;
         let base = "/orgs/acme/projects/infra/inventory";
 
-        // Shown as coming, with nothing to act on
+        // Shown as closed, with nothing to act on
         let page = app.get("/product/acme/infra?view=applications&new=push", Some(&admin)).await.body;
-        assert!(page.contains("Not in this release") && page.contains("disabled"));
+        assert!(page.contains("Closed on this instance") && page.contains("disabled"));
         assert!(!page.contains(&format!("{base}/sources")) && !page.contains("name=\"auto_monitor\""));
 
         // Every entry point is closed, whatever the rights
@@ -7237,13 +7244,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn machines_are_closed_with_the_inventory_and_a_silent_one_is_a_defect() {
         // Closed: no page, no endpoint, no mark
-        let closed = app(open_registration());
+        let closed = app(without_inventory());
         let admin = closed.register("root").await;
         closed.post("/orgs", Some(&admin), "name=acme").await;
         assert_eq!(closed.get("/orgs/acme/machines", Some(&admin)).await.status, StatusCode::NOT_FOUND);
         assert_eq!(closed.post("/orgs/acme/machines/tokens", Some(&admin), "hours=24").await.status, StatusCode::NOT_FOUND);
         assert_eq!(TestMachine::new().enroll(&closed, "x", "web01").await.status, StatusCode::NOT_FOUND);
-        assert!(closed.get("/admin/machines", Some(&admin)).await.body.contains("not enabled on this instance"));
+        assert!(closed.get("/admin/machines", Some(&admin)).await.body.contains("closed on this instance"));
         assert!(!closed.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
 
         // Open: an approved machine that stops delivering becomes a defect of the instance

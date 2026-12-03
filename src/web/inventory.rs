@@ -38,8 +38,8 @@ fn signals(c: &Candidate) -> Markup {
 
 /// Part of the Applications view of a project: the checklist of discovered
 /// components and the inventory sources.
-/// The inventory is not part of the first release: closed unless enabled in
-/// the configuration (`[inventory] enabled = true`).
+/// The inventory is open unless the configuration closes it
+/// (`[inventory] enabled = false`).
 fn require_enabled(st: &AppState) -> Result<(), AppError> {
     if st.config.inventory.enabled {
         Ok(())
@@ -52,10 +52,11 @@ fn require_enabled(st: &AppState) -> Result<(), AppError> {
 fn unavailable_section() -> Markup {
     html! {
         section.unavailable aria-disabled="true" {
-            h2 { "Discovered on your infrastructure " span.tag { "Not in this release" } }
+            h2 { "Discovered on your infrastructure " span.tag { "Closed on this instance" } }
             p {
                 "Inventory sources will report what is deployed — pushed by a collector or read from a file in a Git "
-                "repository — so that versions no longer have to be typed by hand. Planned for a later release."
+                "repository — so that versions no longer have to be typed by hand. This instance closed them ("
+                code { "[inventory] enabled = false" } ")."
             }
             div.row {
                 button.secondary type="button" disabled { "Pushed by a collector" }
@@ -93,7 +94,7 @@ pub fn project_section(
 
     Ok(html! {
         @if !sources.is_empty() {
-            h2 { "Discovered on your infrastructure" }
+            h2 { "Discovered on your infrastructure " (views::beta(&crate::beta::INVENTORY)) }
             p.muted {
                 "Components reported by the inventory sources. Tick those you want to monitor: they become tracked applications "
                 "that follow the deployed version. The most likely to matter come first — exposed on the network, well-known "

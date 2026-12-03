@@ -1064,7 +1064,7 @@ pub async fn sources(
                             tr.unavailable {
                                 td { strong { (label) } div.muted { code { (key) } } }
                                 td { (description) }
-                                td colspan="4" { span.tag { "Not in this release" } }
+                                td colspan="4" { span.tag { "Closed on this instance" } }
                             }
                         }
                         @for (key, label, description) in settings::SOURCES.into_iter().filter(|(k, _, _)| inventory || *k != settings::INVENTORY_SOURCE) {
