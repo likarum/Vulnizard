@@ -1,0 +1,63 @@
+name: Collector package
+
+# Builds the Debian package of the collector for each release and attaches
+# it, with its checksums and the installer, to that release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      # Pinned to the commit of the tag: a tag can be moved, a commit cannot
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The tag is the version of the sources
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' collector/Cargo.toml | head -1)
+          test "v$version" = "$TAG" || { echo "the tag $TAG is not the version $version of the collector"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Static build
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked -p vulnizard-collector --target ${{ matrix.target }}
+      - name: Package
+        run: packaging/build-deb.sh target/${{ matrix.target }}/release/vulnizard-collector "$VERSION" ${{ matrix.arch }} dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/vulnizard-collector_${{ matrix.arch }}.deb --clobber
+
+  checksums:
+    name: Checksums and installer
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checksums of what was attached, then the installer that checks them
+        run: |
+          mkdir dist && cd dist
+          gh release download "$TAG" --pattern 'vulnizard-collector_*.deb'
+          sha256sum vulnizard-collector_*.deb > SHA256SUMS
+          cat SHA256SUMS
+          cp ../packaging/install-collector.sh .
+          gh release upload "$TAG" SHA256SUMS install-collector.sh --clobber

@@ -256,10 +256,14 @@ pub async fn token_create(State(st): St, User(user): User, Path(org): Path<Strin
                     p.muted { "It lets machines ask to be approved in " strong { (org.name) } " for the next " (hours) " hour(s), and nothing else." }
                 }
                 h2 { "On the machine" }
-                code.token { "VULNIZARD_ENROLLMENT_TOKEN=<token> vulnizard-collector enroll --server " (server) }
+                code.token { "vulnizard-collector-enroll " (server) }
                 p.muted {
-                    "It generates its key, asks to be approved and prints its fingerprint. Compare that fingerprint with the one shown "
-                    "here before approving. The token is not kept on the machine."
+                    "As root, once the package " code { "vulnizard-collector" } " is installed (Debian, Ubuntu). It asks for the token without "
+                    "showing it, generates the key of the machine as the user of the collector, asks to be approved and prints the "
+                    "fingerprint. Compare that fingerprint with the one shown here before approving. The token is not kept on the machine."
+                }
+                p.muted {
+                    "Without the package: " code { "vulnizard-collector enroll --server " (server) " --token-stdin" } ", as the user that will deliver."
                 }
                 p { a.button href=(org_base(&org)) { "Back to the machines" } }
             },

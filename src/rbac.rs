@@ -17,8 +17,9 @@ pub struct Role(u8);
 impl Role {
     /// Full control, including members and deletion of the organization
     pub const Owner: Role = Role(0b1111_1111);
-    /// Manages projects, applications, subscriptions, notifications; triages CVEs
-    pub const Editor: Role = Role(0b000_1111);
+    /// Manages projects, applications, subscriptions, notifications and
+    /// machines; triages CVEs
+    pub const Editor: Role = Role(0b1000_1111);
     /// Read-only access
     pub const Viewer: Role = Role(0b000_0011);
     /// The figures of the Overview and nothing else: no list, no CVE, no name
@@ -154,7 +155,7 @@ impl Role {
     pub fn description(self) -> &'static str {
         match self {
             Role::Owner => "full control, members included",
-            Role::Editor => "manages projects and triages CVEs",
+            Role::Editor => "manages projects and machines, triages CVEs",
             Role::Viewer => "read-only",
             Role::Executive => "the figures of the Overview only",
             _ => "a set of permissions of its own",
@@ -222,20 +223,20 @@ mod tests {
 
     #[test]
     fn permission_matrix() {
-        let all = [Summary, View, Triage, ManageProjects, DeleteProject, ManageMembers, DeleteOrganization];
+        let all = [Summary, View, Triage, ManageProjects, DeleteProject, ManageMembers, DeleteOrganization, ManageMachines];
         assert!(all.iter().all(|p| Role::Owner.allows(*p)));
         assert_eq!(
             all.map(|p| Role::Editor.allows(p)),
-            [true, true, true, true, false, false, false]
+            [true, true, true, true, false, false, false, true]
         );
         assert_eq!(
             all.map(|p| Role::Viewer.allows(p)),
-            [true, true, false, false, false, false, false]
+            [true, true, false, false, false, false, false, false]
         );
         // The figures, and nothing a viewer has beyond them
         assert_eq!(
             all.map(|p| Role::Executive.allows(p)),
-            [true, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false]
         );
     }
 
@@ -252,7 +253,7 @@ mod tests {
     fn a_set_is_composed_of_permissions_and_what_they_need() {
         assert_eq!(Role::of(&[]), Role::Executive);
         assert_eq!(Role::of(&[View]), Role::Viewer);
-        assert_eq!(Role::of(&[Triage, ManageProjects]), Role::Editor);
+        assert_eq!(Role::of(&[Triage, ManageProjects, ManageMachines]), Role::Editor);
         assert_eq!(Role::of(&Permission::ALL), Role::Owner);
         // Deciding without managing: a set that is none of the four
         let triager = Role::of(&[Triage]);
@@ -264,8 +265,9 @@ mod tests {
         assert_eq!(Role::parse(&format!("rights:{}", triager.bits())), Some(triager));
         assert_eq!(Role::parse("rights:0"), None);
         assert_eq!(Role::parse("rights:256"), None);
-        // Managing machines is a permission like the others: the owner holds it, no other built-in role does
-        assert!(Role::Owner.allows(ManageMachines) && !Role::Editor.allows(ManageMachines));
+        // Managing machines is a permission like the others: who may write holds it, who only reads does not
+        assert!(Role::Owner.allows(ManageMachines) && Role::Editor.allows(ManageMachines) && !Role::Viewer.allows(ManageMachines));
+        assert_eq!(Role::parse("rights:143"), Some(Role::Editor));
         assert_eq!(Role::parse("rights:255"), Some(Role::Owner));
         assert_eq!(Role::of(&[ManageMachines]).permissions(), [Summary, View, ManageMachines]);
         assert_eq!(Role::parse("rights:x"), None);

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    # A user of its own: no shell, no home, no group but its own
+    if ! getent passwd vulnizard-collector >/dev/null; then
+        if command -v systemd-sysusers >/dev/null 2>&1; then
+            systemd-sysusers vulnizard-collector.conf
+        else
+            adduser --system --group --home /var/lib/vulnizard-collector --no-create-home \
+                --shell /usr/sbin/nologin vulnizard-collector
+        fi
+    fi
+    # Where the key of the machine is kept: nobody else looks into it
+    install -d -m 0700 -o vulnizard-collector -g vulnizard-collector /var/lib/vulnizard-collector
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # The timer is turned on by the enrollment, not by the installation; an upgrade leaves it as it was
+        systemctl try-restart vulnizard-collector.timer || true
+    fi
+    if [ ! -e /var/lib/vulnizard-collector/machine.json ]; then
+        echo "vulnizard-collector: enroll this machine with: vulnizard-collector-enroll https://<your Vulnizard>"
+    fi
+fi

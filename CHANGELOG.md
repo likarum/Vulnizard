@@ -9,8 +9,13 @@ before 1.0, a minor version may change behaviour.
 
 - **Schema v44, from v43**: two tables (machines, enrollment tokens); the sets of permissions hold
   an eighth one, so the table of composed roles and the views of the rights are rebuilt. Immediate.
-- The role **owner** gains the permission *manage machines*. A composed role that held every
-  permission is no longer shown as "owner": it does not hold the new one until it is ticked.
+- The roles **owner** and **editor** gain the permission *manage machines*: who may write in an
+  organization lets machines enroll, approves and revokes them. A composed role that held the
+  permissions of one of them is no longer shown under its name: it does not hold the new one
+  until it is ticked.
+- **The collector is a package of its own** (`collector/` in the sources, built with
+  `cargo build -p vulnizard-collector`); the container image and the Nix package still carry it.
+  Built on its own, it uses no library of the system (TLS by rustls).
 
 ### Added
 
@@ -26,9 +31,22 @@ before 1.0, a minor version may change behaviour.
   another key in the organization is refused. Revocation is explicit and final for the key; a
   reinstalled machine enrolls again with a new one. Enrollment, approval, revocation and every
   refusal are written in the security log.
-- **Permission "manage machines"**, held by the owner role and available to composed roles: the
-  page *Machines* of an organization (waiting, approved, revoked, enrollment tokens). The
-  administrators of the instance have a read-only overview in *Admin → Machines*.
+- **Permission "manage machines"**, held by the owner and editor roles and available to composed
+  roles: the page *Machines* of an organization (waiting, approved, revoked, enrollment tokens).
+  The administrators of the instance have a read-only overview in *Admin → Machines*.
+- **Machines by MCP**: `list_machines`, and with write access `approve_machine` (which must state
+  the fingerprint that was compared), `refuse_machine` and `revoke_machine`, for who may manage
+  the machines of the organization; present when the inventory is enabled.
+- **Ubuntu** (#163): the collector names the release as Canonical does (`Ubuntu:24.04:LTS`), and
+  the advisories come from the export Canonical publishes (70 MB, against 900 MB for OSV's copy),
+  read as it is decompressed. Only the releases that are reported are kept, without the Pro
+  archives, and of the kernels only the ones installed somewhere. The advisories of a
+  distribution are no longer fetched unless an inventory reports packages of it.
+- **A Debian package and an installer for the collector** (#165): one static binary, a service
+  with no privilege and its timer, `vulnizard-collector-enroll` to enroll as root without `sudo`
+  (the token is asked without being shown and is never an argument), and `install-collector.sh`,
+  which checks the package against the checksums of the release. Built for amd64 and arm64 and
+  attached to each release.
 - **A mark beside the name when a machine waits for approval** (#161): every member of the
   organization sees it with the count; who may approve is led to the page. A new notification
   event, *Machine waiting for approval*, is sent by the destinations of the organization and of

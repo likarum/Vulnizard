@@ -1,0 +1,69 @@
+#!/bin/sh
+# Enrolls this machine at a Vulnizard server, then lets it deliver.
+#
+#   vulnizard-collector-enroll https://vulnizard.example.org [--name NAME] [--ca-file /abs/ca.pem] [--new-key]
+#
+# To be run as root, with no sudo: it switches by itself to the user of the
+# collector, which is the one that generates and keeps the key. The
+# enrollment token is asked without being shown (or read from the standard
+# input, or from $VULNIZARD_ENROLLMENT_TOKEN); it is never an argument and
+# is not kept.
+set -eu
+
+user=vulnizard-collector
+collector=/usr/bin/vulnizard-collector
+
+if [ $# -lt 1 ] || [ "${1#-}" != "$1" ]; then
+    echo "usage: vulnizard-collector-enroll <https://server> [--name NAME] [--ca-file /abs/ca.pem] [--new-key]" >&2
+    exit 2
+fi
+server=$1
+shift
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "error: to be run as root (it switches to the user $user by itself)" >&2
+    exit 1
+fi
+
+cd /
+
+# Already enrolled: say as what, and ask no token (--new-key enrolls again, after a revocation)
+case " $* " in
+    *" --new-key "*) ;;
+    *)
+        if [ -e /var/lib/vulnizard-collector/machine.json ]; then
+            exec runuser -u "$user" -- "$collector" enroll --server "$server" --token-stdin "$@" </dev/null
+        fi
+        ;;
+esac
+
+token=${VULNIZARD_ENROLLMENT_TOKEN:-}
+unset VULNIZARD_ENROLLMENT_TOKEN
+if [ -z "$token" ]; then
+    if [ -t 0 ]; then
+        trap 'stty echo 2>/dev/null || true' EXIT INT TERM
+        stty -echo
+        printf 'Enrollment token (not shown): ' >&2
+        IFS= read -r token || true
+        stty echo
+        trap - EXIT INT TERM
+        echo >&2
+    else
+        IFS= read -r token || true
+    fi
+fi
+if [ -z "$token" ]; then
+    echo "error: no enrollment token (create one in Vulnizard: organization → Machines)" >&2
+    exit 1
+fi
+
+# The token goes through a pipe: neither an argument nor the environment of the collector
+printf '%s\n' "$token" | runuser -u "$user" -- "$collector" enroll --server "$server" --token-stdin "$@"
+unset token
+
+if [ -d /run/systemd/system ]; then
+    systemctl enable --now vulnizard-collector.timer >/dev/null 2>&1 \
+        && echo "The timer is on: the inventory leaves four times a day once the machine is approved." \
+        || echo "warning: the timer could not be enabled (systemctl enable --now vulnizard-collector.timer)" >&2
+    echo "Right after the approval, without waiting: systemctl start vulnizard-collector.service"
+fi

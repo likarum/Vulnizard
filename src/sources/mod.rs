@@ -210,7 +210,7 @@ pub const PACES: [(&str, i64, &str); 9] = [
     ("epss", 24, "the whole file of scores, about 3 MB, when it changed"),
     ("vulnrichment", 24, "only the records changed since the last run; the whole archive the first time or after a long stop"),
     ("osv", 12, "only the advisories changed since the last run; the whole archives (about 290 MB) the first time, then once a month"),
-    ("distros", 12, "the whole archive of Debian advisories, about 85 MB, when it changed"),
+    ("distros", 12, "the whole archive of advisories of each distribution reported (Debian about 85 MB, Ubuntu about 70 MB), when it changed"),
     ("exploitdb", 12, "the whole index, about 10 MB, when it changed"),
     ("metasploit", 24, "the whole index, about 11 MB, when it changed"),
     ("nuclei", 24, "the whole index, about 2 MB, when it changed"),

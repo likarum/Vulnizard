@@ -17,7 +17,7 @@ pub const SOURCES: [(&str, &str, &str); 9] = [
     (
         "distros",
         "Distribution advisories",
-        "Fixed versions per Linux distribution release (Debian), for system packages reported by inventory sources; skipped while no inventory reports any",
+        "Fixed versions per Linux distribution release (Debian, Ubuntu), for system packages reported by inventory sources; skipped while no inventory reports any",
     ),
     ("exploitdb", "Exploit-DB", "Public exploits referencing a CVE"),
     ("metasploit", "Metasploit", "Metasploit modules referencing a CVE"),

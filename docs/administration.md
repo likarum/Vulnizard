@@ -39,7 +39,7 @@ configuration file and apply without restart.
   project — with the same four built-in roles, and those you compose (below). What an account
   holds through several roles adds up:
 
-  | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory | Manage members, delete, manage machines |
+  | Role | Figures of the Overview | Read | Decide on CVEs | Manage applications, subscriptions, notifications, inventory, machines | Manage members, delete |
   |---|---|---|---|---|---|
   | owner | ✓ | ✓ | ✓ | ✓ | ✓ |
   | editor | ✓ | ✓ | ✓ | ✓ | |

@@ -15,7 +15,7 @@
 //! ```text
 //! vulnizard-collector --config collector.toml --dry-run          # show
 //! vulnizard-collector --config collector.toml --output inv.json  # write a file (Git source)
-//! VULNIZARD_ENROLLMENT_TOKEN=… vulnizard-collector enroll --server https://vulnizard.example.org
+//! vulnizard-collector enroll --server https://vulnizard.example.org --token-stdin
 //! vulnizard-collector fingerprint                                # what to compare before approving
 //! vulnizard-collector --config collector.toml                    # deliver, signed
 //! ```
@@ -34,7 +34,7 @@ use std::process::Command;
 
 // What a machine signs, shared with the server
 #[allow(dead_code)]
-#[path = "../machine_proto.rs"]
+#[path = "../../src/machine_proto.rs"]
 mod machine_proto;
 use machine_proto as proto;
 
@@ -86,6 +86,9 @@ enum Action {
         /// Environment variable holding the enrollment token (it is not kept)
         #[arg(long, default_value = "VULNIZARD_ENROLLMENT_TOKEN")]
         token_env: String,
+        /// Read the enrollment token on the standard input instead
+        #[arg(long)]
+        token_stdin: bool,
         /// Replace the key and the identity already there (after a revocation)
         #[arg(long)]
         new_key: bool,
@@ -129,9 +132,10 @@ enum Collector {
     Images { files: Vec<String> },
     /// Output of a command you choose: a JSON object `{"name": "version"}` or a list of components
     Command { run: Vec<String> },
-    /// Installed Debian packages: source package and version, nothing else.
-    /// Read from the dpkg status file, which anyone may read: no program is
-    /// run. `release` overrides the detected one (e.g. "Debian:12").
+    /// Installed packages of Debian or Ubuntu: source package and version,
+    /// nothing else. Read from the dpkg status file, which anyone may read:
+    /// no program is run. `release` overrides the detected one (e.g.
+    /// "Debian:12", "Ubuntu:24.04:LTS").
     Dpkg {
         #[serde(default)]
         release: Option<String>,
@@ -230,21 +234,30 @@ fn parse_command_output(stdout: &str) -> Result<Vec<Component>> {
     }
 }
 
-/// "Debian:12" from the content of /etc/os-release
-fn debian_release(os_release: &str) -> Result<String> {
+/// The release as the advisories of the distribution name it, from the
+/// content of /etc/os-release: "Debian:12", "Ubuntu:24.04:LTS", "Ubuntu:25.10"
+fn distro_release(os_release: &str) -> Result<String> {
     let field = |key: &str| {
         os_release
             .lines()
             .find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
             .map(|value| value.trim().trim_matches('"').to_string())
     };
+    let number = |version: &str, dots: usize| {
+        let parts: Vec<&str> = version.split('.').collect();
+        parts.len() == dots + 1 && parts.iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    };
     match (field("ID").as_deref(), field("VERSION_ID")) {
-        (Some("debian"), Some(version)) if version.chars().all(|c| c.is_ascii_digit()) && !version.is_empty() => {
-            Ok(format!("Debian:{version}"))
-        }
+        (Some("debian"), Some(version)) if number(&version, 0) => Ok(format!("Debian:{version}")),
         (Some("debian"), _) => bail!("this Debian has no release number (testing/unstable): set `release = \"Debian:14\"` in the dpkg collector"),
+        // Canonical names its long-term releases apart: VERSION="24.04.3 LTS (Noble Numbat)"
+        (Some("ubuntu"), Some(version)) if number(&version, 1) => {
+            let lts = field("VERSION").is_some_and(|name| name.split_whitespace().any(|word| word == "LTS"));
+            Ok(format!("Ubuntu:{version}{}", if lts { ":LTS" } else { "" }))
+        }
+        (Some("ubuntu"), _) => bail!("this Ubuntu has no release number: set `release = \"Ubuntu:24.04:LTS\"` in the dpkg collector"),
         (other, _) => bail!(
-            "the dpkg collector supports Debian only for now (found: {}); set `release` to force one",
+            "the dpkg collector knows Debian and Ubuntu (found: {}); set `release` to name the one whose advisories apply",
             other.unwrap_or("unknown")
         ),
     }
@@ -299,7 +312,7 @@ const DPKG_STATUS: &str = "/var/lib/dpkg/status";
 fn collect_dpkg(release: Option<&str>, status_file: Option<&Path>) -> Result<Vec<Component>> {
     let release = match release {
         Some(release) => release.to_string(),
-        None => debian_release(&std::fs::read_to_string("/etc/os-release").context("cannot read /etc/os-release")?)?,
+        None => distro_release(&std::fs::read_to_string("/etc/os-release").context("cannot read /etc/os-release")?)?,
     };
     let path = status_file.unwrap_or(Path::new(DPKG_STATUS));
     let status = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
@@ -426,6 +439,9 @@ struct Identity {
     /// Identifier the server gave at enrollment
     machine: String,
     name: String,
+    /// Certificate authority given at enrollment (`--ca-file`): deliveries trust the same
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_file: Option<PathBuf>,
 }
 
 struct State<'a> {
@@ -539,7 +555,32 @@ fn said(answer: &serde_json::Value) -> &str {
     answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("no reason given")
 }
 
-fn enroll(cli: &Cli, server: &str, name: Option<&str>, token_env: &str, new_key: bool) -> Result<()> {
+/// Where the enrollment token is read. Never an argument: those are seen by
+/// every user of the machine.
+enum TokenFrom<'a> {
+    Env(&'a str),
+    Stdin,
+}
+
+impl TokenFrom<'_> {
+    fn read(&self) -> Result<String> {
+        let token = match self {
+            TokenFrom::Env(name) => std::env::var(name).map_err(|_| anyhow!("the enrollment token is expected in ${name} (or on the standard input with --token-stdin)"))?,
+            TokenFrom::Stdin => {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).context("cannot read the enrollment token")?;
+                line
+            }
+        };
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            bail!("the enrollment token is empty");
+        }
+        Ok(token)
+    }
+}
+
+fn enroll(cli: &Cli, server: &str, name: Option<&str>, token: TokenFrom, new_key: bool) -> Result<()> {
     check_server_url(server)?;
     let server = server.trim_end_matches('/');
     let state = State { dir: &cli.state_dir };
@@ -564,12 +605,18 @@ fn enroll(cli: &Cli, server: &str, name: Option<&str>, token_env: &str, new_key:
     if !proto::valid_name(&name) {
         bail!("'{name}' cannot be the name of a machine: letters, digits, '-', '.' and '_', 64 at most (give one with --name)");
     }
-    let token = std::env::var(token_env).map_err(|_| anyhow!("the enrollment token is expected in ${token_env}"))?;
+    let token = token.read()?;
+    // The authority given now is the one deliveries will trust: checked before anything is kept
+    let ca_file = match cli.ca_file.as_deref() {
+        Some(path) => Some(std::fs::canonicalize(path).with_context(|| format!("cannot read {}", path.display()))?),
+        None => None,
+    };
+    let client = http_client(ca_file.as_deref())?;
     let key = state.key_or_new()?;
     let public_key = proto::encode(key.public_key().as_ref());
     let timestamp = chrono::Utc::now().timestamp();
     let signature = key.sign(&proto::enroll_message(&name, &public_key, timestamp));
-    let release = std::fs::read_to_string("/etc/os-release").ok().and_then(|text| debian_release(&text).ok());
+    let release = std::fs::read_to_string("/etc/os-release").ok().and_then(|text| distro_release(&text).ok());
     let request = serde_json::json!({
         "name": name,
         "public_key": public_key,
@@ -579,9 +626,9 @@ fn enroll(cli: &Cli, server: &str, name: Option<&str>, token_env: &str, new_key:
         "collector": env!("CARGO_PKG_VERSION"),
     });
     let (status, answer) = sent(
-        http_client(cli.ca_file.as_deref())?
+        client
             .post(format!("{server}/api/machines/enroll"))
-            .bearer_auth(token.trim())
+            .bearer_auth(&token)
             .header("Content-Type", "application/json")
             .body(request.to_string()),
     )?;
@@ -589,7 +636,7 @@ fn enroll(cli: &Cli, server: &str, name: Option<&str>, token_env: &str, new_key:
         bail!("the server refused the enrollment (HTTP {status}): {}", said(&answer));
     }
     let machine = answer.get("machine").and_then(serde_json::Value::as_str).ok_or_else(|| anyhow!("the server did not name the machine"))?;
-    let identity = Identity { server: server.to_string(), machine: machine.to_string(), name: name.clone() };
+    let identity = Identity { server: server.to_string(), machine: machine.to_string(), name: name.clone(), ca_file };
     state.write(&state.identity_path(), serde_json::to_string_pretty(&identity)?.as_bytes())?;
     println!("Enrolled as '{name}' at {server}: waiting for approval.");
     println!("Fingerprint: {}", proto::fingerprint(key.public_key().as_ref()));
@@ -617,7 +664,7 @@ fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, c
     let timestamp = chrono::Utc::now().timestamp();
     let signature = key.sign(&proto::delivery_message(&identity.machine, timestamp, counter, body.as_bytes()));
     let (status, answer) = sent(
-        http_client(cli.ca_file.as_deref())?
+        http_client(cli.ca_file.as_deref().or(identity.ca_file.as_deref()))?
             .post(format!("{}/api/machines/inventory", identity.server))
             .header(proto::HEADER_MACHINE, &identity.machine)
             .header(proto::HEADER_TIMESTAMP, timestamp.to_string())
@@ -645,7 +692,10 @@ fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, c
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.action {
-        Some(Action::Enroll { server, name, token_env, new_key }) => return enroll(cli, server, name.as_deref(), token_env, *new_key),
+        Some(Action::Enroll { server, name, token_env, token_stdin, new_key }) => {
+            let token = if *token_stdin { TokenFrom::Stdin } else { TokenFrom::Env(token_env) };
+            return enroll(cli, server, name.as_deref(), token, *new_key);
+        }
         Some(Action::Fingerprint) => return fingerprint(cli),
         None => {}
     }
@@ -829,9 +879,15 @@ mod tests {
                 ("bash", Some("5.2.15-2"), Some("Debian:12")),
             ]
         );
-        assert_eq!(debian_release("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nVERSION_ID=\"12\"\nID=debian\n").unwrap(), "Debian:12");
-        assert!(debian_release("ID=debian\nVERSION_CODENAME=forky\n").is_err());
-        assert!(debian_release("ID=ubuntu\nVERSION_ID=\"24.04\"\n").is_err());
+        assert_eq!(distro_release("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nVERSION_ID=\"12\"\nID=debian\n").unwrap(), "Debian:12");
+        assert!(distro_release("ID=debian\nVERSION_CODENAME=forky\n").is_err());
+        // Ubuntu: the release as Canonical's advisories name it, long-term or not
+        let noble = "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSION=\"24.04.3 LTS (Noble Numbat)\"\nID=ubuntu\nID_LIKE=debian\n";
+        assert_eq!(distro_release(noble).unwrap(), "Ubuntu:24.04:LTS");
+        assert_eq!(distro_release("ID=ubuntu\nVERSION_ID=\"25.10\"\nVERSION=\"25.10 (Questing Quokka)\"\n").unwrap(), "Ubuntu:25.10");
+        assert!(distro_release("ID=ubuntu\nVERSION_ID=\"24\"\n").is_err());
+        // A derivative is not guessed: its advisories are not those of what it derives from
+        assert!(distro_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\n").is_err());
         // The epoch and the Debian revision survive the final filtering
         let config: Config = toml::from_str("[[collect]]\ntype = \"dpkg\"\n[filter]\ninclude = [\"openssh\"]").unwrap();
         let sent = finalize(&config, components, &[]);
@@ -865,7 +921,7 @@ mod tests {
         std::fs::write(state.counter_path(), "not a number").unwrap();
         assert!(state.next_counter().is_err());
         // The identity survives being written and read
-        let identity = Identity { server: "https://vulnizard.example.org".into(), machine: "m1".into(), name: "web01".into() };
+        let identity = Identity { server: "https://vulnizard.example.org".into(), machine: "m1".into(), name: "web01".into(), ca_file: None };
         state.write(&state.identity_path(), serde_json::to_string(&identity).unwrap().as_bytes()).unwrap();
         assert_eq!(state.identity().unwrap(), Some(identity));
         // Names a machine may have
@@ -885,5 +941,13 @@ mod tests {
         for refused in ["http://vulnizard.example.org", "http://10.0.0.5:8000", "ftp://example.org", "vulnizard.example.org", ""] {
             assert!(check_server_url(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn the_collector_carries_the_number_of_the_server() {
+        // One release, one number: the package of a release installs the collector of that release
+        let server = include_str!("../../Cargo.toml");
+        let version = server.lines().find_map(|line| line.strip_prefix("version = ")).unwrap().trim_matches('"');
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
     }
 }

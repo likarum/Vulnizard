@@ -22,12 +22,20 @@ claude mcp add vulnizard -- /path/to/vulnizard --db /path/to/vulnizard.db mcp
 
 Read tools: `search_cves`, `get_cve`, `list_vendors`, `list_products`, `list_weaknesses`,
 `list_projects`, `list_reports`, `get_report`, `list_applications`, `list_watchlist`, `get_evolution`,
-`get_summary`, `get_state_at`, `get_audit_log`, `list_inventory`, `list_notifications`,
+`get_summary`, `get_state_at`, `get_audit_log`, `list_inventory`, `list_machines`, `list_notifications`,
 `get_security_log` (administrators; each entry has a `level`, and `level` narrows to that level and
 above), `database_status`.
 
 `set_cve_status` refuses `treated` for an application reported by a collector: its entry closes when
 the reported version is no longer affected. An archived project is read, never written.
+
+**Machines** (inventory preview, beta): `list_machines` gives the machines of an organization —
+waiting, approved, revoked — with the fingerprint of their key. With write access, `approve_machine`
+puts a waiting machine into a project, `refuse_machine` removes its request and `revoke_machine`
+refuses an approved one for good. All four need the permission to manage machines (owner, editor,
+or a composed role that has it). `approve_machine` takes the fingerprint the machine printed and
+approves nothing when it is not the one Vulnizard holds: approving is vouching for that key.
+Enrollment tokens are created in the web interface only.
 
 `get_summary` gives the figures of the *Overview* and nothing else — no CVE, no application, no
 name — for one project (`org`, `project`), for every project the caller holds a role on (no

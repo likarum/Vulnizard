@@ -34,7 +34,7 @@ const BUILTIN_ROLES: &str = "IN ('owner', 'editor', 'viewer', 'executive')";
 /// one, or that belongs to another organization.
 fn perms_of(role: &str, org: &str) -> String {
     format!(
-        "CASE {role} WHEN 'owner' THEN 255 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
+        "CASE {role} WHEN 'owner' THEN 255 WHEN 'editor' THEN 143 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
               ELSE (SELECT c.permissions FROM custom_roles c
                     WHERE {role} = 'custom:' || c.id AND (c.organization_id IS NULL OR c.organization_id = {org})) END"
     )

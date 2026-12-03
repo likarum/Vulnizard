@@ -12,7 +12,8 @@
 //! is refused. A revoked machine keeps its line, so its key stays refused.
 //!
 //! The same schema step widens the sets of permissions to an eighth one,
-//! `Permission::ManageMachines`.
+//! `Permission::ManageMachines`, which the roles that write hold: owner and
+//! editor.
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, OptionalExtension};
@@ -558,7 +559,11 @@ mod tests {
         db.add_member(org, "editor", "editor").unwrap();
         let held = |user: i64| db.get_org("acme", user).unwrap().unwrap();
         assert!(held(keeper).can(Permission::ManageMachines) && !held(keeper).can(Permission::ManageProjects));
-        assert!(!held(editor).can(Permission::ManageMachines));
+        // The role that writes manages machines too; the one that reads does not
+        assert!(held(editor).can(Permission::ManageMachines));
+        let viewer = db.create_account("viewer", None, "h", false).unwrap();
+        db.add_member(org, "viewer", "viewer").unwrap();
+        assert!(!held(viewer).can(Permission::ManageMachines));
         assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
     }
 

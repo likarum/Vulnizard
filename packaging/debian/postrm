@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+    # The key of the machine goes with it: revoke the machine in Vulnizard
+    rm -rf /var/lib/vulnizard-collector
+fi

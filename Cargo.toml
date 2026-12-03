@@ -50,6 +50,7 @@ percent-encoding = "2.3.2"
 rpassword = "7.5.5"
 url = "2.5.8"
 tar = "0.4.46"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "optimization"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 glob = "0.3.4"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
@@ -68,6 +69,10 @@ futures-util = { version = "0.3", default-features = false }
 tempfile = "3"
 tower = { version = "0.5.3", features = ["util"] }
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey"] }
+
+# The collector installed on the machines is a package of its own (collector/)
+[workspace]
+members = [".", "collector"]
 
 [profile.release]
 lto = true

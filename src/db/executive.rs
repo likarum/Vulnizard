@@ -308,7 +308,7 @@ impl Database {
                 "SELECT u.is_admin = 0 AND COUNT(r.perms) > 0 AND COALESCE(SUM(r.perms & 2 != 0), 0) = 0
                  FROM users u LEFT JOIN (
                      SELECT g.user_id,
-                            CASE g.role WHEN 'owner' THEN 255 WHEN 'editor' THEN 15 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
+                            CASE g.role WHEN 'owner' THEN 255 WHEN 'editor' THEN 143 WHEN 'viewer' THEN 3 WHEN 'executive' THEN 1
                                  ELSE (SELECT c.permissions FROM custom_roles c WHERE g.role = 'custom:' || c.id) END AS perms
                      FROM (
                          SELECT id AS user_id, instance_role AS role FROM users WHERE instance_role IS NOT NULL

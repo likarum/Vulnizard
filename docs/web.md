@@ -126,9 +126,9 @@ database behind the three-line button, which unrolls them as a menu over the pag
 - **Background scheduler**: periodic incremental sync, then reports, watchlist rescan and
   notifications (`web.sync_interval_minutes`). The NVD, Vulnrichment and OSV read only what
   changed since the last run (OSV reads its whole archives, about 290 MB, the first time and once
-  a month). The other sources download one file each (2 to 11 MB; 85 MB for the Debian advisories)
+  a month). The other sources download one file each (2 to 11 MB; 85 MB for the Debian advisories, 70 MB for those of Ubuntu, each fetched only if an inventory reports that distribution)
   and only when it changed upstream; they are asked at most every 6 h (KEV), 12 h (Exploit-DB,
-  Debian advisories) or 24 h (EPSS, Metasploit, Nuclei), whatever the interval. *Admin → Sources*
+  distribution advisories) or 24 h (EPSS, Metasploit, Nuclei), whatever the interval. *Admin → Sources*
   shows it per source; "Sync now" there asks at once, without waiting, and "Sync all now" starts a cycle
 - **Read-only REST API** under `/api` (`Authorization: Bearer <token>` created in *Settings*, or HTTP Basic):
   `/api/cve`, `/api/cve/{id}`, `/api/vendors`, `/api/vendors/{vendor}/products`, `/api/weaknesses`,

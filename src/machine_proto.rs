@@ -1,6 +1,6 @@
 //! What a machine signs (#160): shared by the server, which verifies, and by
-//! the collector, which signs (`#[path]` include: the collector depends on
-//! nothing else of the server).
+//! the collector, which signs (`collector/` includes this file by `#[path]`:
+//! it depends on nothing else of the server).
 //!
 //! A machine holds an Ed25519 key it generated. It proves it holds that key
 //! when it enrolls, and signs each inventory it delivers with: the

@@ -50,7 +50,7 @@ pub struct Mcp<'a> {
 }
 
 /// Tools of the inventory, closed while the feature is not enabled
-const INVENTORY_TOOLS: [&str; 2] = ["list_inventory", "choose_components"];
+const INVENTORY_TOOLS: [&str; 6] = ["list_inventory", "choose_components", "list_machines", "approve_machine", "refuse_machine", "revoke_machine"];
 
 /// A project the caller may act on, with the caller's role in it
 struct Target {
@@ -279,6 +279,25 @@ fn need(&self, target: &Target, permission: Permission) -> Result<()> {
     }
 }
 
+/// The organization (default: `default`) whose machines the caller may
+/// manage: its identifier and its name. Anyone else gets the answer of a
+/// stranger.
+fn machines_org(&self, args: &Value) -> Result<(i64, String)> {
+    let org = opt_str(args, "org").unwrap_or("default");
+    let not_found = || anyhow!("organization '{org}' not found, or your role there does not manage machines");
+    let id = match &self.caller {
+        Caller::Local => {
+            use rusqlite::OptionalExtension;
+            self.db.conn().query_row("SELECT id FROM organizations WHERE name = ?1", [org], |r| r.get(0)).optional()?.ok_or_else(not_found)?
+        }
+        Caller::User(account) => {
+            let held = self.db.get_org(org, account.id)?.filter(|held| held.can(Permission::ManageMachines));
+            held.ok_or_else(not_found)?.id
+        }
+    };
+    Ok((id, org.to_string()))
+}
+
 /// Local operator or instance administrator
 fn sees_internals(&self) -> bool {
     match &self.caller {
@@ -320,7 +339,8 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 /// Write tools that remove something or decide on a CVE: a client asks the
 /// person before calling them, where it may call the others by itself
-const DESTRUCTIVE_TOOLS: [&str; 4] = ["set_cve_status", "unsubscribe", "choose_components", "update_application_version"];
+const DESTRUCTIVE_TOOLS: [&str; 6] =
+    ["set_cve_status", "unsubscribe", "choose_components", "update_application_version", "refuse_machine", "revoke_machine"];
 
 fn write_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     let mut t = tool(name, description, properties, required);
@@ -376,6 +396,31 @@ fn write_tool_definitions() -> Vec<Value> {
                 "action": { "type": "string", "enum": ["monitor", "ignore"] },
             }),
             &["project", "names", "action"],
+        ),
+        write_tool(
+            "approve_machine",
+            "Approve a machine that waits (see list_machines) into a project of its organization: it then delivers its inventory there. The fingerprint is the one the machine printed when it enrolled (`vulnizard-collector fingerprint`), as the person who has access to the machine read it: it must be the one Vulnizard holds, or nothing is approved. Needs the permission to manage machines.",
+            json!({
+                "org": org,
+                "machine": { "type": "string", "description": "Name of the machine" },
+                "fingerprint": { "type": "string", "description": "Fingerprint printed by the machine (SHA256:…)" },
+                "project": project,
+                "group": { "type": "string", "description": "Group of machines triaged together (default: the machine alone)" },
+                "monitor_everything": { "type": "boolean", "description": "Monitor every package it reports without choosing them (default true)" },
+            }),
+            &["machine", "fingerprint", "project"],
+        ),
+        write_tool(
+            "refuse_machine",
+            "Refuse a machine that waits for approval (see list_machines): its request is removed. Needs the permission to manage machines.",
+            json!({ "org": org, "machine": { "type": "string", "description": "Name of the machine" } }),
+            &["machine"],
+        ),
+        write_tool(
+            "revoke_machine",
+            "Revoke an approved machine: its deliveries are refused from now on and its key is never accepted again; to come back it enrolls again with a new key. What it reported stays in the project until its inventory source is deleted there. Needs the permission to manage machines.",
+            json!({ "org": org, "machine": { "type": "string", "description": "Name of the machine" } }),
+            &["machine"],
         ),
         write_tool(
             "request_sync",
@@ -545,6 +590,12 @@ fn read_tool_definitions() -> Vec<Value> {
             "Components discovered on the infrastructure by the inventory sources of a project, most likely to matter first (exposed on the network, well-known service, CVE history), with their state (to choose, monitored, ignored), and the sources with their last delivery.",
             json!({ "org": org, "project": project }),
             &["project"],
+        ),
+        tool(
+            "list_machines",
+            "Machines that enrolled in an organization to deliver their own inventory: those waiting for approval, approved (with the project they deliver to and their last delivery) and revoked, each with the fingerprint of its key. Needs the permission to manage machines. Enrollment tokens are created in the web interface only.",
+            json!({ "org": org }),
+            &[],
         ),
         tool(
             "list_notifications",
@@ -820,6 +871,58 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                 .map(|s| json!({ "name": s.name, "group": s.group, "kind": s.kind, "monitors_everything": s.auto_monitor, "last_delivery": s.last_run_at, "status": s.last_status, "components": s.components }))
                 .collect();
             json!({ "sources": sources, "components": db.list_candidates(target.id)? })
+        }
+        "list_machines" => {
+            let (org_id, _) = self.machines_org(args)?;
+            let machines: Vec<Value> = db
+                .list_machines(org_id)?
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "machine": m.name, "state": if m.state == "pending" { "waiting" } else { m.state.as_str() }, "fingerprint": m.fingerprint,
+                        "project": m.project, "release": m.release, "collector": m.collector_version, "enrolled_from": m.enrolled_from,
+                        "enrolled": m.enrolled_at, "last_delivery": m.last_seen_at, "decided_by": m.decided_by,
+                    })
+                })
+                .collect();
+            json!(machines)
+        }
+        "approve_machine" | "refuse_machine" | "revoke_machine" => {
+            let (org_id, org) = self.machines_org(args)?;
+            let wanted = req_str(args, "machine")?.to_lowercase();
+            // A revoked machine keeps its line: the name is the one of what is not revoked
+            let machine = db
+                .list_machines(org_id)?
+                .into_iter()
+                .find(|m| m.name == wanted && m.state != "revoked")
+                .ok_or_else(|| anyhow!("no machine '{wanted}' waits or is approved in '{org}' (see list_machines)"))?;
+            match name {
+                "approve_machine" => {
+                    // Approving is vouching for the key: the caller says which one it saw on the machine
+                    if req_str(args, "fingerprint")? != machine.fingerprint {
+                        return Err(anyhow!("the fingerprint is not the one of '{wanted}': nothing was approved"));
+                    }
+                    let project = req_str(args, "project")?;
+                    let project_id = db.find_project(&org, project)?.ok_or_else(|| anyhow!("project '{org}/{project}' not found (see list_projects)"))?;
+                    let group = opt_str(args, "group").unwrap_or("");
+                    if group.chars().count() > 64 || group.chars().any(char::is_control) {
+                        return Err(anyhow!("invalid group name"));
+                    }
+                    let everything = args.get("monitor_everything").and_then(Value::as_bool).unwrap_or(true);
+                    db.approve_machine(org_id, machine.id, project_id, group, everything, &self.actor())?;
+                    json!({ "approved": machine.name, "project": project })
+                }
+                "refuse_machine" => {
+                    if !db.refuse_machine(org_id, machine.id, &self.actor())? {
+                        return Err(anyhow!("'{wanted}' does not wait for approval: revoke it instead"));
+                    }
+                    json!({ "refused": machine.name })
+                }
+                _ => {
+                    db.revoke_machine(org_id, machine.id, &self.actor())?;
+                    json!({ "revoked": machine.name })
+                }
+            }
         }
         "list_notifications" => {
             let target = self.target(args)?;
@@ -1209,7 +1312,7 @@ mod tests {
         let db = db();
         let list = call(&db, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 30);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(!t["description"].as_str().unwrap().is_empty());
@@ -1262,6 +1365,61 @@ mod tests {
     }
 
     #[test]
+    fn machines_are_approved_by_who_manages_them_and_states_their_fingerprint() {
+        let db = db();
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let reader = db.create_account("reader", None, "h", false).unwrap();
+        let acme = db.create_org("acme", owner).unwrap();
+        db.create_org_project(acme, owner, "infra", None).unwrap();
+        db.add_member(acme, "reader", "viewer").unwrap();
+        let actor = Actor::user(owner, "owner");
+        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, "", 1, &actor).unwrap());
+        let enroll = |name: &str, key: u8| {
+            let key = [key; crate::machine_proto::PUBLIC_KEY_BYTES];
+            let request = crate::db::EnrollmentRequest { name, public_key: &key, release: None, collector_version: None, from: None };
+            db.enroll_machine(&token, &request).unwrap().unwrap().fingerprint
+        };
+        let web = enroll("web01", 1);
+        enroll("db01", 2);
+        let as_user = |id: i64, name: &str, write: bool| Mcp {
+            db: &db,
+            caller: Caller::User(crate::db::Account { id, username: name.into(), is_admin: false }),
+            allow_write: write,
+            request_sync: None,
+            inventory: true,
+        };
+        let owner_mcp = as_user(owner, "owner", true);
+        // Who only reads the organization learns nothing of its machines
+        let refused = as_user(reader, "reader", true).call_tool("list_machines", &json!({ "org": "acme" })).unwrap_err().to_string();
+        assert_eq!(refused, as_user(reader, "reader", true).call_tool("list_machines", &json!({ "org": "nowhere" })).unwrap_err().to_string().replace("nowhere", "acme"));
+        assert!(as_user(reader, "reader", true).call_tool("revoke_machine", &json!({ "org": "acme", "machine": "web01" })).is_err());
+        let listed = owner_mcp.call_tool("list_machines", &json!({ "org": "acme" })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        assert_eq!((listed[1]["machine"].as_str(), listed[1]["state"].as_str(), listed[1]["fingerprint"].as_str()), (Some("web01"), Some("waiting"), Some(web.as_str())));
+        // Approving is vouching for the key: another fingerprint approves nothing
+        let approve = |fingerprint: &str| owner_mcp.call_tool("approve_machine", &json!({ "org": "acme", "machine": "web01", "fingerprint": fingerprint, "project": "infra", "group": "web" }));
+        assert!(approve("SHA256:somethingelse").unwrap_err().to_string().contains("nothing was approved"));
+        assert!(owner_mcp.call_tool("approve_machine", &json!({ "org": "acme", "machine": "web01", "project": "infra" })).is_err());
+        assert_eq!(approve(&web).unwrap()["approved"], "web01");
+        let project = db.find_project("acme", "infra").unwrap().unwrap();
+        assert_eq!(db.list_inventory_sources(project).unwrap()[0].group, "web");
+        assert!(approve(&web).is_err());
+        // Refusing is for what waits; revoking for what was approved
+        assert!(owner_mcp.call_tool("refuse_machine", &json!({ "org": "acme", "machine": "web01" })).is_err());
+        assert_eq!(owner_mcp.call_tool("refuse_machine", &json!({ "org": "acme", "machine": "db01" })).unwrap()["refused"], "db01");
+        assert_eq!(owner_mcp.call_tool("revoke_machine", &json!({ "org": "acme", "machine": "web01" })).unwrap()["revoked"], "web01");
+        assert!(owner_mcp.call_tool("revoke_machine", &json!({ "org": "acme", "machine": "web01" })).is_err());
+        let after = owner_mcp.call_tool("list_machines", &json!({ "org": "acme" })).unwrap();
+        assert_eq!((after.as_array().unwrap().len(), after[0]["state"].as_str()), (1, Some("revoked")));
+        // The decisions carry the name of who took them
+        let log = db.list_security_events_of(None, Some("machine_revoked"), 5).unwrap();
+        assert!(log.len() == 1 && log[0].actor == "owner");
+        // Without write access the tools that decide are not there
+        let read_only = as_user(owner, "owner", false).handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "revoke_machine", "arguments": { "org": "acme", "machine": "web01" } } }).to_string()).unwrap();
+        assert!(read_only.get("error").is_some());
+    }
+
+    #[test]
     fn the_tool_surface_is_explicit() {
         // Adding a feature means adding its tool here, deliberately
         let names: Vec<String> = tool_catalog(true).into_iter().map(|(name, _, _)| name).collect();
@@ -1271,11 +1429,12 @@ mod tests {
                 // read
                 "search_cves", "get_cve", "list_vendors", "list_products", "list_weaknesses", "list_projects",
                 "list_reports", "get_report", "list_applications", "list_watchlist",
-                "get_evolution", "get_summary", "get_state_at", "get_audit_log", "list_inventory", "list_notifications",
-                "get_security_log", "database_status",
+                "get_evolution", "get_summary", "get_state_at", "get_audit_log", "list_inventory", "list_machines",
+                "list_notifications", "get_security_log", "database_status",
                 // write
                 "create_project", "subscribe", "unsubscribe", "add_application",
-                "choose_components", "request_sync", "set_cve_status", "update_application_version",
+                "choose_components", "approve_machine", "refuse_machine", "revoke_machine", "request_sync", "set_cve_status",
+                "update_application_version",
             ]
         );
         // Every tool has an implementation: none answers "unknown tool"
@@ -1298,8 +1457,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 18);
-        assert!(!names.contains(&"subscribe"));
+        assert_eq!(names.len(), 19);
+        assert!(!names.contains(&"subscribe") && !names.contains(&"approve_machine"));
         // Among the write tools, those that remove something or decide on a CVE say so: a
         // client asks the person before calling them
         let hints: Vec<(String, bool)> = write_tool_definitions()

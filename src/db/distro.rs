@@ -75,12 +75,22 @@ pub struct DistroAdvisory {
 
 /// Ecosystems whose packages are matched with distribution advisories
 pub fn is_distro_ecosystem(ecosystem: &str) -> bool {
-    ecosystem.starts_with("Debian:")
+    DISTRO_FAMILIES.iter().any(|family| ecosystem.strip_prefix(family).is_some_and(|rest| rest.starts_with(':')))
+}
+
+/// The distributions whose advisories are read. Both order their versions as dpkg does.
+pub const DISTRO_FAMILIES: [&str; 2] = ["Debian", "Ubuntu"];
+
+/// Ubuntu builds its kernel under some two hundred source packages
+/// (`linux-aws-6.8`, `linux-azure`…), each with its own line per CVE: they are
+/// nine advisories out of ten. Only the ones an inventory reports are kept.
+pub fn is_kernel_package(package: &str) -> bool {
+    package == "linux" || package.starts_with("linux-")
 }
 
 /// Compares two package versions of a distribution ecosystem
 pub fn distro_version_cmp(_ecosystem: &str, a: &str, b: &str) -> Ordering {
-    // Debian today; rpm ordering will be chosen here by ecosystem
+    // Debian and Ubuntu today; rpm ordering will be chosen here by ecosystem
     dpkg_version_cmp(a, b)
 }
 
@@ -153,6 +163,14 @@ pub fn dpkg_version_cmp(a: &str, b: &str) -> Ordering {
     ea.cmp(&eb).then_with(|| part(ua, ub)).then_with(|| part(ra, rb))
 }
 
+fn wanted_key(family: &str) -> String {
+    format!("distros.{family}.wanted")
+}
+
+fn wanted_text(wanted: &[(String, Option<String>)]) -> String {
+    wanted.iter().map(|(ecosystem, package)| format!("{ecosystem}\t{}\n", package.as_deref().unwrap_or(""))).collect()
+}
+
 impl Database {
     pub(super) fn migrate_distro(&self) -> Result<()> {
         // Rebuilding `applications` must not cascade to the entries that reference it
@@ -171,17 +189,57 @@ impl Database {
         result
     }
 
-    /// Whether an inventory source reported packages of a distribution
-    pub fn has_distro_components(&self) -> Result<bool> {
+    /// Whether an inventory source reported packages of this distribution
+    pub fn has_distro_components(&self, family: &str) -> Result<bool> {
         Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM inventory_components WHERE ecosystem LIKE 'Debian:%')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM inventory_components WHERE ecosystem LIKE ?1)",
+            params![format!("{family}:%")],
             |r| r.get(0),
         )?)
     }
 
-    pub fn has_distro_advisories(&self) -> Result<bool> {
-        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM distro_advisories)", [], |r| r.get(0))?)
+    pub fn has_distro_advisories(&self, family: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM distro_advisories WHERE ecosystem LIKE ?1)",
+            params![format!("{family}:%")],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// What is kept of the advisories of Ubuntu: the releases the inventories
+    /// report and, of the kernels, the ones they report. One `ecosystem` or
+    /// `ecosystem\tpackage` per line, sorted: when it changes, what is stored
+    /// no longer answers and the advisories are read again.
+    pub fn distro_wanted(&self, family: &str) -> Result<Vec<(String, Option<String>)>> {
+        if family != "Ubuntu" {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn().prepare(
+            "SELECT DISTINCT ecosystem, NULL FROM inventory_components WHERE ecosystem LIKE 'Ubuntu:%'
+             UNION
+             SELECT DISTINCT ecosystem, name FROM inventory_components
+             WHERE ecosystem LIKE 'Ubuntu:%' AND (name = 'linux' OR name LIKE 'linux-%')
+             ORDER BY 1, 2",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// True when the advisories stored for this distribution do not answer for
+    /// what the inventories report: none yet, or kept for something else
+    pub fn distro_advisories_missing(&self, family: &str) -> Result<bool> {
+        if !self.has_distro_components(family)? {
+            return Ok(false);
+        }
+        let wanted = wanted_text(&self.distro_wanted(family)?);
+        // Nothing wanted is recorded for a family that keeps everything
+        let kept = self.get_metadata(&wanted_key(family))?.unwrap_or_default();
+        Ok(wanted != kept || (wanted.is_empty() && !self.has_distro_advisories(family)?))
+    }
+
+    /// Records what the advisories just stored were kept for
+    pub fn set_distro_wanted(&self, family: &str, wanted: &[(String, Option<String>)]) -> Result<()> {
+        self.set_metadata(&wanted_key(family), &wanted_text(wanted))
     }
 
     /// Replaces the advisories of a distribution family ("Debian") and makes
@@ -297,6 +355,8 @@ mod tests {
         // A new delivery replaces the family
         db.replace_distro_advisories("Debian", &[]).unwrap();
         assert!(db.distro_cves("Debian:12", "openssh", "1:9.2p1-2+deb12u2").unwrap().is_empty());
-        assert!(is_distro_ecosystem("Debian:12") && !is_distro_ecosystem("npm"));
+        assert!(is_distro_ecosystem("Debian:12") && is_distro_ecosystem("Ubuntu:24.04:LTS"));
+        assert!(!is_distro_ecosystem("npm") && !is_distro_ecosystem("Ubuntu") && !is_distro_ecosystem("Debianish:1"));
+        assert!(is_kernel_package("linux") && is_kernel_package("linux-aws-6.8") && !is_kernel_package("linuxptp"));
     }
 }

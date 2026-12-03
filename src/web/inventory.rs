@@ -294,10 +294,12 @@ fn git_form(st: &AppState, base: &str, view: &str) -> Markup {
 }
 
 /// The first time an inventory reports system packages, the advisories of
-/// their distribution are not loaded yet: fetch them now rather than at the
-/// next periodic sync (the scheduler rescans the applications afterwards).
+/// their distribution are not loaded yet; and those of Ubuntu are kept for the
+/// releases and the kernels that are reported, so a new one is not covered.
+/// Fetch them now rather than at the next periodic sync (the scheduler
+/// rescans the applications afterwards).
 pub(super) fn ensure_distro_advisories(st: &AppState, db: &Database) {
-    let missing = matches!((db.has_distro_components(), db.has_distro_advisories()), (Ok(true), Ok(false)));
+    let missing = crate::db::DISTRO_FAMILIES.iter().any(|family| db.distro_advisories_missing(family).unwrap_or(false));
     if !missing {
         return;
     }

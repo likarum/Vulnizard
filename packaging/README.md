@@ -1,23 +1,39 @@
-# Installing the collector on a machine
+# The collector on a machine
 
-What a package for Debian will install (see issue #165); until then, by hand:
+`vulnizard-collector` reads the list of installed packages (name and version, nothing else) and
+delivers it to a Vulnizard server, signed with a key generated on the machine. The whole
+procedure is in [docs/inventory.md](https://github.com/likarum/Vulnizard/blob/main/docs/inventory.md#machines).
+
+As root (no `sudo` is needed anywhere), on Debian or Ubuntu:
 
 ```bash
-install -m 0755 vulnizard-collector /usr/bin/vulnizard-collector
-install -D -m 0644 collector.toml /etc/vulnizard-collector/collector.toml
-install -m 0644 vulnizard-collector.service vulnizard-collector.timer /etc/systemd/system/
-install -m 0644 vulnizard-collector.sysusers /usr/lib/sysusers.d/vulnizard-collector.conf
-systemd-sysusers && systemctl daemon-reload
-install -d -m 0700 -o vulnizard-collector -g vulnizard-collector /var/lib/vulnizard-collector
-
-# Enroll as the user of the collector: the key is generated here and never leaves
-sudo -u vulnizard-collector env VULNIZARD_ENROLLMENT_TOKEN=<token> \
-    vulnizard-collector enroll --server https://vulnizard.example.org
-# Once approved in Vulnizard (compare the fingerprint):
-systemctl enable --now vulnizard-collector.timer
+apt install ./vulnizard-collector_amd64.deb
+vulnizard-collector-enroll https://vulnizard.example.org    # asks the enrollment token
+# compare the fingerprint it prints with the one Vulnizard shows, approve the machine there, then
+systemctl start vulnizard-collector.service                 # or wait for the timer
 ```
 
-The service runs as a user of its own with no capability, a read-only
-system, no home, no device, and the network as its only way out
-(`systemd-analyze security vulnizard-collector.service`). It reads
-`/var/lib/dpkg/status`, which anyone may read, and runs no program.
+What the package installs:
+
+| | |
+|---|---|
+| `/usr/bin/vulnizard-collector` | the collector, one static binary |
+| `/usr/sbin/vulnizard-collector-enroll` | enrolls the machine: switches to the user of the collector, turns the timer on |
+| `/etc/vulnizard-collector/collector.toml` | what is collected; `vulnizard-collector --config … --dry-run` prints what would leave |
+| `vulnizard-collector.service`, `.timer` | one delivery four times a day |
+| user `vulnizard-collector`, `/var/lib/vulnizard-collector` | owns the key, the identity and the counter of the machine, and nothing else |
+
+The service runs as that user with no capability, a read-only system, no home, no device, and
+the network as its only way out (`systemd-analyze security vulnizard-collector.service`). It
+reads `/var/lib/dpkg/status`, which anyone may read, and runs no program.
+
+## Building the package
+
+```bash
+# A static binary (musl), then the package; dpkg-deb is the only tool needed
+cargo build --release --locked -p vulnizard-collector --target x86_64-unknown-linux-musl
+packaging/build-deb.sh target/x86_64-unknown-linux-musl/release/vulnizard-collector 0.4.0 amd64 dist
+```
+
+The release workflow does this for amd64 and arm64 and attaches the packages, `SHA256SUMS` and
+`install-collector.sh` to the release.

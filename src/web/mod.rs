@@ -6371,7 +6371,7 @@ mod tests {
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
     const CLASSIFIED_ROUTES: usize = 148;
-    const CLASSIFIED_TOOLS: usize = 26;
+    const CLASSIFIED_TOOLS: usize = 30;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
     fn filled(route: &str) -> String {
@@ -7072,6 +7072,13 @@ mod tests {
         assert_eq!(app.get(page, Some(&outsider)).await.status, StatusCode::NOT_FOUND);
         assert!(app.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
         assert!(!app.get("/orgs/acme", Some(&viewer)).await.body.contains("Manage the machines"));
+        // Who may write in the organization manages its machines, as the owner does
+        let writer = app.register("writer").await;
+        app.post("/orgs/acme/members", Some(&admin), "username=writer&role=editor").await;
+        app.accept_invitations("writer");
+        assert_eq!(app.get(page, Some(&writer)).await.status, StatusCode::OK);
+        assert!(app.get("/orgs/acme", Some(&writer)).await.body.contains("Manage the machines"));
+        assert_eq!(app.post(&format!("{page}/tokens"), Some(&writer), "hours=9999").await.status, StatusCode::BAD_REQUEST);
         assert_eq!(app.post(&format!("{page}/tokens"), Some(&admin), "hours=9999").await.status, StatusCode::BAD_REQUEST);
         let created = app.post(&format!("{page}/tokens"), Some(&admin), "label=fleet&hours=24").await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);

@@ -27,8 +27,13 @@ source is its own group.
 **System packages.** Machines send only the list "package, version, release" (a few kilobytes); no
 scanner and no vulnerability database is installed on them. Vulnizard decides on the server, with
 the distribution's own advisories and version ordering — distributions backport fixes, so upstream
-version ranges would be wrong. Debian is supported (source *Distribution advisories*, fetched from
-OSV as soon as an inventory reports Debian packages). A source can **monitor everything it reports**,
+version ranges would be wrong. **Debian** (11 and later) and **Ubuntu** (the releases in standard
+support, without the Pro archives) are supported: the source *Distribution advisories* fetches
+those of a distribution as soon as an inventory reports packages of it, and never before — Debian's
+from OSV (about 85 MB), Ubuntu's from Canonical (about 70 MB, read in half a minute). Of Ubuntu,
+only the releases that are reported are kept, and of its kernels (some two hundred source
+packages, nine advisories out of ten) only the ones that are installed somewhere: a new release or
+a new kernel in an inventory has the advisories read again at once. A source can **monitor everything it reports**,
 so that the packages of a machine do not have to be ticked one by one; packages with nothing to
 review stay hidden in the *Applications* view.
 
@@ -53,7 +58,7 @@ type = "images"                        # image = "…" references in these files
 files = ["hosts/*/services/*.nix"]
 
 [[collect]]
-type = "dpkg"                          # installed Debian packages: source package + version
+type = "dpkg"                          # installed packages of Debian or Ubuntu: source package + version
 
 [[collect]]
 type = "listening"                     # programs listening on a non-loopback address → exposed
@@ -96,8 +101,12 @@ a source. What it is built to guarantee:
   do anything.
 - **It knows only what it must.** The name of the machine, its release, and the source packages
   with their version. `--dry-run` prints exactly what would leave.
-- **No privilege.** The packaged service (`packaging/`) runs as a user of its own with no
-  capability, a read-only system, no home, no device.
+- **No privilege.** The package runs it as a user of its own with no capability, a read-only
+  system, no home, no device. Nothing of the procedure needs `sudo`: the package is installed by
+  root as any package is, and the enrollment switches by itself to the user of the collector.
+- **Nothing to pull in.** One static binary with no library of the system (TLS by rustls, with
+  the certificate authorities of the system): the same package installs on any Debian or Ubuntu
+  and depends on `ca-certificates` only.
 - **A key that never leaves.** `enroll` generates an Ed25519 key on the machine. The server holds
   the public half only: a copy of its database lets nobody deliver as a machine.
 - **Nobody takes the place of a machine.** Each delivery is signed with the identifier of the
@@ -108,20 +117,40 @@ a source. What it is built to guarantee:
   it sends is kept before that.
 
 **1. An enrollment token** — in the organization, *Machines → Create an enrollment token* (needs
-the permission *manage machines*, which the owner role holds). It expires (an hour to thirty days),
+the permission *manage machines*, which the owner and editor roles hold). It expires (an hour to thirty days),
 can be removed, and gives nothing but the right to ask: it reads nothing and delivers nothing.
 
-**2. On the machine**
+**2. On the machine** (Debian or Ubuntu, amd64 or arm64), as root:
 
 ```bash
-VULNIZARD_ENROLLMENT_TOKEN=… vulnizard-collector enroll --server https://vulnizard.example.org
-vulnizard-collector fingerprint       # prints the fingerprint again
+# The package of the release, checked against the checksums of the release…
+curl -fsSL https://github.com/likarum/Vulnizard/releases/latest/download/install-collector.sh | sh
+# …or by hand: download vulnizard-collector_amd64.deb from the release, then
+apt install ./vulnizard-collector_amd64.deb
+
+vulnizard-collector-enroll https://vulnizard.example.org    # asks the token, without showing it
 ```
 
+`install-collector.sh` is forty lines to read first: it downloads the package and `SHA256SUMS`
+over HTTPS, refuses a package that is not the one listed, and installs it.
+`sh -s -- https://vulnizard.example.org` after the pipe enrolls in the same go;
+`VULNIZARD_COLLECTOR_VERSION` names a release, `VULNIZARD_COLLECTOR_BASE_URL` a mirror of yours.
+The package creates the user `vulnizard-collector`, its directory, the service and its timer
+(off until the machine enrolls), and `/etc/vulnizard-collector/collector.toml`, which lists what
+is collected: the installed packages.
+
+`vulnizard-collector-enroll` generates the key as the user of the collector, asks to be approved,
+prints the fingerprint and turns the timer on. The token is read on the terminal, on the standard
+input or in `$VULNIZARD_ENROLLMENT_TOKEN` — never as an argument — and is not kept. `--name` gives
+another name than the host name; `--ca-file /path/ca.pem` trusts the certificate authority of an
+internal PKI, for the enrollment and for every delivery after it (the file must stay readable by
+the user of the collector; an authority installed in the system needs nothing). The server must
+be reached over HTTPS. `vulnizard-collector fingerprint` prints the fingerprint again.
+
 The key and the identity are kept in `/var/lib/vulnizard-collector` (`--state-dir`), readable by
-the user of the collector only. The token is not kept. `--name` gives another name than the host
-name; `--ca-file` trusts the certificate authority of an internal PKI. The server must be reached
-over HTTPS.
+the user of the collector only. Without the package (another init system, a container), the same
+is done by hand: `vulnizard-collector enroll --server https://… --token-stdin` as the user that
+will deliver, then `vulnizard-collector --config collector.toml` on a schedule.
 
 **3. Approval** — the machine shows in *Machines* of the organization, and a mark beside
 "Vulnizard" tells every member that a machine waits. Destinations that send the event *Machine
@@ -130,7 +159,11 @@ choose the project, the group (machines of a group are triaged together) and whe
 it reports is monitored. This creates the inventory source of the machine in the project.
 
 **4. Deliveries** — the timer runs `vulnizard-collector --config …` four times a day. Until the
-machine is approved, the collector says so and nothing is kept.
+machine is approved, the collector says so and nothing is kept. Right after the approval,
+`systemctl start vulnizard-collector.service` delivers without waiting for the timer.
+
+Removing the package stops the timer; purging it (`apt purge vulnizard-collector`) erases the key:
+revoke the machine in Vulnizard.
 
 **Revoking** a machine refuses its deliveries and its key for good; what it reported stays in the
 project until its inventory source is deleted there. A machine that was reinstalled, or whose key
