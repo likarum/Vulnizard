@@ -10,6 +10,9 @@ set -eu
 
 [ $# -eq 4 ] || { echo "usage: $0 <binary> <version> <amd64|arm64> <output directory>" >&2; exit 2; }
 binary=$1 version=$2 arch=$3 out=$4
+# A version made before its release (0.3.11-staging) sorts before that release
+# for dpkg only when written with a tilde: a hyphen would make it a later revision
+version=$(printf '%s' "$version" | tr - '~')
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT

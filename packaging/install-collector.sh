@@ -8,7 +8,7 @@
 # the one against the other, and installs the package. Nothing else: read it
 # before running it.
 #
-#   VULNIZARD_COLLECTOR_VERSION=0.4.0     a given release instead of the latest
+#   VULNIZARD_COLLECTOR_VERSION=0.4.0     a given release instead of the latest (0.4.1-staging: a pre-release)
 #   VULNIZARD_COLLECTOR_BASE_URL=https://…  another place holding the same files (a mirror of yours)
 set -eu
 

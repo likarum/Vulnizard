@@ -2,6 +2,8 @@ name: Collector package
 
 # Builds the Debian package of the collector for each release and attaches
 # it, with its checksums and the installer, to that release.
+# A pre-release (v0.3.11-staging, the state of staging to try) gets the same
+# files; "releases/latest" keeps pointing at the last published version.
 on:
   release:
     types: [published]
