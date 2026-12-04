@@ -168,7 +168,15 @@ pub(super) fn view(db: &Database, st: &AppState, user: &crate::db::Account, with
             "Nothing it sends is kept until it is approved into a project; it never appears in one by itself."
         }
         @if manages {
-            (enrollment_card(server, true, waiting.is_empty()))
+            (enrollment_card(server, true, waiting.is_empty(), Some(html! {
+                form.row method="post" action="/machines/tokens" {
+                    input type="hidden" name="back" value=(back);
+                    input type="hidden" name="minutes" value=(ONE_LINE_MINUTES);
+                    input type="hidden" name="command" value="1";
+                    (target_select(&for_projects, &for_orgs, selected))
+                    button type="submit" { "Give me the command" }
+                }
+            })))
         } @else {
             p.muted {
                 "Enrolling a machine takes the right to manage machines, which the owner and editor roles hold, "
@@ -281,10 +289,7 @@ pub(super) fn view(db: &Database, st: &AppState, user: &crate::db::Account, with
             form.row method="post" action="/machines/tokens" {
                 input type="hidden" name="back" value=(back);
                 input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
-                select name="target" aria-label="Organization or project" required {
-                    @for p in &for_projects { option value={ "p" (p.0) } selected[selected == Some(p.0)] { (p.2) " — for the project " (p.3) } }
-                    @for org in &for_orgs { option value={ "o" (org.id) } { (org.name) " — any project, chosen at approval" } }
-                }
+                (target_select(&for_projects, &for_orgs, selected))
                 (validity())
                 button type="submit" { "Create an enrollment token" }
             }
@@ -293,16 +298,48 @@ pub(super) fn view(db: &Database, st: &AppState, user: &crate::db::Account, with
     })
 }
 
-/// How long a new token enrolls
-fn validity() -> Markup {
+/// What a token is made for: a project (proposed at approval) or an organization
+fn target_select(projects: &[&(i64, i64, String, String)], orgs: &[&Org], selected: Option<i64>) -> Markup {
     html! {
-        select name="hours" aria-label="Valid for" {
-            option value="1" { "valid 1 hour" }
-            option value="24" selected { "valid 1 day" }
-            option value="168" { "valid 7 days" }
-            option value="720" { "valid 30 days" }
+        select name="target" aria-label="Organization or project" required {
+            @for p in projects { option value={ "p" (p.0) } selected[selected == Some(p.0)] { (p.2) " — for the project " (p.3) } }
+            @for org in orgs { option value={ "o" (org.id) } { (org.name) " — any project, chosen at approval" } }
         }
     }
+}
+
+/// How long a new token enrolls, in minutes
+fn validity() -> Markup {
+    html! {
+        select name="minutes" aria-label="Valid for" {
+            option value="10" { "valid 10 minutes" }
+            option value="60" { "valid 1 hour" }
+            option value="1440" selected { "valid 1 day" }
+            option value="10080" { "valid 7 days" }
+            option value="43200" { "valid 30 days" }
+        }
+    }
+}
+
+/// How long the token of a command pasted on a machine enrolls: the time to
+/// paste it on the machines being installed
+const ONE_LINE_MINUTES: i64 = 10;
+
+/// A word of a shell command: quoted when it holds anything a shell reads
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@%+=,".contains(c));
+    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
+}
+
+/// The command that installs the collector and enrolls the machine in one
+/// go: the installer of this version, given the token and the server
+fn one_line(server: &str, token: &str) -> String {
+    format!(
+        "curl -fsSL {RELEASE}/install-collector.sh | VULNIZARD_COLLECTOR_VERSION={} VULNIZARD_ENROLLMENT_TOKEN={} sh -s -- {}",
+        crate::build_info::VERSION,
+        shell_word(token),
+        shell_word(server)
+    )
 }
 
 /// A token that is not shown until asked: hidden, with a button that shows
@@ -364,11 +401,20 @@ fn tokens_table(tokens: &[EnrollmentToken], back: &str) -> Markup {
 
 /// What to type on a machine to enroll it, where machines are reviewed and
 /// where a token has just been created. Folded when machines wait: they come first.
-fn enrollment_card(server: &str, with_token_link: bool, open: bool) -> Markup {
+fn enrollment_card(server: &str, with_token_link: bool, open: bool, one_line: Option<Markup>) -> Markup {
     html! {
         details.card.enroll #enroll open[open] {
             summary { "Enroll a machine" }
             p.muted { "On the machine (Debian, Ubuntu), as root. Nothing is run with " code { "sudo" } "." }
+            @if let Some(form) = one_line {
+                p { strong { "In one line" } " — a command that installs the collector and asks to be approved, with a token made for it:" }
+                (form)
+                p.muted {
+                    "The token is created when you ask, enrolls for " (ONE_LINE_MINUTES) " minutes and can be pasted on several machines meanwhile. "
+                    "It gives nothing but the right to ask: each machine still waits for approval."
+                }
+                p { strong { "Or step by step" } ", with a token that is typed and never written in a command:" }
+            }
             p { "1. Install the collector:" }
             code.token { "curl -fsSL " (RELEASE) "/install-collector.sh | VULNIZARD_COLLECTOR_VERSION=" (crate::build_info::VERSION) " sh" }
             p.muted {
@@ -442,7 +488,10 @@ pub struct TokenForm {
     #[serde(default)]
     label: String,
     #[serde(default)]
-    hours: String,
+    minutes: String,
+    /// Set by the form that asks for the command to paste: the answer is that command
+    #[serde(default)]
+    command: String,
     /// `o<organization>`: the project is chosen at approval; `p<project>`: proposed to who approves
     #[serde(default)]
     target: String,
@@ -464,11 +513,49 @@ pub async fn token_create(State(st): St, User(user): User, Form(form): Form<Toke
             _ => None,
         }
         .ok_or_else(|| AppError::Bad("Choose an organization or a project whose machines you manage.".into()))?;
-        let hours: i64 = form.hours.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
+        let minutes: i64 = form.minutes.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
+        let command = !form.command.is_empty();
+        let label = if command && form.label.trim().is_empty() { "one-line install" } else { &form.label };
         let token = db
-            .create_enrollment_token(org_id, project, &form.label, hours, &Actor::user(user.id, &user.username))
+            .create_enrollment_token(org_id, project, label, minutes, &Actor::user(user.id, &user.username))
             .map_err(AppError::bad)?;
         let server = st.config.web.base_url.trim_end_matches('/');
+        let lasts = crate::db::lifetime(minutes);
+        if command {
+            let line = one_line(server, &token);
+            return Ok(layout(
+                Nav::PRODUCTS,
+                "Command to enroll a machine",
+                Some(&user),
+                html! {
+                    h1 { "Command to enroll a machine" }
+                    div.card {
+                        p { "On the machine (Debian, Ubuntu), as root, within " strong { (lasts) } ":" }
+                        div.command {
+                            code.token { (line) }
+                            span.secret {
+                                input type="hidden" value=(line);
+                                button type="button" data-secret="copy" title="Copy the command" aria-label="Copy the command" {
+                                    (views::icon("copy")) (views::icon("check"))
+                                }
+                            }
+                        }
+                        p.muted {
+                            "It installs the collector of this version of Vulnizard, checked against the checksums of the release, "
+                            "generates the key of the machine and asks to be approved in " strong { (org) } ". "
+                            "It can be pasted on several machines until the token expires."
+                        }
+                        p.muted {
+                            "The token is written in the command: it stays in the shell history of the machine, where it is worth nothing "
+                            "once expired. It only ever lets a machine ask, and each one waits for your approval — compare its fingerprint. "
+                            "Remove the token in the Machines view to end it sooner."
+                        }
+                    }
+                    p { a.button href={ (back_to(&form.back)) "#waiting" } { "Back to the machines" } }
+                    script src="/static/secret.js" defer {}
+                },
+            ));
+        }
         Ok(layout(
             Nav::PRODUCTS,
             "Enrollment token created",
@@ -478,11 +565,11 @@ pub async fn token_create(State(st): St, User(user): User, Form(form): Form<Toke
                 div.card {
                     code.token { (token) }
                     p.muted {
-                        "It lets machines ask to be approved in " strong { (org) } " for the next " (hours) " hour(s), and nothing else. "
+                        "It lets machines ask to be approved in " strong { (org) } " for the next " (lasts) ", and nothing else. "
                         "It stays readable in the Machines view until it expires or is removed."
                     }
                 }
-                (enrollment_card(server, false, true))
+                (enrollment_card(server, false, true, None))
                 p { a.button href=(back_to(&form.back)) { "Back to the machines" } }
             },
         ))

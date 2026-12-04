@@ -1,5 +1,6 @@
 // Values that are hidden until asked (enrollment tokens): one button shows or
-// hides the value, the other copies it. Without JavaScript the value stays
+// hides the value, the other copies it. The same button copies a command
+// shown beside it. Without JavaScript the value stays
 // hidden; it was shown once when it was created.
 (function () {
   "use strict";
@@ -34,11 +35,12 @@
     }
     copy(input.value).then(
       function () {
+        var title = button.title === "Copied" ? "Copy" : button.title;
         button.classList.add("done");
         button.title = "Copied";
         setTimeout(function () {
           button.classList.remove("done");
-          button.title = "Copy the token";
+          button.title = title;
         }, 1500);
       },
       function () {

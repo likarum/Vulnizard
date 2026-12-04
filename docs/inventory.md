@@ -124,11 +124,19 @@ machines*, which the owner and editor roles hold, on the organization or on a pr
 - made **for a project**, by who manages the machines of that project (its organization is not
   needed): the machines that enroll with it still wait for approval, with that project proposed.
 
-It expires (an hour to thirty days), can be removed, and gives nothing but the right to ask: it reads
+It expires (ten minutes to thirty days), can be removed, and gives nothing but the right to ask: it reads
 nothing and delivers nothing. While it enrolls, the token is listed in that view hidden, with a
 button that shows it and one that copies it (it is kept sealed with the key of the instance, and no
 longer shown once expired). The same view shows the commands below with the address of your instance
 and the collector of its version (*Enroll a machine*).
+
+**In one line.** In the same view, *Give me the command* (under *Enroll a machine*) creates a token
+valid ten minutes for the organization or the project you choose, and shows one command to paste
+on the machine, as root: it does the steps 1 and 2 below with the collector of the version of
+your instance. The token is created when the button is pressed, and the same command can be pasted
+on several machines until it expires; each of them still waits for approval (step 3). The token is
+written in that command, so it stays in the shell history of the machine: it is worth nothing once
+expired, and only ever lets a machine ask. Step by step, the token is typed and written nowhere.
 
 **2. On the machine** (Debian or Ubuntu, amd64 or arm64), as root:
 

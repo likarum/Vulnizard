@@ -63,8 +63,14 @@ CREATE INDEX IF NOT EXISTS idx_machines_source ON machines(source_id);
 /// waits until some are approved or refused
 pub const MAX_PENDING_MACHINES: i64 = 200;
 
-/// How long an enrollment token may live
-pub const ENROLLMENT_TOKEN_HOURS: std::ops::RangeInclusive<i64> = 1..=24 * 30;
+/// How long an enrollment token may live, in minutes: ten minutes (the one
+/// of a command pasted on a machine) to thirty days
+pub const ENROLLMENT_TOKEN_MINUTES: std::ops::RangeInclusive<i64> = 10..=60 * 24 * 30;
+
+/// A lifetime as it is read: "10 min", "24 h"
+pub fn lifetime(minutes: i64) -> String {
+    if minutes % 60 == 0 { format!("{} h", minutes / 60) } else { format!("{minutes} min") }
+}
 
 #[derive(Debug, Clone)]
 pub struct EnrollmentToken {
@@ -270,13 +276,13 @@ impl Database {
 
     // ---------- enrollment tokens ----------
 
-    /// Creates an enrollment token of the organization, valid for `hours`,
+    /// Creates an enrollment token of the organization, valid for `minutes`,
     /// for a project of it when one is named: the machines that enroll with
     /// it still wait for approval, with that project proposed. Returns the
     /// token; it is kept sealed, for who manages the machines to read again.
-    pub fn create_enrollment_token(&self, org_id: i64, project_id: Option<i64>, label: &str, hours: i64, actor: &Actor) -> Result<String> {
-        if !ENROLLMENT_TOKEN_HOURS.contains(&hours) {
-            bail!("An enrollment token lives between one hour and thirty days");
+    pub fn create_enrollment_token(&self, org_id: i64, project_id: Option<i64>, label: &str, minutes: i64, actor: &Actor) -> Result<String> {
+        if !ENROLLMENT_TOKEN_MINUTES.contains(&minutes) {
+            bail!("An enrollment token lives between ten minutes and thirty days");
         }
         let project: Option<String> = match project_id {
             Some(id) => Some(
@@ -296,11 +302,11 @@ impl Database {
         self.conn().execute(
             "INSERT INTO enrollment_tokens (organization_id, project_id, token_hash, token_sealed, label, created_by, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now', ?7))",
-            params![org_id, project_id, hash, self.seal(super::place::ENROLLMENT_TOKEN, &token), label.trim(), actor.name, format!("+{hours} hours")],
+            params![org_id, project_id, hash, self.seal(super::place::ENROLLMENT_TOKEN, &token), label.trim(), actor.name, format!("+{minutes} minutes")],
         )?;
         let org = self.org_name(org_id)?;
         let whom = project.map(|project| format!("{org} for the project {project}")).unwrap_or(org);
-        self.log_security_event(actor, None, "enrollment_token", Some(&format!("created in {whom}, valid {hours} h: {}", label.trim())))?;
+        self.log_security_event(actor, None, "enrollment_token", Some(&format!("created in {whom}, valid {}: {}", lifetime(minutes), label.trim())))?;
         Ok(token)
     }
 
@@ -696,17 +702,17 @@ mod tests {
         let acme = db.create_org("acme", owner).unwrap();
         let globex = db.create_org("globex", owner).unwrap();
         let actor = Actor::user(owner, "owner");
-        assert!(db.create_enrollment_token(acme, None, "x", 0, &actor).is_err());
-        assert!(db.create_enrollment_token(acme, None, "x", 24 * 31, &actor).is_err());
-        let plain = db.create_enrollment_token(acme, None, "fleet", 1, &actor).unwrap();
+        assert!(db.create_enrollment_token(acme, None, "x", 9, &actor).is_err());
+        assert!(db.create_enrollment_token(acme, None, "x", 60 * 24 * 31, &actor).is_err());
+        let plain = db.create_enrollment_token(acme, None, "fleet", 10, &actor).unwrap();
         // Kept sealed: the database holds its hash and a value only the key of the instance opens
         let sealed: String = db.conn().query_row("SELECT token_sealed FROM enrollment_tokens", [], |r| r.get(0)).unwrap();
         assert!(sealed.starts_with("enc:") && !sealed.contains(&plain));
         assert_eq!(db.list_enrollment_tokens(acme).unwrap()[0].token.as_deref(), Some(plain.as_str()));
         // A project of another organization, or one that does not exist, is not what a token is made for
-        assert!(db.create_enrollment_token(globex, Some(999_999), "x", 1, &actor).is_err());
+        assert!(db.create_enrollment_token(globex, Some(999_999), "x", 60, &actor).is_err());
         let token = crate::auth::hash_token(&plain);
-        let other = crate::auth::hash_token(&db.create_enrollment_token(globex, None, "", 1, &actor).unwrap());
+        let other = crate::auth::hash_token(&db.create_enrollment_token(globex, None, "", 60, &actor).unwrap());
         let key = |n: u8| [n; proto::PUBLIC_KEY_BYTES];
         let ask = |token: &str, name: &str, k: u8| {
             let key = key(k);

@@ -746,6 +746,9 @@ table.list th.act { width: 10%; }
 .secret button[aria-pressed="true"] svg.icon:first-child, .secret button.done svg.icon:first-child { display: none; }
 .secret button[aria-pressed="true"] svg.icon + svg.icon, .secret button.done svg.icon + svg.icon { display: inline; }
 .secret button.done { color: var(--ok); border-color: currentColor; }
+.command { display: flex; align-items: flex-start; gap: 8px; }
+.command code.token { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.command .secret { flex: none; }
 details.enroll summary { cursor: pointer; font-weight: 600; font-size: 16px; }
 details.enroll[open] summary { margin-bottom: 12px; }
 details.inline summary { cursor: pointer; list-style: none; }

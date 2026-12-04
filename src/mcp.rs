@@ -1376,7 +1376,7 @@ mod tests {
         db.create_org_project(acme, owner, "infra", None).unwrap();
         db.add_member(acme, "reader", "viewer").unwrap();
         let actor = Actor::user(owner, "owner");
-        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, None, "", 1, &actor).unwrap());
+        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, None, "", 60, &actor).unwrap());
         let enroll = |name: &str, key: u8| {
             let key = [key; crate::machine_proto::PUBLIC_KEY_BYTES];
             let request = crate::db::EnrollmentRequest { name, public_key: &key, release: None, collector_version: None, from: None };

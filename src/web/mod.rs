@@ -7092,7 +7092,7 @@ mod tests {
         let read = app.get(page, Some(&viewer)).await;
         assert_eq!(read.status, StatusCode::OK);
         assert!(read.body.contains("takes the right to manage machines") && !read.body.contains("Create an enrollment token"), "{}", read.body);
-        assert_eq!(app.post(tokens, Some(&viewer), &format!("target=o{acme_id}&hours=24")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&viewer), &format!("target=o{acme_id}&minutes=1440")).await.status, StatusCode::BAD_REQUEST);
         assert!(!app.get(page, Some(&outsider)).await.body.contains("acme"));
         // The page they had in their organization leads to the view: its address is in notifications already sent
         let old = app.get("/orgs/acme/machines", Some(&admin)).await;
@@ -7115,9 +7115,9 @@ mod tests {
         assert!(review.body.contains("id=\"enroll\" open>"), "open while nothing waits");
         assert!(review.body.contains("<a href=\"/product?view=machines\" class=\"active\">Machines</a>"), "the view is in the menu of the products");
         assert!(app.get("/orgs/acme", Some(&writer)).await.body.contains("Manage the machines"));
-        assert_eq!(app.post(tokens, Some(&writer), &format!("target=o{acme_id}&hours=9999")).await.status, StatusCode::BAD_REQUEST);
-        assert_eq!(app.post(tokens, Some(&admin), &format!("target=o{acme_id}&hours=9999")).await.status, StatusCode::BAD_REQUEST);
-        let created = app.post(tokens, Some(&admin), &format!("target=o{acme_id}&label=fleet&hours=24")).await;
+        assert_eq!(app.post(tokens, Some(&writer), &format!("target=o{acme_id}&minutes=99999")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&admin), &format!("target=o{acme_id}&minutes=99999")).await.status, StatusCode::BAD_REQUEST);
+        let created = app.post(tokens, Some(&admin), &format!("target=o{acme_id}&label=fleet&minutes=1440")).await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
         // It is read again where the machines are managed: hidden until asked, with a button that shows it and one that copies it
@@ -7127,6 +7127,33 @@ mod tests {
         assert!(app.get("/static/secret.js", None).await.body.contains("data-secret"));
         // Who does not manage the machines reads none of it
         assert!(!app.get(page, Some(&viewer)).await.body.contains(&token));
+        // In one line: asked with a button (never by opening the page), a token of ten minutes written
+        // in the command that installs the collector of this version and enrolls at this server
+        assert!(managed.contains("name=\"command\" value=\"1\"") && managed.contains("name=\"minutes\" value=\"10\""), "{managed}");
+        assert!(!managed.contains("VULNIZARD_ENROLLMENT_TOKEN"), "no token is made by reading the page");
+        assert_eq!(app.post(tokens, Some(&viewer), &format!("target=o{acme_id}&minutes=10&command=1")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&admin), &format!("target=o{acme_id}&minutes=9&command=1")).await.status, StatusCode::BAD_REQUEST);
+        let before = db.list_all_enrollment_tokens().unwrap().len();
+        let line = app.post(tokens, Some(&admin), &format!("target=o{acme_id}&minutes=10&command=1")).await;
+        assert_eq!(line.status, StatusCode::OK, "{}", line.body);
+        let made = db.list_all_enrollment_tokens().unwrap();
+        assert_eq!(made.len(), before + 1);
+        let quick = made.iter().find(|t| t.label == "one-line install").expect("labelled for what it is");
+        let quick_token = quick.token.clone().unwrap();
+        let command = format!(
+            "curl -fsSL https://github.com/likarum/Vulnizard/releases/download/v{0}/install-collector.sh | VULNIZARD_COLLECTOR_VERSION={0} VULNIZARD_ENROLLMENT_TOKEN={quick_token} sh -s -- {server}",
+            crate::build_info::VERSION
+        );
+        assert!(line.body.contains(&format!("<code class=\"token\">{command}</code>")), "{}", line.body);
+        assert!(line.body.contains(&format!("<input type=\"hidden\" value=\"{command}\">")) && line.body.contains("title=\"Copy the command\""));
+        assert!(line.body.contains("within <strong>10 min</strong>") && line.body.contains("src=\"/static/secret.js\""));
+        // Ten minutes, not more
+        let left: i64 = db
+            .conn()
+            .query_row("SELECT CAST(strftime('%s', expires_at) - strftime('%s', 'now') AS INTEGER) FROM enrollment_tokens WHERE id = ?1", [quick.id], |r| r.get(0))
+            .unwrap();
+        assert!((590..=600).contains(&left), "{left}");
+        db.conn().execute("DELETE FROM enrollment_tokens WHERE id = ?1", [quick.id]).unwrap();
 
         // ---- Enrollment: a token, a key the machine holds, a name of its own ----
         let web01 = TestMachine::new();
@@ -7274,11 +7301,11 @@ mod tests {
         let overview = app.get(page, Some(&admin)).await.body;
         assert!(overview.contains(&format!("<option value=\"o{acme_id}\">acme — any project")));
         assert!(overview.contains(&format!("<option value=\"p{fleet_id}\">acme — for the project fleet")));
-        for refused in ["target=o999999&hours=24", "target=x&hours=24", "target=p999999&hours=24", "target=&hours=24"] {
+        for refused in ["target=o999999&minutes=1440", "target=x&minutes=1440", "target=p999999&minutes=1440", "target=&minutes=1440"] {
             assert_eq!(app.post(tokens, Some(&admin), refused).await.status, StatusCode::BAD_REQUEST, "{refused}");
         }
         let fleet_view = "/product/acme/fleet?view=machines";
-        let created = app.post(tokens, Some(&admin), &format!("target=p{fleet_id}&label=for-fleet&hours=24")).await;
+        let created = app.post(tokens, Some(&admin), &format!("target=p{fleet_id}&label=for-fleet&minutes=1440")).await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         let for_fleet = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
         let listed = app.get(fleet_view, Some(&admin)).await.body;
@@ -7306,15 +7333,15 @@ mod tests {
         assert!(kept.contains("Waiting for approval (1)") && kept.contains(&db02.fingerprint()) && !kept.contains(&reinstalled.fingerprint()), "{kept}");
         assert!(kept.contains(&format!("readonly value=\"{for_fleet}\"")) && !kept.contains(&format!("value=\"o{acme_id}\"")));
         assert!(kept.contains(&format!("<a class=\"waiting\" href=\"/product?view=machines#waiting\"")), "the mark leads who may decide");
-        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=o{acme_id}&hours=24")).await.status, StatusCode::BAD_REQUEST);
-        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=p{}&hours=24", project)).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=o{acme_id}&minutes=1440")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=p{}&minutes=1440", project)).await.status, StatusCode::BAD_REQUEST);
         assert_eq!(app.post(&format!("/machines/{web01_again}/approve"), Some(&keeper), &format!("project_id={fleet_id}")).await.status, StatusCode::NOT_FOUND);
         assert_eq!(app.post(&format!("/machines/{web01_again}/refuse"), Some(&keeper), "").await.status, StatusCode::NOT_FOUND);
         // Into its project, and no other
         assert_eq!(app.post(&format!("/machines/{db02_id}/approve"), Some(&keeper), &format!("project_id={}", project)).await.status, StatusCode::BAD_REQUEST);
         assert_eq!(app.post(&format!("/machines/{db02_id}/approve"), Some(&keeper), &format!("project_id={fleet_id}")).await.status, StatusCode::SEE_OTHER);
         assert_eq!(db.list_inventory_sources(fleet_id).unwrap().len(), 1);
-        let own = app.post(tokens, Some(&keeper), &format!("target=p{fleet_id}&label=mine&hours=1")).await;
+        let own = app.post(tokens, Some(&keeper), &format!("target=p{fleet_id}&label=mine&minutes=60")).await;
         assert_eq!(own.status, StatusCode::OK, "{}", own.body);
         // It removes the tokens of its project and revokes the machines that deliver to it
         let for_fleet_id: i64 = db.conn().query_row("SELECT id FROM enrollment_tokens WHERE label = 'for-fleet'", [], |r| r.get(0)).unwrap();
@@ -7332,7 +7359,7 @@ mod tests {
         closed.post("/orgs", Some(&admin), "name=acme").await;
         let shut = closed.get("/product?view=machines", Some(&admin)).await.body;
         assert!(shut.contains("closed on this instance") && !shut.contains(">Machines</a>"), "{shut}");
-        assert_eq!(closed.post("/machines/tokens", Some(&admin), "target=o1&hours=24").await.status, StatusCode::NOT_FOUND);
+        assert_eq!(closed.post("/machines/tokens", Some(&admin), "target=o1&minutes=1440").await.status, StatusCode::NOT_FOUND);
         assert_eq!(TestMachine::new().enroll(&closed, "x", "web01").await.status, StatusCode::NOT_FOUND);
         assert!(!closed.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
 
@@ -7344,7 +7371,7 @@ mod tests {
         let db = Database::connect(&app.db_path).unwrap();
         let project = db.find_project("acme", "infra").unwrap().unwrap();
         let acme_id: i64 = db.conn().query_row("SELECT id FROM organizations WHERE name = 'acme'", [], |r| r.get(0)).unwrap();
-        let created = app.post("/machines/tokens", Some(&admin), &format!("target=o{acme_id}&hours=1")).await;
+        let created = app.post("/machines/tokens", Some(&admin), &format!("target=o{acme_id}&minutes=60")).await;
         let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
         let web01 = TestMachine::new();
         assert_eq!(web01.enroll(&app, &token, "web01").await.status, StatusCode::OK);

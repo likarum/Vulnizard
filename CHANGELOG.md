@@ -54,6 +54,13 @@ before 1.0, a minor version may change behaviour.
   those of a project only creates tokens for it, approves into it the machines those tokens
   enrolled, and revokes the machines that deliver to it. A reader of a project sees the machines
   that deliver to it.
+- **A machine installed and enrolled in one line**: in the view *Machines*, *Give me the command*
+  creates an enrollment token valid ten minutes, for the organization or the project chosen, and
+  shows the command to paste on the machine as root, with a button that copies it: it installs
+  the collector of the version that runs and asks to be approved. The token is made when the
+  button is pressed, never by opening the page, and can be pasted on several machines until it
+  expires; each machine still waits for approval. An enrollment token now lives ten minutes to
+  thirty days (it was an hour at least).
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a
   token that still enrolls is listed hidden, with a button that shows it and one that copies it;
   it is kept sealed with the key of the instance, and no longer shown once expired. A token can be
