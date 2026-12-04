@@ -453,6 +453,8 @@ table.fit col.name { width: 20%; }
 table.fit col.app { width: 16%; }
 table.fit col.who { width: 13%; }
 table.fit col.project { width: 11%; }
+table.fit col.machine { width: 11%; }
+table.fit td.machine { overflow-wrap: anywhere; }
 table.fit col.wide { width: 30%; }
 /* A version in its field, with the button updating it */
 table.fit col.version { width: 248px; }
@@ -507,7 +509,7 @@ table.dense col.project { width: 10%; }
 /* Between a phone and a small laptop, a list of all projects has no room left
    for a text beside the project and the deadline: the page of the CVE has it */
 @media (min-width: 761px) and (max-width: 899px) {
-  table.triage:has(col.project) col.desc { visibility: collapse; }
+  table.triage:has(col.project) col.desc, table.triage:has(col.machine) col.desc { visibility: collapse; }
 }
 
 /* Between the phone layout and a wide window: tighter cells, a date over its

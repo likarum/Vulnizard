@@ -116,16 +116,19 @@ a source. What it is built to guarantee:
 - **Nothing appears by itself.** A machine waits until someone approves it into a project; nothing
   it sends is kept before that.
 
-**1. An enrollment token** — in the organization, *Machines → Create an enrollment token* (needs
-the permission *manage machines*, which the owner and editor roles hold). It expires (an hour to thirty days),
-can be removed, and gives nothing but the right to ask: it reads nothing and delivers nothing.
-It can be made **for a project** of the organization: the machines that enroll with it still wait
-for approval, with that project proposed to who approves. While it enrolls, the token is listed on
-that page hidden, with a button that shows it and one that copies it (it is kept sealed with the key
-of the instance, and no longer shown once expired). An administrator finds the tokens of the
-organizations whose machines they manage, and creates them, in *Admin → Machines*.
-The same page shows the commands below with the address of your instance and the collector of its
-version (*Enroll a machine*).
+**1. An enrollment token** — in the view *Machines* of the products (the menu line of *My products*,
+which follows the project selector), *Create an enrollment token*. It takes the permission *manage
+machines*, which the owner and editor roles hold, on the organization or on a project:
+
+- made **for an organization**, by who manages its machines: the project is chosen at approval;
+- made **for a project**, by who manages the machines of that project (its organization is not
+  needed): the machines that enroll with it still wait for approval, with that project proposed.
+
+It expires (an hour to thirty days), can be removed, and gives nothing but the right to ask: it reads
+nothing and delivers nothing. While it enrolls, the token is listed in that view hidden, with a
+button that shows it and one that copies it (it is kept sealed with the key of the instance, and no
+longer shown once expired). The same view shows the commands below with the address of your instance
+and the collector of its version (*Enroll a machine*).
 
 **2. On the machine** (Debian or Ubuntu, amd64 or arm64), as root:
 
@@ -159,8 +162,9 @@ the user of the collector only. Without the package (another init system, a cont
 is done by hand: `vulnizard-collector enroll --server https://… --token-stdin` as the user that
 will deliver, then `vulnizard-collector --config collector.toml` on a schedule.
 
-**3. Approval** — the machine shows in *Machines* of the organization, and a mark beside
-"Vulnizard" tells every member that a machine waits. Destinations that send the event *Machine
+**3. Approval** — the machine shows in the view *Machines*, to who manages the machines of its
+organization or of the project its token was made for (who manages a project only approves into
+that project), and a mark beside "Vulnizard" tells every member that a machine waits. Destinations that send the event *Machine
 waiting for approval* are told. Compare the fingerprint with the one the machine printed, then
 choose the project, the group (machines of a group are triaged together) and whether everything
 it reports is monitored. This creates the inventory source of the machine in the project.

@@ -12,6 +12,7 @@ before 1.0, a minor version may change behaviour.
   upgrade, marked beta. Nothing is collected until an owner or editor creates a source or an
   enrollment token. To keep it closed, set `[inventory] enabled = false`. The inventory sources
   now carry the beta mark, as the machines do (`inventory` in `database_status` and `/api/beta`).
+- **Schema v46**: an index on what reports an application. Immediate.
 - **Schema v45**: an enrollment token is kept sealed with the key of the instance and may name a
   project (two columns). Immediate. A token created by a staging build before v45 is known by its
   hash only: it still enrolls, but is not shown again.
@@ -45,16 +46,23 @@ before 1.0, a minor version may change behaviour.
   reinstalled machine enrolls again with a new one. Enrollment, approval, revocation and every
   refusal are written in the security log.
 - **Permission "manage machines"**, held by the owner and editor roles and available to composed
-  roles: the page *Machines* of an organization (waiting, approved, revoked, enrollment tokens).
-  The page gives the commands to type on a machine to enroll it, with the address of the
-  instance and the collector of the version that runs, folded as soon as a machine waits.
+  roles, on an organization or on a project. Machines are a view of the products, *Machines*, in
+  the menu line of *My products*: it follows the project selector and shows what waits, what
+  delivers, the enrollment tokens, and the commands to type on a machine to enroll it (with the
+  address of the instance and the collector of the version that runs), folded as soon as a
+  machine waits. Who manages the machines of an organization decides for all of them; who manages
+  those of a project only creates tokens for it, approves into it the machines those tokens
+  enrolled, and revokes the machines that deliver to it. A reader of a project sees the machines
+  that deliver to it.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a
   token that still enrolls is listed hidden, with a button that shows it and one that copies it;
   it is kept sealed with the key of the instance, and no longer shown once expired. A token can be
   made for a project of the organization: the machine still waits for approval, with that project
-  proposed to who approves (`asked_project` in `list_machines`). Administrators create and read,
-  in *Admin → Machines*, the tokens of the organizations whose machines they manage.
-  The administrators of the instance have a read-only overview in *Admin → Machines*.
+  proposed to who approves (`asked_project` in `list_machines`).
+- **A Machine column in the lists of vulnerabilities**, when an application is reported by
+  machines or other inventory sources: the first two names, the others in the title; it sorts and
+  filters. With both the machine and the project shown, the description gives its place (the page
+  of the CVE has it). `list_watchlist` gives `machines` too.
 - **Machines by MCP**: `list_machines`, and with write access `approve_machine` (which must state
   the fingerprint that was compared), `refuse_machine` and `revoke_machine`, for who may manage
   the machines of the organization; present when the inventory is enabled.

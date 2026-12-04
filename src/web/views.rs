@@ -12,11 +12,13 @@ pub fn enc(s: &str) -> String {
 }
 
 /// Views of the "products" side, in navigation order: (key, label)
-pub const PRODUCT_VIEWS: [(&str, &str); 7] = [
+pub const PRODUCT_VIEWS: [(&str, &str); 8] = [
     ("overview", "Overview"),
     ("vulnerabilities", "Vulnerabilities"),
     ("overdue", "Overdue"),
     ("applications", "Applications"),
+    // Shown while the inventory is open on the instance
+    ("machines", "Machines"),
     ("subscriptions", "Subscriptions"),
     ("history", "History"),
     ("audit", "Audit"),
@@ -91,8 +93,10 @@ pub struct PageContext {
     pub defects: usize,
     /// Machines waiting for approval in the organizations of the account
     pub machines_waiting: usize,
-    /// One of those organizations where the account may approve them: where the mark leads
-    pub machines_org: Option<String>,
+    /// The account may approve or refuse one of them: the mark leads to the Machines view
+    pub machines_decide: bool,
+    /// The inventory is open on the instance: the Machines view is in the menu
+    pub inventory: bool,
 }
 
 impl PageContext {
@@ -363,14 +367,14 @@ fn defect_mark(count: usize, admin: bool) -> Markup {
 
 /// The mark of the header when machines wait for approval (#161): everyone of
 /// the organization sees that some wait; who may approve them is led to them
-fn machines_mark(count: usize, org: Option<&str>) -> Markup {
+fn machines_mark(count: usize, decides: bool) -> Markup {
     let waits = format!("{count} machine{} waiting for approval", if count == 1 { " is" } else { "s are" });
     html! {
-        @if let Some(org) = org {
+        @if decides {
             @let name = format!("{waits}: approve or refuse");
-            a.waiting href={ "/orgs/" (enc(org)) "/machines#waiting" } title=(name) aria-label=(name) { (icon("machine")) (count) }
+            a.waiting href={ (super::machines::MACHINES) "#waiting" } title=(name) aria-label=(name) { (icon("machine")) (count) }
         } @else {
-            @let name = format!("{waits}. Who manages the machines of the organization can approve.");
+            @let name = format!("{waits}. Who manages the machines of the organization or of the project can approve.");
             span.waiting role="img" title=(name) aria-label=(name) { (icon("machine")) (count) }
         }
     }
@@ -456,7 +460,7 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                             // A build made before its release says so where nobody can miss it
                             @if let Some(channel) = crate::build_info::channel() { (channel_mark(channel)) }
                             @if ctx.defects > 0 { (defect_mark(ctx.defects, u.is_admin)) }
-                            @if ctx.machines_waiting > 0 { (machines_mark(ctx.machines_waiting, ctx.machines_org.as_deref())) }
+                            @if ctx.machines_waiting > 0 { (machines_mark(ctx.machines_waiting, ctx.machines_decide)) }
                         }
                         div.user {
                             (mode_toggle())
@@ -496,7 +500,7 @@ fn layout_with(nav: Nav, title: &str, user: Option<&Account>, refresh: Option<St
                                     // Where the account is executive, the Overview is all there is
                                     @let lists = ctx.can_list(scope);
                                     @for (key, label) in PRODUCT_VIEWS {
-                                        @if lists || key == "overview" {
+                                        @if (lists || key == "overview") && (key != "machines" || ctx.inventory) {
                                             a href=(product_url(scope, key)) class=[(on_products && view == key).then_some("active")] { (label) }
                                         }
                                     }
@@ -953,12 +957,13 @@ pub fn project_changes(changes: &[ProjectChange], show_project: bool) -> Markup 
 /// Searchable text and sort keys of a watchlist entry
 pub fn triage_text(item: &TriageItem) -> String {
     format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {}",
         item.cve_id,
         item.app_name,
         item.app_version.as_deref().unwrap_or(""),
         item.project,
         item.group,
+        item.machines.join(" "),
         item.description.as_deref().unwrap_or("")
     )
 }
@@ -969,6 +974,7 @@ pub fn triage_key(item: &TriageItem, column: &str) -> Option<SortKey> {
         "cvss" => Some(SortKey::opt(item.cvss)),
         "app" => Some(SortKey::text(&item.app_name)),
         "project" => Some(SortKey::text(&item.project)),
+        "machine" => Some(SortKey::text(&item.machines.join(" "))),
         "status" => Some(SortKey::text(&item.status)),
         // The nearest deadline first, the most overdue before all
         "due" => Some(SortKey::opt(item.deadline.and_then(|d| d.days_left()).map(|days| days as f64))),
@@ -979,8 +985,29 @@ pub fn triage_key(item: &TriageItem, column: &str) -> Option<SortKey> {
 /// Columns of a list of vulnerabilities to decide on. Their widths are set
 /// by the stylesheet (`table.fit`): the table is as wide as its box at any
 /// window width, and it is the long texts that wrap.
-pub fn triage_columns(show_project: bool, middle: &str) -> Markup {
-    columns(&format!("cve cvss app project {middle} actions"), show_project)
+pub fn triage_columns(show_project: bool, show_machine: bool, middle: &str) -> Markup {
+    columns(&format!("cve cvss app {}project {middle} actions", if show_machine { "machine " } else { "" }), show_project)
+}
+
+/// True when a list has something to say in its Machine column: one of its
+/// applications is reported by a machine or another inventory source
+pub fn reported_by_machines(items: &[TriageItem]) -> bool {
+    items.iter().any(|item| !item.machines.is_empty())
+}
+
+/// The machines that report the application of an entry: the first two, and
+/// how many more; the title names them all
+pub fn machines_cell(item: &TriageItem) -> Markup {
+    let all = item.machines.join(", ");
+    html! {
+        td.machine title=(all) {
+            @for (i, name) in item.machines.iter().take(2).enumerate() {
+                @if i > 0 { ", " }
+                (name)
+            }
+            @if item.machines.len() > 2 { " " span.muted { "+" (item.machines.len() - 2) } }
+        }
+    }
 }
 
 /// Column group of a list sized by the stylesheet (`table.fit`): one word per
@@ -1020,14 +1047,18 @@ pub fn triage_table(
     listing: Option<&Listing>,
     actions: impl Fn(&TriageItem) -> Markup,
 ) -> Markup {
+    let show_machine = reported_by_machines(items);
+    // With both the machine and the project, the text has no room left: the page of the CVE has it
+    let show_text = !(show_machine && show_project);
     html! {
         table.list.triage.fit {
-            (triage_columns(show_project, "due desc"))
+            (triage_columns(show_project, show_machine, if show_text { "due desc" } else { "due" }))
             thead {
                 tr {
                     (th(listing, "cve", "CVE")) (th(listing, "cvss", "CVSS")) (th(listing, "app", "Application"))
+                    @if show_machine { (th(listing, "machine", "Machine")) }
                     @if show_project { (th(listing, "project", "Project")) }
-                    (th(listing, "due", "Due")) th { "Description" } th {}
+                    (th(listing, "due", "Due")) @if show_text { th { "Description" } } th {}
                 }
             }
             tbody {
@@ -1041,6 +1072,7 @@ pub fn triage_table(
                         }
                         td.nowrap.cvss { (cvss_badge(item.cvss)) }
                         td.app { (item.app_name) " " span.muted { (item.app_version.as_deref().unwrap_or("")) } @if !item.group.is_empty() { div { span.tag title="Group of inventory sources this decision holds for" { (item.group) } } } }
+                        @if show_machine { (machines_cell(item)) }
                         @if show_project {
                             td.project {
                                 a href={ "/orgs/" (enc(&item.org)) "/projects/" (enc(&item.project)) } title=(item.project) { (item.project) }
@@ -1048,12 +1080,14 @@ pub fn triage_table(
                         }
                         (due_cell(item))
                         // The title gives the text back where a narrow window cuts it after a few lines
-                        td.desc { @if !description.is_empty() { div.clamp title=(truncate(description, 160)) { (truncate(description, 160)) } } }
+                        @if show_text {
+                            td.desc { @if !description.is_empty() { div.clamp title=(truncate(description, 160)) { (truncate(description, 160)) } } }
+                        }
                         td.right.actions { (actions(item)) }
                     }
                 }
                 @if items.is_empty() {
-                    tr { td colspan=(if show_project { "7" } else { "6" }) .muted { "Nothing to review." } }
+                    tr { td colspan=(5 + usize::from(show_text) + usize::from(show_project) + usize::from(show_machine)) .muted { "Nothing to review." } }
                 }
             }
         }
@@ -1135,8 +1169,17 @@ mod tests {
             detected_at: "2026-01-01 00:00:00".into(),
             decided_at: None,
             accepted_until: None,
+            machines: Vec::new(),
             deadline: None,
         };
+        // Added by hand: no Machine column. Reported by machines: the first two are named, the title names them all
+        assert!(!triage_table(std::slice::from_ref(&item), true, None, |_| html! {}).into_string().contains("Machine"));
+        let reported = TriageItem { machines: vec!["db01".into(), "web01".into(), "web02".into()], ..item.clone() };
+        let with_machines = triage_table(&[reported.clone(), item.clone()], true, None, |_| html! {}).into_string();
+        assert!(with_machines.contains("<col class=\"app\"><col class=\"machine\"><col class=\"project\">") && with_machines.contains("<th>Machine</th>"), "{with_machines}");
+        assert!(with_machines.contains("<td class=\"machine\" title=\"db01, web01, web02\">db01, web01 <span class=\"muted\">+1</span></td>"));
+        assert!(with_machines.contains("<td class=\"machine\" title=\"\"></td>"), "an application added by hand keeps the column empty");
+        assert!(triage_text(&reported).contains("web02") && triage_key(&reported, "machine").is_some());
         let today = chrono::NaiveDate::from_ymd_opt(2026, 2, 5).unwrap();
         let delays = crate::deadlines::Delays::default();
         // High and known exploited: 14 days from January 1st, so 21 days late on February 5th
@@ -1168,7 +1211,7 @@ mod tests {
         assert!(one.contains("<col class=\"app\"><col class=\"due\"><col class=\"desc\">") && !one.contains("class=\"project\""));
         let empty = triage_table(&[], false, None, |_| html! {}).into_string();
         assert!(empty.contains("colspan=\"6\"") && empty.contains("Nothing to review."));
-        assert!(triage_columns(true, "decision").into_string().contains("<col class=\"project\"><col class=\"decision\"><col class=\"actions\">"));
+        assert!(triage_columns(true, false, "decision").into_string().contains("<col class=\"project\"><col class=\"decision\"><col class=\"actions\">"));
 
         // The stylesheet fixes the layout, sizes every named column and lets long words break
         let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();

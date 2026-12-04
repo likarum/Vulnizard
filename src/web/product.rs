@@ -216,6 +216,16 @@ impl Scope {
         self.project.as_ref().map(|(_, p)| p.id)
     }
 
+    /// Where the Machines view is opened
+    fn machines(&self) -> super::machines::Within<'_> {
+        super::machines::Within {
+            project: self.project.as_ref().map(|(org, project)| (org.id, project.id)),
+            org: self.org.as_deref(),
+            url: self.url("machines"),
+            readable: self.summaries.iter().map(|p| p.id).collect(),
+        }
+    }
+
     fn names(&self) -> Option<(&str, &str)> {
         self.project.as_ref().map(|(o, p)| (o.name.as_str(), p.name.as_str()))
     }
@@ -328,6 +338,7 @@ fn render(
         "vulnerabilities" => ("Vulnerabilities", vulnerabilities(db, user, &scope, q)?),
         "overdue" => ("Overdue", overdue(db, user, &scope, q)?),
         "applications" => ("Applications", applications(db, st, user, &scope, q)?),
+        "machines" => ("Machines", super::machines::view(db, st, user, &scope.machines())?),
         "subscriptions" => ("Subscriptions", subscriptions(db, user, &scope)?),
         "history" => ("History", history(db, user, &scope, q)?),
         "audit" => ("Audit", audit(db, user, &scope, q)?),
@@ -947,10 +958,12 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
         (listing.filter_box("Filter: CVE, application, project, text…", items.len(), total))
         @if handled {
             table.list.fit.decided {
-                (views::triage_columns(scope.all(), "decision"))
+                @let show_machine = views::reported_by_machines(&items);
+                (views::triage_columns(scope.all(), show_machine, "decision"))
                 thead {
                     tr {
                         (listing.th("cve", "CVE")) (listing.th("cvss", "CVSS")) (listing.th("app", "Application"))
+                        @if show_machine { (listing.th("machine", "Machine")) }
                         @if scope.all() { (listing.th("project", "Project")) }
                         (listing.th("status", "Decision")) th {}
                     }
@@ -965,6 +978,7 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                             }
                             td.nowrap.cvss { (views::cvss_badge(item.cvss)) }
                             td.app { (item.app_name) " " span.muted { (item.app_version.as_deref().unwrap_or("")) } @if !item.group.is_empty() { div { span.tag title="Group of inventory sources this decision holds for" { (item.group) } } } }
+                            @if show_machine { (views::machines_cell(item)) }
                             @if scope.all() { td.project { a href=(product_url(Some((&item.org, &item.project)), "vulnerabilities")) title=(item.project) { (item.project) } } }
                             td {
                                 (status_badge(&item.status))
@@ -975,7 +989,7 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                             }
                         }
                     }
-                    @if items.is_empty() { tr { td colspan=(if scope.all() { "6" } else { "5" }) .muted { "No decision yet." } } }
+                    @if items.is_empty() { tr { td colspan=(5 + usize::from(scope.all()) + usize::from(show_machine)) .muted { "No decision yet." } } }
                 }
             }
             p.muted { "Who decided what, and why: see " a href=(scope.url("audit")) { "Audit" } "." }

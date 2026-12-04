@@ -84,6 +84,9 @@ database behind the three-line button, which unrolls them as a menu over the pag
     each line is saved by the disk at its end; the disk at the head of the column, or Enter in a
     field, saves every version that was changed. Then the **inventory sources** of the project and the checklist of
     what they discovered (see *Collecting what is deployed*)
+  - *Machines* (beta, while the inventory is open): the machines that enrolled with
+    `vulnizard-collector` — those waiting for approval, those that deliver, the enrollment tokens
+    and how to enroll one. See [Collecting what is deployed](inventory.md).
   - *Subscriptions*: vendors or products whose every CVE change you follow, without a version:
     the changes go into the daily reports and the notifications. An application, with its
     version, feeds the list of vulnerabilities instead

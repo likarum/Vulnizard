@@ -80,6 +80,10 @@ pub struct TriageItem {
     pub decided_at: Option<String>,
     /// Last day an accepted risk holds, when it was accepted until a day
     pub accepted_until: Option<String>,
+    /// The machines and other inventory sources that report the application
+    /// (none: it was added by hand)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
     /// Where the entry stands against its remediation deadline today, with
     /// the delays of its organization (see `crate::deadlines`)
     pub deadline: Option<crate::deadlines::Deadline>,
@@ -453,7 +457,10 @@ const TRIAGE_SELECT: &str = "
     SELECT w.id, w.cve_id, w.status, w.priority, a.name, a.version, o.name, p.name,
            c.cvss_v3_score, COALESCE(c.kev_known_exploited, 0), c.description, a.grp, w.version_unknown,
            w.created_at, CASE WHEN w.status != 'untreated' THEN COALESCE(w.treated_at, w.updated_at) END,
-           w.accepted_until
+           w.accepted_until,
+           (SELECT GROUP_CONCAT(name, char(10)) FROM (
+                SELECT DISTINCT s.name FROM inventory_components ic
+                JOIN inventory_sources s ON s.id = ic.source_id WHERE ic.application_id = a.id ORDER BY s.name))
     FROM watchlist_entries w
     JOIN applications a ON a.id = w.app_id
     JOIN projects p ON p.id = a.project_id
@@ -481,6 +488,7 @@ fn triage_row(r: &rusqlite::Row) -> rusqlite::Result<TriageItem> {
         detected_at: r.get(13)?,
         decided_at: r.get(14)?,
         accepted_until: r.get(15)?,
+        machines: r.get::<_, Option<String>>(16)?.map(|names| names.lines().map(str::to_string).collect()).unwrap_or_default(),
         deadline: None,
     })
 }

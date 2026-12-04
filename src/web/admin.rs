@@ -43,7 +43,6 @@ pub(super) fn admin_tabs(active: &str) -> maud::Markup {
         ("/admin/mcp", "MCP", active == "mcp"),
         ("/admin/users", "Users", active == "users"),
         ("/admin/roles", "Roles", active == "roles"),
-        ("/admin/machines", "Machines", active == "machines"),
         ("/admin/sso", "Single sign-on", active == "sso"),
         ("/admin/security", "Security log", active == "security"),
     ])

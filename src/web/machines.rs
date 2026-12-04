@@ -12,9 +12,8 @@ use axum::Json;
 use maud::{html, Markup};
 use serde_json::{json, Value};
 
-use super::admin::{admin_tabs, require_admin};
-use super::pages::{load_org, redirect, require, ActionResult, HtmlResult};
-use super::views::{self, enc, layout, Nav};
+use super::pages::{redirect, ActionResult, HtmlResult};
+use super::views::{self, layout, Nav};
 use super::{blocking, AppError, AppState, ClientAddr, St, User};
 use crate::auth;
 use crate::db::{Actor, Database, EnrollRefusal, EnrollmentRequest, EnrollmentToken, Machine, Org};
@@ -30,16 +29,6 @@ fn require_enabled(st: &AppState) -> Result<(), AppError> {
     }
 }
 
-fn org_base(org: &Org) -> String {
-    format!("/orgs/{}/machines", enc(&org.name))
-}
-
-fn load_managed(db: &Database, user: &crate::db::Account, org: &str) -> Result<Org, AppError> {
-    let org = load_org(db, user, org)?;
-    require(&org, Permission::ManageMachines)?;
-    Ok(org)
-}
-
 fn fingerprint(machine: &Machine) -> Markup {
     html! { code.fingerprint { (machine.fingerprint) } }
 }
@@ -49,147 +38,258 @@ fn or_dash(value: &Option<String>) -> &str {
 }
 
 // ==========================================
-// The page of an organization
+// The Machines view of the products
 // ==========================================
 
-pub async fn page(State(st): St, User(user): User, Path(org): Path<String>) -> HtmlResult {
-    require_enabled(&st)?;
-    blocking(|| {
-        let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
-        let machines = db.list_machines(org.id)?;
-        let tokens = db.list_enrollment_tokens(org.id)?;
-        let projects: Vec<_> = db.list_org_projects(org.id)?.into_iter().filter(|p| !p.archived).collect();
-        let base = org_base(&org);
-        let of = |state: &str| machines.iter().filter(|m| m.state == state).collect::<Vec<_>>();
-        let (waiting, approved, revoked) = (of("pending"), of("approved"), of("revoked"));
-        Ok(layout(
-            Nav::PRODUCTS,
-            "Machines",
-            Some(&user),
-            html! {
-                p { a href={ "/orgs/" (enc(&org.name)) } { "← " (org.name) } }
-                h1 { "Machines " (views::beta(&crate::beta::MACHINES)) }
+/// What the account manages. Managing the machines of a project is held on
+/// the project, on its organization or on the instance; held on the
+/// organization, it covers the machines that no project was named for.
+struct Rights {
+    /// Organizations whose machines the account manages as a whole
+    orgs: Vec<Org>,
+    /// Projects whose machines it manages: (project, organization, its name, name of the project)
+    projects: Vec<(i64, i64, String, String)>,
+}
+
+impl Rights {
+    fn load(db: &Database, user: &crate::db::Account) -> Result<Rights, AppError> {
+        Ok(Rights {
+            orgs: db.list_orgs(user.id)?.into_iter().filter(|org| org.can(Permission::ManageMachines)).collect(),
+            projects: db.machine_projects(user.id)?,
+        })
+    }
+
+    fn org(&self, org_id: i64) -> bool {
+        self.orgs.iter().any(|org| org.id == org_id)
+    }
+
+    fn project(&self, project_id: i64) -> bool {
+        self.projects.iter().any(|p| p.0 == project_id)
+    }
+
+    /// Projects the account may approve this waiting machine into: any it
+    /// manages in the organization when it manages the organization, the
+    /// project the enrollment token named otherwise
+    fn targets(&self, m: &Machine) -> Vec<&(i64, i64, String, String)> {
+        let asked = m.proposed_project.as_ref().map(|(id, _)| *id);
+        self.projects.iter().filter(|p| p.1 == m.org_id && (self.org(m.org_id) || asked == Some(p.0))).collect()
+    }
+
+    /// May approve or refuse this waiting machine
+    fn decides(&self, m: &Machine) -> bool {
+        self.org(m.org_id) || m.proposed_project.as_ref().is_some_and(|(id, _)| self.project(*id))
+    }
+
+    /// May revoke this machine: it manages the project it delivers to
+    fn revokes(&self, m: &Machine) -> bool {
+        self.org(m.org_id) || m.project_id.is_some_and(|id| self.project(id))
+    }
+
+    /// May read and remove this enrollment token
+    fn token(&self, t: &EnrollmentToken) -> bool {
+        self.org(t.org_id) || t.project_id.is_some_and(|id| self.project(id))
+    }
+
+    /// What the account may do with this machine right now
+    fn acts_on(&self, m: &Machine) -> bool {
+        match m.state.as_str() {
+            "pending" => self.decides(m),
+            "approved" => self.revokes(m),
+            _ => false,
+        }
+    }
+}
+
+/// Where the view is opened: a project, an organization chosen in the menu,
+/// or everything the account holds
+pub(super) struct Within<'a> {
+    /// (organization, project) of the selected project
+    pub project: Option<(i64, i64)>,
+    /// Organization "all projects" is narrowed to
+    pub org: Option<&'a str>,
+    /// Address of the view, to come back to after an action
+    pub url: String,
+    /// Projects the account reads: their approved machines are listed to it
+    pub readable: Vec<i64>,
+}
+
+impl Within<'_> {
+    fn holds_org(&self, org_id: i64, org: &str) -> bool {
+        match (self.project, self.org) {
+            (Some((selected, _)), _) => selected == org_id,
+            (None, Some(name)) => name == org,
+            (None, None) => true,
+        }
+    }
+
+    fn selected(&self) -> Option<i64> {
+        self.project.map(|(_, project)| project)
+    }
+}
+
+/// The Machines view of the products: what waits, what delivers, the
+/// enrollment tokens, and how to enroll. It follows the project selector.
+pub(super) fn view(db: &Database, st: &AppState, user: &crate::db::Account, within: &Within) -> Result<Markup, AppError> {
+    if !st.config.inventory.enabled {
+        return Ok(html! {
+            p.muted { "The inventory is closed on this instance (" code { "[inventory] enabled = false" } "): no machine can enroll." }
+        });
+    }
+    let rights = Rights::load(db, user)?;
+    let selected = within.selected();
+    let machines: Vec<Machine> = db.list_all_machines()?.into_iter().filter(|m| within.holds_org(m.org_id, &m.org)).collect();
+    // Waiting: in a project, those its token named it for, and those no project was named for when the organization is managed
+    let waiting: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| m.state == "pending" && rights.decides(m))
+        .filter(|m| selected.is_none_or(|p| m.proposed_project.as_ref().map_or(rights.org(m.org_id), |(id, _)| *id == p)))
+        .collect();
+    let approved: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| m.state == "approved" && selected.is_none_or(|p| m.project_id == Some(p)))
+        .filter(|m| rights.revokes(m) || m.project_id.is_some_and(|id| within.readable.contains(&id)))
+        .collect();
+    let revoked: Vec<&Machine> = machines.iter().filter(|m| m.state == "revoked" && selected.is_none() && rights.org(m.org_id)).collect();
+    let tokens: Vec<EnrollmentToken> = db
+        .list_all_enrollment_tokens()?
+        .into_iter()
+        .filter(|t| within.holds_org(t.org_id, &t.org) && rights.token(t) && selected.is_none_or(|p| t.project_id.is_none_or(|id| id == p)))
+        .collect();
+    // What a new token may be made for, here
+    let for_orgs: Vec<&Org> = rights.orgs.iter().filter(|org| within.holds_org(org.id, &org.name)).collect();
+    let for_projects: Vec<&(i64, i64, String, String)> =
+        rights.projects.iter().filter(|p| within.holds_org(p.1, &p.2) && selected.is_none_or(|s| s == p.0)).collect();
+    let manages = !for_orgs.is_empty() || !for_projects.is_empty();
+    let back = &within.url;
+    let server = st.config.web.base_url.trim_end_matches('/');
+    Ok(html! {
+        p.muted {
+            "A machine running " code { "vulnizard-collector" } " enrolls with an enrollment token, then waits here " (views::beta(&crate::beta::MACHINES)) ". "
+            "Nothing it sends is kept until it is approved into a project; it never appears in one by itself."
+        }
+        @if manages {
+            (enrollment_card(server, true, waiting.is_empty()))
+        } @else {
+            p.muted {
+                "Enrolling a machine takes the right to manage machines, which the owner and editor roles hold, "
+                @if selected.is_some() { "in this project or its organization." } @else { "in a project or its organization." }
+            }
+        }
+
+        @if manages || !waiting.is_empty() {
+            h2 #waiting { "Waiting for approval (" (waiting.len()) ")" }
+            @if !waiting.is_empty() {
                 p.muted {
-                    "A machine running " code { "vulnizard-collector" } " enrolls with an enrollment token, then waits here. "
-                    "Nothing it sends is kept until you approve it into a project; it never appears in one by itself."
+                    "Compare the fingerprint with the one the machine prints (" code { "vulnizard-collector fingerprint" }
+                    "): a different one is another machine asking under this name."
                 }
-
-                (enrollment_card(st.config.web.base_url.trim_end_matches('/'), true, waiting.is_empty()))
-
-                h2 #waiting { "Waiting for approval (" (waiting.len()) ")" }
-                @if !waiting.is_empty() {
+            }
+            @for m in &waiting {
+                @let targets = rights.targets(m);
+                div.card.machine {
+                    h3 { (m.name) " " span.muted { "· " (m.org) } }
+                    p { "Fingerprint " (fingerprint(m)) }
                     p.muted {
-                        "Compare the fingerprint with the one the machine prints (" code { "vulnizard-collector fingerprint" }
-                        "): a different one is another machine asking under this name."
+                        @if let Some(release) = &m.release { (release) " · " }
+                        "from " (or_dash(&m.enrolled_from)) " · enrolled "
+                        span title={ (m.enrolled_at) " UTC" } { (views::time_ago(&m.enrolled_at)) }
                     }
-                }
-                @for m in &waiting {
-                    div.card.machine {
-                        h3 { (m.name) }
-                        p { "Fingerprint " (fingerprint(m)) }
-                        p.muted {
-                            @if let Some(release) = &m.release { (release) " · " }
-                            "from " (or_dash(&m.enrolled_from)) " · enrolled "
-                            span title={ (m.enrolled_at) " UTC" } { (views::time_ago(&m.enrolled_at)) }
-                        }
-                        @if let Some((_, project)) = &m.proposed_project {
-                            p.muted { "Its enrollment token was made for the project " strong { (project) } ": proposed below, yours to confirm." }
-                        }
-                        div.row {
-                            @if projects.is_empty() {
-                                span.muted { "Create a project first: a machine is approved into one." }
-                            } @else {
-                                form.row method="post" action={ (base) "/" (m.id) "/approve" } {
-                                    select name="project_id" aria-label="Project" required {
-                                        @for p in &projects {
-                                            option value=(p.id) selected[m.proposed_project.as_ref().is_some_and(|(id, _)| *id == p.id)] { (p.name) }
-                                        }
+                    @if let Some((_, project)) = &m.proposed_project {
+                        p.muted { "Its enrollment token was made for the project " strong { (project) } ": proposed below, yours to confirm." }
+                    }
+                    div.row {
+                        @if targets.is_empty() {
+                            span.muted { "Create a project first: a machine is approved into one." }
+                        } @else {
+                            form.row method="post" action={ "/machines/" (m.id) "/approve" } {
+                                input type="hidden" name="back" value=(back);
+                                select name="project_id" aria-label="Project" required {
+                                    @for p in &targets {
+                                        @let asked = m.proposed_project.as_ref().map(|(id, _)| *id).or(selected);
+                                        option value=(p.0) selected[asked == Some(p.0)] { (p.3) }
                                     }
-                                    input type="text" name="group" placeholder="group (optional)" maxlength="64" size="16"
-                                        title="Machines of the same group are triaged together";
-                                    label.check title="Every package it reports is monitored without being ticked" {
-                                        input type="checkbox" name="auto_monitor" value="1" checked; " monitor everything it reports"
-                                    }
-                                    button type="submit" { "Approve" }
                                 }
+                                input type="text" name="group" placeholder="group (optional)" maxlength="64" size="16"
+                                    title="Machines of the same group are triaged together";
+                                label.check title="Every package it reports is monitored without being ticked" {
+                                    input type="checkbox" name="auto_monitor" value="1" checked; " monitor everything it reports"
+                                }
+                                button type="submit" { "Approve" }
                             }
-                            form.inline method="post" action={ (base) "/" (m.id) "/refuse" } {
-                                button.danger type="submit" { "Refuse" }
-                            }
+                        }
+                        form.inline method="post" action={ "/machines/" (m.id) "/refuse" } {
+                            input type="hidden" name="back" value=(back);
+                            button.danger type="submit" { "Refuse" }
                         }
                     }
                 }
-                @if waiting.is_empty() { p.muted { "No machine is waiting." } }
+            }
+            @if waiting.is_empty() { p.muted { "No machine is waiting." } }
+        }
 
-                h2 #approved { "Approved" }
-                table.list.fit {
-                    (views::columns("name - kind kind kind when act", true))
-                    thead { tr { th { "Machine" } th { "Fingerprint" } th { "Project" } th { "Release" } th { "Collector" } th { "Last delivery" } th {} } }
-                    tbody {
-                        @for m in &approved {
-                            tr {
-                                td { strong { (m.name) } }
-                                td { (fingerprint(m)) }
-                                td {
-                                    @if let Some(project) = &m.project {
-                                        a href=(views::product_url(Some((&org.name, project)), "applications")) { (project) }
-                                    }
-                                }
-                                td { (or_dash(&m.release)) }
-                                td { (or_dash(&m.collector_version)) }
-                                td title=[m.last_seen_at.as_ref().map(|at| format!("{at} UTC"))] {
-                                    @match &m.last_seen_at {
-                                        Some(at) => { (views::time_ago(at)) }
-                                        None => { span.muted { "never" } }
-                                    }
-                                }
-                                td.right { a.btn.small.danger href={ "#revoke-" (m.id) } { "Revoke" } }
-                            }
+        h2 #approved { "Approved" }
+        table.list.fit {
+            (views::columns("name - kind kind kind when act", true))
+            thead { tr { th { "Machine" } th { "Fingerprint" } th { "Project" } th { "Release" } th { "Collector" } th { "Last delivery" } th {} } }
+            tbody {
+                @for m in &approved {
+                    tr {
+                        td { strong { (m.name) } }
+                        td { (fingerprint(m)) }
+                        td title=(m.org) { (or_dash(&m.project)) }
+                        td { (or_dash(&m.release)) }
+                        td { (or_dash(&m.collector_version)) }
+                        td {
+                            @if let Some(seen) = &m.last_seen_at { span title={ (seen) " UTC" } { (views::time_ago(seen)) } }
+                            @else { span.muted { "never" } }
                         }
-                        @if approved.is_empty() { tr { td colspan="7" .muted { "No machine yet." } } }
+                        td.right { @if rights.revokes(m) { a.btn.small.danger href={ "#revoke-" (m.id) } { "Revoke" } } }
                     }
                 }
-                @for m in &approved { (revocation(&base, m)) }
+                @if approved.is_empty() { tr { td colspan="7" .muted { "No machine yet." } } }
+            }
+        }
+        @for m in approved.iter().filter(|m| rights.revokes(m)) { (revocation(back, m)) }
 
-                @if !revoked.is_empty() {
-                    h2 #revoked { "Revoked" }
-                    p.muted { "Their key stays refused. A machine that was reinstalled enrolls again with a new key, under the same name." }
-                    table.list.fit {
-                        (views::columns("name - when name", true))
-                        thead { tr { th { "Machine" } th { "Fingerprint" } th { "Revoked" } th { "By" } } }
-                        tbody {
-                            @for m in &revoked {
-                                tr {
-                                    td { (m.name) }
-                                    td { (fingerprint(m)) }
-                                    td { (or_dash(&m.decided_at)) }
-                                    td { (or_dash(&m.decided_by)) }
-                                }
-                            }
+        @if !revoked.is_empty() {
+            h2 #revoked { "Revoked" }
+            p.muted { "Their key stays refused. A machine that was reinstalled enrolls again with a new key, under the same name." }
+            table.list.fit {
+                (views::columns("name - when who", true))
+                thead { tr { th { "Machine" } th { "Fingerprint" } th { "Revoked" } th { "By" } } }
+                tbody {
+                    @for m in &revoked {
+                        tr {
+                            td { (m.name) }
+                            td { (fingerprint(m)) }
+                            td { (or_dash(&m.decided_at)) }
+                            td { (or_dash(&m.decided_by)) }
                         }
                     }
                 }
+            }
+        }
 
-                h2 #tokens { "Enrollment tokens" }
-                p.muted {
-                    "An enrollment token lets machines ask to be approved here, and nothing else: it reads nothing and delivers nothing. "
-                    "It can enroll several machines until it expires or is removed. Made for a project, it proposes that project "
-                    "to who approves the machine."
+        @if manages {
+            h2 #tokens { "Enrollment tokens" }
+            p.muted {
+                "An enrollment token lets machines ask to be approved, and nothing else: it reads nothing and delivers nothing. "
+                "It can enroll several machines until it expires or is removed. Made for a project, it proposes that project "
+                "to who approves the machine; made for an organization, the project is chosen at approval."
+            }
+            (tokens_table(&tokens, back))
+            form.row method="post" action="/machines/tokens" {
+                input type="hidden" name="back" value=(back);
+                input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
+                select name="target" aria-label="Organization or project" required {
+                    @for p in &for_projects { option value={ "p" (p.0) } selected[selected == Some(p.0)] { (p.2) " — for the project " (p.3) } }
+                    @for org in &for_orgs { option value={ "o" (org.id) } { (org.name) " — any project, chosen at approval" } }
                 }
-                (tokens_table(&tokens, false, ""))
-                form.row method="post" action={ (base) "/tokens" } {
-                    input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
-                    select name="project_id" aria-label="Project" {
-                        option value="" { "any project, chosen at approval" }
-                        @for p in &projects { option value=(p.id) { "for the project " (p.name) } }
-                    }
-                    (validity())
-                    button type="submit" { "Create an enrollment token" }
-                }
-                script src="/static/secret.js" defer {}
-            },
-        ))
+                (validity())
+                button type="submit" { "Create an enrollment token" }
+            }
+            script src="/static/secret.js" defer {}
+        }
     })
 }
 
@@ -221,21 +321,19 @@ fn secret(token: &str) -> Markup {
     }
 }
 
-/// The enrollment tokens, each readable again while it enrolls. `back` is
-/// where removing one returns (the overview of the instance, when not empty).
-fn tokens_table(tokens: &[EnrollmentToken], with_org: bool, back: &str) -> Markup {
+/// The enrollment tokens, each readable again while it enrolls
+fn tokens_table(tokens: &[EnrollmentToken], back: &str) -> Markup {
     html! {
         table.list.fit {
             thead {
                 tr {
-                    @if with_org { th { "Organization" } }
-                    th { "Label" } th { "Project" } th.token { "Token" } th { "Created by" } th { "Expires" } th.count { "Enrolled" } th.act {}
+                    th { "Organization" } th { "Label" } th { "Project" } th.token { "Token" } th { "Created by" } th { "Expires" } th.count { "Enrolled" } th.act {}
                 }
             }
             tbody {
                 @for t in tokens {
                     tr {
-                        @if with_org { td { a href={ "/orgs/" (enc(&t.org)) "/machines" } { (t.org) } } }
+                        td { (t.org) }
                         td { @if t.label.is_empty() { span.muted { "—" } } @else { (t.label) } }
                         td { @if let Some(project) = &t.project { (project) } @else { span.muted { "any" } } }
                         td {
@@ -251,14 +349,14 @@ fn tokens_table(tokens: &[EnrollmentToken], with_org: bool, back: &str) -> Marku
                         td { @if t.expired { span.muted { "expired" } } @else { (t.expires_at) " UTC" } }
                         td { (t.enrolled) }
                         td.right {
-                            form.inline method="post" action={ "/orgs/" (enc(&t.org)) "/machines/tokens/" (t.id) "/delete" } {
-                                @if !back.is_empty() { input type="hidden" name="back" value=(back); }
+                            form.inline method="post" action={ "/machines/tokens/" (t.id) "/delete" } {
+                                input type="hidden" name="back" value=(back);
                                 button.small.danger type="submit" { "Remove" }
                             }
                         }
                     }
                 }
-                @if tokens.is_empty() { tr { td colspan=(if with_org { "8" } else { "7" }) .muted { "No enrollment token." } } }
+                @if tokens.is_empty() { tr { td colspan="8" .muted { "No enrollment token." } } }
             }
         }
     }
@@ -301,7 +399,7 @@ const RELEASE: &str = concat!("https://github.com/likarum/Vulnizard/releases/dow
 const RELEASE_PAGE: &str = concat!("https://github.com/likarum/Vulnizard/releases/tag/v", env!("CARGO_PKG_VERSION"));
 
 /// Confirmation of a revocation, shown over the page (`:target`, no script)
-fn revocation(base: &str, m: &Machine) -> Markup {
+fn revocation(back: &str, m: &Machine) -> Markup {
     let id = format!("revoke-{}", m.id);
     let title = format!("{id}-title");
     html! {
@@ -313,7 +411,8 @@ fn revocation(base: &str, m: &Machine) -> Markup {
                     "Its deliveries are refused from now on and its key is never accepted again. What it reported stays in the project "
                     "until its inventory source is deleted there. To come back, the machine enrolls again with a new key."
                 }
-                form.row method="post" action={ (base) "/" (m.id) "/revoke" } {
+                form.row method="post" action={ "/machines/" (m.id) "/revoke" } {
+                    input type="hidden" name="back" value=(back);
                     button.danger type="submit" { "Revoke the machine" }
                     a.btn href="#approved" { "Cancel" }
                 }
@@ -322,110 +421,95 @@ fn revocation(base: &str, m: &Machine) -> Markup {
     }
 }
 
+/// Where an action returns: the view it was asked from, when it is a page of
+/// the products of this site
+fn back_to(back: &str) -> String {
+    let local = back.starts_with("/product") && !back.starts_with("//") && !back.contains('\\') && !back.chars().any(|c| c.is_control());
+    if local { back.to_string() } else { MACHINES.to_string() }
+}
+
+/// The Machines view of everything the account holds
+pub const MACHINES: &str = "/product?view=machines";
+
+/// The page machines had in their organization: its address is in the
+/// notifications already sent
+pub async fn old_page(Path(_org): Path<String>) -> Response {
+    redirect(MACHINES.to_string()).into_response()
+}
+
 #[derive(serde::Deserialize)]
 pub struct TokenForm {
     #[serde(default)]
     label: String,
     #[serde(default)]
     hours: String,
-    /// A project of the organization, or nothing: chosen at approval
-    #[serde(default)]
-    project_id: String,
-    /// From the overview of the instance: `<organization id>` or `<organization id>:<project id>`
+    /// `o<organization>`: the project is chosen at approval; `p<project>`: proposed to who approves
     #[serde(default)]
     target: String,
-}
-
-pub async fn token_create(State(st): St, User(user): User, Path(org): Path<String>, Form(form): Form<TokenForm>) -> HtmlResult {
-    require_enabled(&st)?;
-    blocking(|| {
-        let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
-        let project = match form.project_id.trim() {
-            "" => None,
-            id => Some(id.parse::<i64>().map_err(|_| AppError::Bad("Invalid project.".into()))?),
-        };
-        created(&st, &db, &user, &org, project, &form, &org_base(&org))
-    })
-}
-
-/// From the overview of the instance, for an organization whose machines the
-/// administrator manages
-pub async fn admin_token_create(State(st): St, User(user): User, Form(form): Form<TokenForm>) -> HtmlResult {
-    require_admin(&user)?;
-    require_enabled(&st)?;
-    blocking(|| {
-        let db = st.db()?;
-        let (org_id, project) = match form.target.trim().split_once(':') {
-            Some((org, project)) => (org.parse::<i64>().ok(), Some(project.parse::<i64>().map_err(|_| AppError::Bad("Invalid project.".into()))?)),
-            None => (form.target.trim().parse::<i64>().ok(), None),
-        };
-        let org = managed_orgs(&db, &user)?
-            .into_iter()
-            .find(|org| Some(org.id) == org_id)
-            .ok_or_else(|| AppError::Bad("Choose an organization whose machines you manage.".into()))?;
-        created(&st, &db, &user, &org, project, &form, "/admin/machines")
-    })
-}
-
-/// The organizations whose machines the account manages
-fn managed_orgs(db: &Database, user: &crate::db::Account) -> Result<Vec<Org>, AppError> {
-    Ok(db.list_orgs(user.id)?.into_iter().filter(|org| org.can(Permission::ManageMachines)).collect())
-}
-
-fn created(
-    st: &AppState,
-    db: &Database,
-    user: &crate::db::Account,
-    org: &Org,
-    project: Option<i64>,
-    form: &TokenForm,
-    back: &str,
-) -> HtmlResult {
-    let hours: i64 = form.hours.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
-    let token = db
-        .create_enrollment_token(org.id, project, &form.label, hours, &Actor::user(user.id, &user.username))
-        .map_err(AppError::bad)?;
-    let server = st.config.web.base_url.trim_end_matches('/');
-    Ok(layout(
-        Nav::PRODUCTS,
-        "Enrollment token created",
-        Some(user),
-        html! {
-            h1 { "Enrollment token created" }
-            div.card {
-                code.token { (token) }
-                p.muted {
-                    "It lets machines ask to be approved in " strong { (org.name) } " for the next " (hours) " hour(s), and nothing else. "
-                    "It stays readable where the machines are managed until it expires or is removed."
-                }
-            }
-            (enrollment_card(server, false, true))
-            p { a.button href=(back) { "Back to the machines" } }
-        },
-    ))
-}
-
-#[derive(serde::Deserialize)]
-pub struct TokenDeleteForm {
-    /// `admin` when asked from the overview of the instance
     #[serde(default)]
     back: String,
 }
 
-pub async fn token_delete(
-    State(st): St,
-    User(user): User,
-    Path((org, id)): Path<(String, i64)>,
-    Form(form): Form<TokenDeleteForm>,
-) -> ActionResult {
+pub async fn token_create(State(st): St, User(user): User, Form(form): Form<TokenForm>) -> HtmlResult {
     require_enabled(&st)?;
     blocking(|| {
         let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
-        db.revoke_enrollment_token(org.id, id, &Actor::user(user.id, &user.username))?;
-        Ok(redirect(if form.back == "admin" { "/admin/machines#tokens".to_string() } else { format!("{}#tokens", org_base(&org)) }))
+        let rights = Rights::load(&db, &user)?;
+        let target = form.target.trim();
+        let id: Option<i64> = target.get(1..).and_then(|id| id.parse().ok());
+        // An organization or a project the account does not manage is refused like one that does not exist
+        let (org_id, org, project) = match (target.chars().next(), id) {
+            (Some('o'), Some(id)) => rights.orgs.iter().find(|org| org.id == id).map(|org| (org.id, org.name.clone(), None)),
+            (Some('p'), Some(id)) => rights.projects.iter().find(|p| p.0 == id).map(|p| (p.1, p.2.clone(), Some(p.0))),
+            _ => None,
+        }
+        .ok_or_else(|| AppError::Bad("Choose an organization or a project whose machines you manage.".into()))?;
+        let hours: i64 = form.hours.trim().parse().map_err(|_| AppError::Bad("Invalid validity.".into()))?;
+        let token = db
+            .create_enrollment_token(org_id, project, &form.label, hours, &Actor::user(user.id, &user.username))
+            .map_err(AppError::bad)?;
+        let server = st.config.web.base_url.trim_end_matches('/');
+        Ok(layout(
+            Nav::PRODUCTS,
+            "Enrollment token created",
+            Some(&user),
+            html! {
+                h1 { "Enrollment token created" }
+                div.card {
+                    code.token { (token) }
+                    p.muted {
+                        "It lets machines ask to be approved in " strong { (org) } " for the next " (hours) " hour(s), and nothing else. "
+                        "It stays readable in the Machines view until it expires or is removed."
+                    }
+                }
+                (enrollment_card(server, false, true))
+                p { a.button href=(back_to(&form.back)) { "Back to the machines" } }
+            },
+        ))
     })
+}
+
+#[derive(serde::Deserialize)]
+pub struct BackForm {
+    #[serde(default)]
+    back: String,
+}
+
+pub async fn token_delete(State(st): St, User(user): User, Path(id): Path<i64>, Form(form): Form<BackForm>) -> ActionResult {
+    require_enabled(&st)?;
+    blocking(|| {
+        let db = st.db()?;
+        let rights = Rights::load(&db, &user)?;
+        let token = db.enrollment_token(id)?.filter(|token| rights.token(token)).ok_or(AppError::NotFound)?;
+        db.revoke_enrollment_token(token.org_id, id, &Actor::user(user.id, &user.username))?;
+        Ok(redirect(format!("{}#tokens", back_to(&form.back))))
+    })
+}
+
+/// The machine an action names, when the account may act on it; nothing is
+/// said of one it may not
+fn machine_to_act_on(db: &Database, rights: &Rights, id: i64) -> Result<Machine, AppError> {
+    db.machine(id)?.filter(|machine| rights.acts_on(machine)).ok_or(AppError::NotFound)
 }
 
 #[derive(serde::Deserialize)]
@@ -436,45 +520,53 @@ pub struct ApproveForm {
     group: String,
     #[serde(default)]
     auto_monitor: String,
+    #[serde(default)]
+    back: String,
 }
 
-pub async fn approve(State(st): St, User(user): User, Path((org, id)): Path<(String, i64)>, Form(form): Form<ApproveForm>) -> ActionResult {
+pub async fn approve(State(st): St, User(user): User, Path(id): Path<i64>, Form(form): Form<ApproveForm>) -> ActionResult {
     require_enabled(&st)?;
     blocking(|| {
         let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
+        let rights = Rights::load(&db, &user)?;
+        let machine = machine_to_act_on(&db, &rights, id)?;
         let project_id: i64 = form.project_id.trim().parse().map_err(|_| AppError::Bad("Choose a project.".into()))?;
+        if machine.state == "pending" && !rights.targets(&machine).iter().any(|p| p.0 == project_id) {
+            return Err(AppError::Bad("Choose a project whose machines you manage.".into()));
+        }
         let group = form.group.trim();
         if group.chars().count() > 64 || group.chars().any(char::is_control) {
             return Err(AppError::Bad("Invalid group name.".into()));
         }
-        db.approve_machine(org.id, id, project_id, group, form.auto_monitor == "1", &Actor::user(user.id, &user.username))
+        db.approve_machine(machine.org_id, id, project_id, group, form.auto_monitor == "1", &Actor::user(user.id, &user.username))
             .map_err(AppError::bad)?;
-        Ok(redirect(format!("{}#approved", org_base(&org))))
+        Ok(redirect(format!("{}#approved", back_to(&form.back))))
     })
 }
 
-pub async fn refuse(State(st): St, User(user): User, Path((org, id)): Path<(String, i64)>) -> ActionResult {
+pub async fn refuse(State(st): St, User(user): User, Path(id): Path<i64>, Form(form): Form<BackForm>) -> ActionResult {
     require_enabled(&st)?;
     blocking(|| {
         let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
-        db.refuse_machine(org.id, id, &Actor::user(user.id, &user.username))?;
-        Ok(redirect(format!("{}#waiting", org_base(&org))))
+        let rights = Rights::load(&db, &user)?;
+        let machine = machine_to_act_on(&db, &rights, id)?;
+        db.refuse_machine(machine.org_id, id, &Actor::user(user.id, &user.username))?;
+        Ok(redirect(format!("{}#waiting", back_to(&form.back))))
     })
 }
 
-pub async fn revoke(State(st): St, User(user): User, Path((org, id)): Path<(String, i64)>) -> ActionResult {
+pub async fn revoke(State(st): St, User(user): User, Path(id): Path<i64>, Form(form): Form<BackForm>) -> ActionResult {
     require_enabled(&st)?;
     blocking(|| {
         let db = st.db()?;
-        let org = load_managed(&db, &user, &org)?;
-        db.revoke_machine(org.id, id, &Actor::user(user.id, &user.username))?;
-        Ok(redirect(format!("{}#revoked", org_base(&org))))
+        let rights = Rights::load(&db, &user)?;
+        let machine = machine_to_act_on(&db, &rights, id)?;
+        db.revoke_machine(machine.org_id, id, &Actor::user(user.id, &user.username))?;
+        Ok(redirect(format!("{}#approved", back_to(&form.back))))
     })
 }
 
-/// What the page of an organization says of its machines, for who may manage them
+/// On the page of an organization: how many machines, and where they are managed
 pub(super) fn org_section(db: &Database, st: &AppState, org: &Org) -> Result<Markup, AppError> {
     if !st.config.inventory.enabled || !org.can(Permission::ManageMachines) {
         return Ok(html! {});
@@ -485,92 +577,8 @@ pub(super) fn org_section(db: &Database, st: &AppState, org: &Org) -> Result<Mar
         h2 #machines { "Machines " (views::beta(&crate::beta::MACHINES)) }
         p {
             (count("approved")) " approved, " (count("pending")) " waiting for approval. "
-            a href=(org_base(org)) { "Manage the machines" }
+            a href=(MACHINES) { "Manage the machines" }
         }
-    })
-}
-
-// ==========================================
-// The overview of the instance
-// ==========================================
-
-pub async fn admin(State(st): St, User(user): User) -> HtmlResult {
-    require_admin(&user)?;
-    blocking(|| {
-        let db = st.db()?;
-        let machines = if st.config.inventory.enabled { db.list_all_machines()? } else { Vec::new() };
-        // Tokens are read and created where the administrator manages the machines, as anyone would
-        let managed = if st.config.inventory.enabled { managed_orgs(&db, &user)? } else { Vec::new() };
-        let tokens: Vec<EnrollmentToken> =
-            db.list_all_enrollment_tokens()?.into_iter().filter(|t| managed.iter().any(|org| org.name == t.org)).collect();
-        let mut targets = Vec::new();
-        for org in &managed {
-            let projects: Vec<_> = db.list_org_projects(org.id)?.into_iter().filter(|p| !p.archived).collect();
-            targets.push((org, projects));
-        }
-        let waiting = machines.iter().filter(|m| m.state == "pending").count();
-        Ok(layout(
-            Nav::Admin,
-            "Machines",
-            Some(&user),
-            html! {
-                h1 { "Administration" }
-                (admin_tabs("machines"))
-                h2 { "Machines " (views::beta(&crate::beta::MACHINES)) }
-                @if !st.config.inventory.enabled {
-                    p.muted { "The inventory is closed on this instance (" code { "[inventory] enabled = false" } "): no machine can enroll." }
-                } @else {
-                    p.muted {
-                        "Every machine that enrolled on this instance. They are approved, refused and revoked in their organization, "
-                        "by who may manage its machines."
-                    }
-                    table.list.fit {
-                        (views::columns("kind name - kind kind kind when", true))
-                        thead { tr { th { "Organization" } th { "Machine" } th { "Fingerprint" } th { "State" } th { "Project" } th { "Release" } th { "Last delivery" } } }
-                        tbody {
-                            @for m in &machines {
-                                tr {
-                                    td { a href={ "/orgs/" (enc(&m.org)) "/machines" } { (m.org) } }
-                                    td { strong { (m.name) } }
-                                    td { (fingerprint(m)) }
-                                    td { @if m.state == "pending" { "waiting" } @else { (m.state) } }
-                                    td { (or_dash(&m.project)) }
-                                    td { (or_dash(&m.release)) }
-                                    td { (or_dash(&m.last_seen_at)) }
-                                }
-                            }
-                            @if machines.is_empty() { tr { td colspan="7" .muted { "No machine enrolled." } } }
-                        }
-                    }
-
-                    h2 #tokens { "Enrollment tokens" }
-                    @if managed.is_empty() {
-                        p.muted { "You manage the machines of no organization: their enrollment tokens are created and read there, by who does." }
-                    } @else {
-                        p.muted {
-                            "The tokens of the organizations whose machines you manage. A token enrolls for an organization, or for one of "
-                            "its projects: the machine still waits for approval, with that project proposed."
-                        }
-                        (tokens_table(&tokens, true, "admin"))
-                        form.row method="post" action="/admin/machines/tokens" {
-                            input type="text" name="label" placeholder="What it is for (optional)" maxlength="64";
-                            select name="target" aria-label="Organization or project" required {
-                                @for (org, projects) in &targets {
-                                    optgroup label=(org.name) {
-                                        option value=(org.id) { (org.name) " — any project, chosen at approval" }
-                                        @for p in projects { option value={ (org.id) ":" (p.id) } { (org.name) " — for the project " (p.name) } }
-                                    }
-                                }
-                            }
-                            (validity())
-                            button type="submit" { "Create an enrollment token" }
-                        }
-                        (enrollment_card(st.config.web.base_url.trim_end_matches('/'), true, waiting == 0))
-                        script src="/static/secret.js" defer {}
-                    }
-                }
-            },
-        ))
     })
 }
 
@@ -648,12 +656,11 @@ pub async fn api_enroll(State(st): St, ClientAddr(from): ClientAddr, headers: He
                     let config = st.effective_config(&db)?;
                     let title = format!("Machine waiting for approval: {}", request.name);
                     let body = format!(
-                        "'{}' enrolled in {} from {from} with the key {}. Compare the fingerprint, then approve it into a project or refuse it: {}/orgs/{}/machines",
+                        "'{}' enrolled in {} from {from} with the key {}. Compare the fingerprint, then approve it into a project or refuse it: {}{MACHINES}",
                         request.name,
                         enrolled.org,
                         enrolled.fingerprint,
                         config.web.base_url.trim_end_matches('/'),
-                        enc(&enrolled.org),
                     );
                     if let Err(e) = crate::notify::org_event(&config, &db, enrolled.org_id, "machine", &title, &body) {
                         tracing::warn!("machines: notification failed: {e:#}");

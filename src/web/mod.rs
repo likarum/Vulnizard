@@ -602,9 +602,9 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
             None => 0,
         };
         // Machines waiting in the organizations of the account (#161): everyone there sees that some wait
-        let (machines_waiting, machines_org) = match &account {
+        let (machines_waiting, machines_decide) = match &account {
             Some(a) if state.config.inventory.enabled => db.waiting_machines(a.id)?,
-            _ => (0, None),
+            _ => (0, false),
         };
         Ok((
             account,
@@ -619,7 +619,8 @@ async fn page_context(State(state): St, req: Request, next: Next) -> Response {
                 invitations,
                 defects,
                 machines_waiting,
-                machines_org,
+                machines_decide,
+                inventory: state.config.inventory.enabled,
             },
         ))
     });
@@ -922,14 +923,12 @@ fn routes(state: Arc<AppState>) -> (Router, Vec<String>) {
         .route("/admin/password-sign-in", post(admin::password_sign_in))
         .route("/admin/roles", get(roles::admin).post(roles::admin_save))
         .route("/admin/roles/{id}/delete", post(roles::admin_delete))
-        .route("/orgs/{org}/machines", get(machines::page))
-        .route("/orgs/{org}/machines/tokens", post(machines::token_create))
-        .route("/orgs/{org}/machines/tokens/{id}/delete", post(machines::token_delete))
-        .route("/orgs/{org}/machines/{id}/approve", post(machines::approve))
-        .route("/orgs/{org}/machines/{id}/refuse", post(machines::refuse))
-        .route("/orgs/{org}/machines/{id}/revoke", post(machines::revoke))
-        .route("/admin/machines", get(machines::admin))
-        .route("/admin/machines/tokens", post(machines::admin_token_create))
+        .route("/orgs/{org}/machines", get(machines::old_page))
+        .route("/machines/tokens", post(machines::token_create))
+        .route("/machines/tokens/{id}/delete", post(machines::token_delete))
+        .route("/machines/{id}/approve", post(machines::approve))
+        .route("/machines/{id}/refuse", post(machines::refuse))
+        .route("/machines/{id}/revoke", post(machines::revoke))
         .route("/orgs/{org}/roles", post(roles::org_save))
         .route("/orgs/{org}/roles/{id}/delete", post(roles::org_delete))
         .route("/static/app.css", get(pages::stylesheet))
@@ -6390,7 +6389,7 @@ mod tests {
     /// Routes and MCP tools that were classified for an account confined to the
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
-    const CLASSIFIED_ROUTES: usize = 150;
+    const CLASSIFIED_ROUTES: usize = 148;
     const CLASSIFIED_TOOLS: usize = 30;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
@@ -7085,11 +7084,20 @@ mod tests {
         let form = format!("owner=organization%3Aacme&kind=webhook&name=hook&url={}", percent_encoding::utf8_percent_encode(&hook, percent_encoding::NON_ALPHANUMERIC));
         assert_eq!(app.post("/admin/notifications/destinations", Some(&admin), &form).await.status, StatusCode::SEE_OTHER);
 
-        // Managing machines is a permission of its own: a viewer has no page and no token
-        let page = "/orgs/acme/machines";
-        assert_eq!(app.get(page, Some(&viewer)).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(app.post(&format!("{page}/tokens"), Some(&viewer), "hours=24").await.status, StatusCode::FORBIDDEN);
-        assert_eq!(app.get(page, Some(&outsider)).await.status, StatusCode::NOT_FOUND);
+        // Machines are a view of the products. Managing them is a permission of its own: a viewer
+        // opens the view, is offered nothing and creates no token
+        let page = "/product?view=machines";
+        let tokens = "/machines/tokens";
+        let acme_id: i64 = db.conn().query_row("SELECT id FROM organizations WHERE name = 'acme'", [], |r| r.get(0)).unwrap();
+        let read = app.get(page, Some(&viewer)).await;
+        assert_eq!(read.status, StatusCode::OK);
+        assert!(read.body.contains("takes the right to manage machines") && !read.body.contains("Create an enrollment token"), "{}", read.body);
+        assert_eq!(app.post(tokens, Some(&viewer), &format!("target=o{acme_id}&hours=24")).await.status, StatusCode::BAD_REQUEST);
+        assert!(!app.get(page, Some(&outsider)).await.body.contains("acme"));
+        // The page they had in their organization leads to the view: its address is in notifications already sent
+        let old = app.get("/orgs/acme/machines", Some(&admin)).await;
+        assert_eq!((old.status, old.location.as_deref()), (StatusCode::SEE_OTHER, Some(page)));
+        assert_eq!(app.get("/admin/machines", Some(&admin)).await.status, StatusCode::NOT_FOUND);
         assert!(app.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
         assert!(!app.get("/orgs/acme", Some(&viewer)).await.body.contains("Manage the machines"));
         // Who may write in the organization manages its machines, as the owner does
@@ -7105,10 +7113,11 @@ mod tests {
         assert!(review.body.contains(&installer), "{}", review.body);
         assert!(review.body.contains(&format!("vulnizard-collector-enroll {server}")) && review.body.contains("href=\"#tokens\""));
         assert!(review.body.contains("id=\"enroll\" open>"), "open while nothing waits");
+        assert!(review.body.contains("<a href=\"/product?view=machines\" class=\"active\">Machines</a>"), "the view is in the menu of the products");
         assert!(app.get("/orgs/acme", Some(&writer)).await.body.contains("Manage the machines"));
-        assert_eq!(app.post(&format!("{page}/tokens"), Some(&writer), "hours=9999").await.status, StatusCode::BAD_REQUEST);
-        assert_eq!(app.post(&format!("{page}/tokens"), Some(&admin), "hours=9999").await.status, StatusCode::BAD_REQUEST);
-        let created = app.post(&format!("{page}/tokens"), Some(&admin), "label=fleet&hours=24").await;
+        assert_eq!(app.post(tokens, Some(&writer), &format!("target=o{acme_id}&hours=9999")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&admin), &format!("target=o{acme_id}&hours=9999")).await.status, StatusCode::BAD_REQUEST);
+        let created = app.post(tokens, Some(&admin), &format!("target=o{acme_id}&label=fleet&hours=24")).await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
         // It is read again where the machines are managed: hidden until asked, with a button that shows it and one that copies it
@@ -7117,7 +7126,7 @@ mod tests {
         assert!(managed.contains("data-secret=\"show\"") && managed.contains("data-secret=\"copy\"") && managed.contains("src=\"/static/secret.js\""));
         assert!(app.get("/static/secret.js", None).await.body.contains("data-secret"));
         // Who does not manage the machines reads none of it
-        assert_eq!(app.get(page, Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        assert!(!app.get(page, Some(&viewer)).await.body.contains(&token));
 
         // ---- Enrollment: a token, a key the machine holds, a name of its own ----
         let web01 = TestMachine::new();
@@ -7158,9 +7167,9 @@ mod tests {
         // ---- Waiting: everyone of the organization sees the mark, who may approve is led to the page ----
         let mark = "1 machine is waiting for approval";
         let owner_page = app.get("/orgs", Some(&admin)).await.body;
-        assert!(owner_page.contains(&format!("<a class=\"waiting\" href=\"/orgs/acme/machines#waiting\" title=\"{mark}: approve or refuse\"")), "{owner_page}");
+        assert!(owner_page.contains(&format!("<a class=\"waiting\" href=\"/product?view=machines#waiting\" title=\"{mark}: approve or refuse\"")), "{owner_page}");
         let viewer_page = app.get("/orgs", Some(&viewer)).await.body;
-        assert!(viewer_page.contains(&format!("<span class=\"waiting\" role=\"img\" title=\"{mark}.")) && !viewer_page.contains("/orgs/acme/machines"));
+        assert!(viewer_page.contains(&format!("<span class=\"waiting\" role=\"img\" title=\"{mark}.")) && !viewer_page.contains("view=machines#waiting"));
         assert!(!app.get("/orgs", Some(&outsider)).await.body.contains("class=\"waiting\""));
         let listed = app.get(page, Some(&admin)).await.body;
         assert!(listed.contains("Waiting for approval (1)") && listed.contains(&web01.fingerprint()) && listed.contains("Debian:12"));
@@ -7179,8 +7188,9 @@ mod tests {
 
         // ---- Approval: into a project of the organization, by who may manage machines ----
         let id = db.list_all_machines().unwrap()[0].id;
-        let approve = format!("{page}/{id}/approve");
-        assert_eq!(app.post(&approve, Some(&viewer), &format!("project_id={}", project)).await.status, StatusCode::FORBIDDEN);
+        let approve = format!("/machines/{id}/approve");
+        // Who may not decide for a machine is told nothing of it
+        assert_eq!(app.post(&approve, Some(&viewer), &format!("project_id={}", project)).await.status, StatusCode::NOT_FOUND);
         assert_eq!(app.post(&approve, Some(&admin), "project_id=999999").await.status, StatusCode::BAD_REQUEST);
         assert_eq!(app.post(&approve, Some(&admin), &format!("project_id={}&group=web&auto_monitor=1", project)).await.status, StatusCode::SEE_OTHER);
         let sources = db.list_inventory_sources(project).unwrap();
@@ -7229,8 +7239,12 @@ mod tests {
         assert_eq!(web01.deliver(&app, &machine, now, 5, &inventory).await.status, StatusCode::OK);
 
         // ---- Revocation: the key is refused for good, the name is free for a new key ----
-        assert_eq!(app.post(&format!("{page}/{id}/revoke"), Some(&viewer), "").await.status, StatusCode::FORBIDDEN);
-        assert_eq!(app.post(&format!("{page}/{id}/revoke"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        // A viewer of the project sees the machine that delivers to it, and cannot revoke it
+        let seen = app.get("/product/acme/infra?view=machines", Some(&viewer)).await.body;
+        assert!(seen.contains("<strong>web01</strong>") && !seen.contains("#revoke-"), "{seen}");
+        assert_eq!(app.post(&format!("/machines/{id}/revoke"), Some(&viewer), "").await.status, StatusCode::NOT_FOUND);
+        let revoked = app.post(&format!("/machines/{id}/revoke"), Some(&admin), "back=/product/acme/infra?view%3Dmachines").await;
+        assert_eq!((revoked.status, revoked.location.as_deref()), (StatusCode::SEE_OTHER, Some("/product/acme/infra?view=machines#approved")));
         let revoked = web01.deliver(&app, &machine, now, 6, &inventory).await;
         assert_eq!(revoked.status, StatusCode::FORBIDDEN);
         assert!(revoked.body.contains("\"state\":\"revoked\""));
@@ -7239,48 +7253,75 @@ mod tests {
         assert_eq!(reinstalled.enroll(&app, &token, "web01").await.status, StatusCode::OK);
         // A machine refused before approval leaves nothing
         let waiting_id = db.list_all_machines().unwrap().iter().find(|m| m.state == "pending").unwrap().id;
-        assert_eq!(app.post(&format!("{page}/{waiting_id}/refuse"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        // An action never returns anywhere but to a view of the products
+        let refused = app.post(&format!("/machines/{waiting_id}/refuse"), Some(&admin), "back=https://elsewhere.example/").await;
+        assert_eq!((refused.status, refused.location.as_deref()), (StatusCode::SEE_OTHER, Some("/product?view=machines#waiting")));
         assert_eq!(db.list_all_machines().unwrap().len(), 1);
         assert_eq!(reinstalled.enroll(&app, &token, "web01").await.status, StatusCode::OK);
 
-        // ---- The token removed: nobody enrolls with it; the overview of the instance lists the machines ----
+        // ---- The token removed: nobody enrolls with it ----
         let token_id: i64 = db.conn().query_row("SELECT id FROM enrollment_tokens", [], |r| r.get(0)).unwrap();
-        assert_eq!(app.post(&format!("{page}/tokens/{token_id}/delete"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.post(&format!("/machines/tokens/{token_id}/delete"), Some(&viewer), "").await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post(&format!("/machines/tokens/{token_id}/delete"), Some(&admin), "").await.status, StatusCode::SEE_OTHER);
         assert_eq!(TestMachine::new().enroll(&app, &token, "db01").await.status, StatusCode::UNAUTHORIZED);
-        let overview = app.get("/admin/machines", Some(&admin)).await.body;
-        assert!(overview.contains("web01") && overview.contains("revoked") && overview.contains("waiting"));
-        assert_eq!(app.get("/admin/machines", Some(&viewer)).await.status, StatusCode::FORBIDDEN);
+        let overview = app.get(page, Some(&admin)).await.body;
+        assert!(overview.contains("web01") && overview.contains("id=\"revoked\"") && overview.contains("Waiting for approval (1)"), "{overview}");
         assert!(app.get("/admin/security?event=machine_revoked", Some(&admin)).await.body.contains("<td>Machine revoked — <span class=\"muted\">acme: "));
 
-        // ---- From the overview of the instance: a token for an organization, or for one of its projects ----
+        // ---- A token for an organization, or for one of its projects ----
         app.post("/projects", Some(&admin), "org=acme&name=fleet").await;
-        let (acme_id, fleet_id): (i64, i64) = db
-            .conn()
-            .query_row("SELECT organization_id, id FROM projects WHERE name = 'fleet'", [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap();
-        assert!(overview.contains(&format!("<option value=\"{acme_id}\">acme — any project")));
-        for refused in ["target=999999&hours=24", "target=x&hours=24", &format!("target={acme_id}:999999&hours=24")] {
-            assert_eq!(app.post("/admin/machines/tokens", Some(&admin), refused).await.status, StatusCode::BAD_REQUEST, "{refused}");
+        let fleet_id: i64 = db.conn().query_row("SELECT id FROM projects WHERE name = 'fleet'", [], |r| r.get(0)).unwrap();
+        let overview = app.get(page, Some(&admin)).await.body;
+        assert!(overview.contains(&format!("<option value=\"o{acme_id}\">acme — any project")));
+        assert!(overview.contains(&format!("<option value=\"p{fleet_id}\">acme — for the project fleet")));
+        for refused in ["target=o999999&hours=24", "target=x&hours=24", "target=p999999&hours=24", "target=&hours=24"] {
+            assert_eq!(app.post(tokens, Some(&admin), refused).await.status, StatusCode::BAD_REQUEST, "{refused}");
         }
-        assert_eq!(app.post("/admin/machines/tokens", Some(&writer), &format!("target={acme_id}&hours=24")).await.status, StatusCode::FORBIDDEN);
-        let created = app.post("/admin/machines/tokens", Some(&admin), &format!("target={acme_id}:{fleet_id}&label=for-fleet&hours=24")).await;
+        let fleet_view = "/product/acme/fleet?view=machines";
+        let created = app.post(tokens, Some(&admin), &format!("target=p{fleet_id}&label=for-fleet&hours=24")).await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         let for_fleet = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
-        let overview = app.get("/admin/machines", Some(&admin)).await.body;
-        assert!(overview.contains(&format!("readonly value=\"{for_fleet}\"")) && overview.contains("for-fleet") && overview.contains("<td>fleet</td>"));
-        assert!(overview.contains(&format!("<option value=\"{acme_id}:{fleet_id}\">acme — for the project fleet")));
+        let listed = app.get(fleet_view, Some(&admin)).await.body;
+        assert!(listed.contains(&format!("readonly value=\"{for_fleet}\"")) && listed.contains("for-fleet") && listed.contains("<td>fleet</td>"));
+        // In a project, a new token is made for it unless said otherwise
+        assert!(listed.contains(&format!("<option value=\"p{fleet_id}\" selected>acme — for the project fleet")));
         // The machine still waits: the project is proposed to who approves, nothing more
         let db02 = TestMachine::new();
         assert_eq!(db02.enroll(&app, &for_fleet, "db02").await.status, StatusCode::OK);
         let waiting = app.get(page, Some(&admin)).await.body;
         assert!(waiting.contains("made for the project <strong>fleet</strong>") && waiting.contains(&format!("<option value=\"{fleet_id}\" selected>fleet")), "{waiting}");
         assert!(db.list_inventory_sources(fleet_id).unwrap().is_empty());
-        // Removed from the overview, it returns there
+
+        // ---- Who manages a project and not its organization: the machines of that project, and no other ----
+        let keeper = app.register("keeper").await;
+        assert_eq!(app.post("/orgs/acme/projects/fleet/members", Some(&admin), "username=keeper&role=editor").await.status, StatusCode::SEE_OTHER);
+        app.accept_invitations("keeper");
+        let (web01_again, db02_id) = {
+            let machines = db.list_all_machines().unwrap();
+            let id = |name: &str| machines.iter().find(|m| m.name == name && m.state == "pending").unwrap().id;
+            (id("web01"), id("db02"))
+        };
+        let kept = app.get(page, Some(&keeper)).await.body;
+        // The machine its token named the project for, the token of the project; nothing of what waits for the organization
+        assert!(kept.contains("Waiting for approval (1)") && kept.contains(&db02.fingerprint()) && !kept.contains(&reinstalled.fingerprint()), "{kept}");
+        assert!(kept.contains(&format!("readonly value=\"{for_fleet}\"")) && !kept.contains(&format!("value=\"o{acme_id}\"")));
+        assert!(kept.contains(&format!("<a class=\"waiting\" href=\"/product?view=machines#waiting\"")), "the mark leads who may decide");
+        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=o{acme_id}&hours=24")).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(tokens, Some(&keeper), &format!("target=p{}&hours=24", project)).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&format!("/machines/{web01_again}/approve"), Some(&keeper), &format!("project_id={fleet_id}")).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.post(&format!("/machines/{web01_again}/refuse"), Some(&keeper), "").await.status, StatusCode::NOT_FOUND);
+        // Into its project, and no other
+        assert_eq!(app.post(&format!("/machines/{db02_id}/approve"), Some(&keeper), &format!("project_id={}", project)).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.post(&format!("/machines/{db02_id}/approve"), Some(&keeper), &format!("project_id={fleet_id}")).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.list_inventory_sources(fleet_id).unwrap().len(), 1);
+        let own = app.post(tokens, Some(&keeper), &format!("target=p{fleet_id}&label=mine&hours=1")).await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+        // It removes the tokens of its project and revokes the machines that deliver to it
         let for_fleet_id: i64 = db.conn().query_row("SELECT id FROM enrollment_tokens WHERE label = 'for-fleet'", [], |r| r.get(0)).unwrap();
-        let removed = app.post(&format!("{page}/tokens/{for_fleet_id}/delete"), Some(&admin), "back=admin").await;
-        assert_eq!((removed.status, removed.location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin/machines#tokens")));
-        // The token gone, what it proposed is gone with it; the machine waits all the same
-        assert!(!app.get(page, Some(&admin)).await.body.contains("made for the project"));
+        let removed = app.post(&format!("/machines/tokens/{for_fleet_id}/delete"), Some(&keeper), &format!("back={fleet_view}")).await;
+        assert_eq!((removed.status, removed.location.as_deref()), (StatusCode::SEE_OTHER, Some("/product/acme/fleet?view=machines#tokens")));
+        assert_eq!(app.post(&format!("/machines/{db02_id}/revoke"), Some(&keeper), "").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(db.machine(db02_id).unwrap().unwrap().state, "revoked");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7289,10 +7330,10 @@ mod tests {
         let closed = app(without_inventory());
         let admin = closed.register("root").await;
         closed.post("/orgs", Some(&admin), "name=acme").await;
-        assert_eq!(closed.get("/orgs/acme/machines", Some(&admin)).await.status, StatusCode::NOT_FOUND);
-        assert_eq!(closed.post("/orgs/acme/machines/tokens", Some(&admin), "hours=24").await.status, StatusCode::NOT_FOUND);
+        let shut = closed.get("/product?view=machines", Some(&admin)).await.body;
+        assert!(shut.contains("closed on this instance") && !shut.contains(">Machines</a>"), "{shut}");
+        assert_eq!(closed.post("/machines/tokens", Some(&admin), "target=o1&hours=24").await.status, StatusCode::NOT_FOUND);
         assert_eq!(TestMachine::new().enroll(&closed, "x", "web01").await.status, StatusCode::NOT_FOUND);
-        assert!(closed.get("/admin/machines", Some(&admin)).await.body.contains("closed on this instance"));
         assert!(!closed.get("/orgs/acme", Some(&admin)).await.body.contains("Manage the machines"));
 
         // Open: an approved machine that stops delivering becomes a defect of the instance
@@ -7302,12 +7343,13 @@ mod tests {
         app.post("/projects", Some(&admin), "org=acme&name=infra").await;
         let db = Database::connect(&app.db_path).unwrap();
         let project = db.find_project("acme", "infra").unwrap().unwrap();
-        let created = app.post("/orgs/acme/machines/tokens", Some(&admin), "hours=1").await;
+        let acme_id: i64 = db.conn().query_row("SELECT id FROM organizations WHERE name = 'acme'", [], |r| r.get(0)).unwrap();
+        let created = app.post("/machines/tokens", Some(&admin), &format!("target=o{acme_id}&hours=1")).await;
         let token = created.body.split("<code class=\"token\">").nth(1).and_then(|s| s.split('<').next()).unwrap().to_string();
         let web01 = TestMachine::new();
         assert_eq!(web01.enroll(&app, &token, "web01").await.status, StatusCode::OK);
         let id = db.list_all_machines().unwrap()[0].id;
-        app.post(&format!("/orgs/acme/machines/{id}/approve"), Some(&admin), &format!("project_id={}", project)).await;
+        app.post(&format!("/machines/{id}/approve"), Some(&admin), &format!("project_id={}", project)).await;
         let silent = |db: &Database| db.defects_with(Some(7)).unwrap().into_iter().filter(|d| d.key.starts_with("machine:")).count();
         assert_eq!(silent(&db), 0);
         db.conn().execute("UPDATE machines SET decided_at = datetime('now', '-8 days')", []).unwrap();

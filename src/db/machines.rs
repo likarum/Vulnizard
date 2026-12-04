@@ -69,7 +69,9 @@ pub const ENROLLMENT_TOKEN_HOURS: std::ops::RangeInclusive<i64> = 1..=24 * 30;
 #[derive(Debug, Clone)]
 pub struct EnrollmentToken {
     pub id: i64,
+    pub org_id: i64,
     pub org: String,
+    pub project_id: Option<i64>,
     /// The project it enrolls for, when it names one: proposed to who approves
     pub project: Option<String>,
     /// The token itself, while it still enrolls. Kept sealed since v45; a
@@ -86,6 +88,7 @@ pub struct EnrollmentToken {
 #[derive(Debug, Clone)]
 pub struct Machine {
     pub id: i64,
+    pub org_id: i64,
     pub org: String,
     pub name: String,
     pub public_key: String,
@@ -103,6 +106,7 @@ pub struct Machine {
     pub source_id: Option<i64>,
     /// Project it delivers to, once approved
     pub project: Option<String>,
+    pub project_id: Option<i64>,
     /// Project its enrollment token named, proposed to who approves it
     pub proposed_project: Option<(i64, String)>,
 }
@@ -176,6 +180,7 @@ const WAITING: &str = "(m.state = 'pending' OR (m.state = 'approved' AND m.sourc
 fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
     Ok(Machine {
         id: r.get(0)?,
+        org_id: r.get(2)?,
         org: r.get(3)?,
         name: r.get(4)?,
         public_key: r.get(5)?,
@@ -190,6 +195,7 @@ fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
         last_seen_at: r.get(14)?,
         source_id: r.get(15)?,
         project: r.get(16)?,
+        project_id: r.get(17)?,
         proposed_project: r.get::<_, Option<i64>>(18)?.zip(r.get::<_, Option<String>>(19)?),
     })
 }
@@ -252,6 +258,16 @@ impl Database {
         Ok(())
     }
 
+    /// v46: what an application is reported by is asked for every entry of
+    /// a list (the Machine column), which the index answers
+    pub(super) fn migrate_components_by_application(&self) -> Result<()> {
+        self.conn().execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_components_application ON inventory_components(application_id);
+             INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '46');",
+        )?;
+        Ok(())
+    }
+
     // ---------- enrollment tokens ----------
 
     /// Creates an enrollment token of the organization, valid for `hours`,
@@ -288,19 +304,42 @@ impl Database {
         Ok(token)
     }
 
+    #[cfg(test)]
     pub fn list_enrollment_tokens(&self, org_id: i64) -> Result<Vec<EnrollmentToken>> {
         self.enrollment_tokens_where("t.organization_id = ?1", &[&org_id])
     }
 
-    /// The enrollment tokens of every organization (the overview of the instance)
+    /// The enrollment tokens of every organization: the caller keeps those the account manages
     pub fn list_all_enrollment_tokens(&self) -> Result<Vec<EnrollmentToken>> {
         self.enrollment_tokens_where("1", &[])
+    }
+
+    pub fn enrollment_token(&self, id: i64) -> Result<Option<EnrollmentToken>> {
+        Ok(self.enrollment_tokens_where("t.id = ?1", &[&id])?.pop())
+    }
+
+    /// The projects whose machines the account manages, whatever gives it
+    /// (a role on the instance, on the organization or on the project):
+    /// `(project, organization, name of the organization, name of the project)`.
+    /// An archived project receives nothing: it is not one of them.
+    pub fn machine_projects(&self, user_id: i64) -> Result<Vec<(i64, i64, String, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT p.id, o.id, o.name, p.name FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
+             JOIN project_access pa ON pa.project_id = p.id AND pa.user_id = ?1
+             WHERE pa.perms & 128 != 0 AND p.archived_at IS NULL ORDER BY o.name, p.name",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     fn enrollment_tokens_where(&self, condition: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<EnrollmentToken>> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT t.id, t.label, t.created_by, t.expires_at, t.expires_at <= datetime('now'),
-                    (SELECT COUNT(*) FROM machines m WHERE m.enrolled_with = t.id), o.name, p.name, t.token_sealed
+                    (SELECT COUNT(*) FROM machines m WHERE m.enrolled_with = t.id), o.name, p.name, t.token_sealed,
+                    t.organization_id, t.project_id
              FROM enrollment_tokens t
              JOIN organizations o ON o.id = t.organization_id
              LEFT JOIN projects p ON p.id = t.project_id
@@ -316,7 +355,9 @@ impl Database {
                     .and_then(|sealed| self.unseal(super::place::ENROLLMENT_TOKEN, &sealed).ok());
                 Ok(EnrollmentToken {
                     id: r.get(0)?,
+                    org_id: r.get(9)?,
                     org: r.get(6)?,
+                    project_id: r.get(10)?,
                     project: r.get(7)?,
                     token,
                     label: r.get(1)?,
@@ -455,6 +496,10 @@ impl Database {
         Ok(self.machines_where("m.uid = ?1", &[&uid])?.pop())
     }
 
+    pub fn machine(&self, id: i64) -> Result<Option<Machine>> {
+        Ok(self.machines_where("m.id = ?1", &[&id])?.pop())
+    }
+
     pub fn list_machines(&self, org_id: i64) -> Result<Vec<Machine>> {
         self.machines_where("m.organization_id = ?1", &[&org_id])
     }
@@ -464,22 +509,30 @@ impl Database {
         self.machines_where("1", &[])
     }
 
-    /// Machines waiting for approval in the organizations the account
-    /// belongs to: how many, and an organization where the account may
-    /// approve them (the one with the most recent, if any)
-    pub fn waiting_machines(&self, user_id: i64) -> Result<(usize, Option<String>)> {
-        let mut stmt = self.conn().prepare(&format!(
-            "SELECT o.name, a.perms & 128 != 0, COUNT(*) FROM machines m
-             JOIN org_summary_access a ON a.organization_id = m.organization_id AND a.user_id = ?1
-             JOIN organizations o ON o.id = m.organization_id
-             WHERE {WAITING} GROUP BY o.id ORDER BY MAX(m.id) DESC"
-        ))?;
-        let rows = stmt
-            .query_map(params![user_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let count = rows.iter().map(|(_, _, n)| *n as usize).sum();
-        let managed = rows.into_iter().find(|(_, may, _)| *may).map(|(org, _, _)| org);
-        Ok((count, managed))
+    /// Machines waiting for approval that the account hears of: those of
+    /// the organizations it belongs to, and those it may decide for (it
+    /// manages the machines of the organization, or of the project the
+    /// enrollment token of the machine was made for). How many, and whether
+    /// it may decide for one of them.
+    pub fn waiting_machines(&self, user_id: i64) -> Result<(usize, bool)> {
+        // Its project: the one the enrollment token of the machine was made for, when the account manages its machines
+        let row = self.conn().query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(MAX(decides), 0) FROM (
+                     SELECT a.user_id IS NOT NULL AS member,
+                            COALESCE(a.perms & 128 != 0, 0) OR EXISTS(
+                                SELECT 1 FROM enrollment_tokens t
+                                JOIN project_access pa ON pa.project_id = t.project_id AND pa.user_id = ?1
+                                WHERE t.id = m.enrolled_with AND pa.perms & 128 != 0) AS decides
+                     FROM machines m
+                     LEFT JOIN org_summary_access a ON a.organization_id = m.organization_id AND a.user_id = ?1
+                     WHERE {WAITING})
+                 WHERE member OR decides"
+            ),
+            params![user_id],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, bool>(1)?)),
+        )?;
+        Ok(row)
     }
 
     // ---------- deciding ----------
@@ -611,6 +664,8 @@ mod tests {
         // v45 after it, and again: the columns are added once
         db.migrate_kept_enrollment_tokens().unwrap();
         db.migrate_kept_enrollment_tokens().unwrap();
+        db.migrate_components_by_application().unwrap();
+        db.migrate_components_by_application().unwrap();
         let kept: u8 = db.conn().query_row("SELECT permissions FROM custom_roles WHERE name = 'everything'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 127);
         assert!(!Role::from_bits(kept).unwrap().allows(Permission::ManageMachines));
