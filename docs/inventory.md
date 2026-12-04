@@ -212,12 +212,15 @@ what earlier releases left:
 
 - **What nothing needs any more** — `apt autoremove --purge` removes the dependencies installed
   automatically that nothing depends on, old kernels and their headers included.
-  `unattended-upgrades` does it at each run with, in a file of `/etc/apt/apt.conf.d/`:
+  `unattended-upgrades` does it at each run. In `/etc/apt/apt.conf.d/50unattended-upgrades`, the
+  file the package installs, both lines are there commented out (`//`): uncomment them and set
 
   ```
   Unattended-Upgrade::Remove-Unused-Dependencies "true";
-  Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";   // the default
+  Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";   // already the default
   ```
+
+  `apt-config dump | grep Remove-Unused` shows what is in force.
 
   The package of the collector suggests it at its first installation when it is not set.
 - **What no repository provides any more** — `apt list '~o'` lists the packages that are in no

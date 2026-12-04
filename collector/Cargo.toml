@@ -4,7 +4,7 @@
 [package]
 name = "vulnizard-collector"
 # The same number as the server (a test says so)
-version = "0.3.11-staging.10"
+version = "0.3.11-staging.11"
 edition = "2021"
 description = "Collects the names and versions of what is installed on a machine, for Vulnizard"
 license = "MIT"

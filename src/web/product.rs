@@ -1063,8 +1063,8 @@ struct AppGroup {
 }
 
 /// The entries, counted by application (one line per project, name, version
-/// and group), the ones that matter most first: known exploited, then the
-/// worst score, then the number of CVEs
+/// and group), the highest score first (#153); at the same score the known
+/// exploited ones lead, then the number of CVEs
 fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
     let mut groups: Vec<AppGroup> = Vec::new();
     let mut index: HashMap<(&str, &str, &str, Option<&str>, &str), usize> = HashMap::new();
@@ -1097,8 +1097,8 @@ fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
         }
     }
     groups.sort_by(|a, b| {
-        (b.kev > 0).cmp(&(a.kev > 0))
-            .then(b.worst.unwrap_or(-1.0).total_cmp(&a.worst.unwrap_or(-1.0)))
+        b.worst.unwrap_or(-1.0).total_cmp(&a.worst.unwrap_or(-1.0))
+            .then((b.kev > 0).cmp(&(a.kev > 0)))
             .then(b.cves.cmp(&a.cves))
             .then(a.name.cmp(&b.name))
     });
@@ -1109,8 +1109,9 @@ fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
 fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str, narrowing: &str, severity: Option<&str>, overdue: bool) -> Markup {
     let base = scope.url("vulnerabilities");
     let (total, entries) = (groups.len(), groups.iter().map(|g| g.cves).sum::<usize>());
-    // No column chosen: the order above, the ones that matter most first
-    let listing = Listing::from_page("worst", true);
+    // No column chosen: the order above, shown as what it is, the highest score first
+    let listing = Listing::from_page("cvss", true);
+    let chosen = PAGE.try_with(|c| c.path.contains("sort=")).unwrap_or(false);
     listing.apply(
         &mut groups,
         |g| format!("{} {} {} {} {}", g.name, g.version.as_deref().unwrap_or(""), g.group, g.project, g.machines.join(" ")),
@@ -1119,7 +1120,8 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
             "machine" => Some(SortKey::text(g.machines.join(" "))),
             "project" => Some(SortKey::text(&g.project)),
             "cves" => Some(SortKey::num(g.cves as f64)),
-            "cvss" => Some(SortKey::opt(g.worst)),
+            // The default order already is by score, with what breaks the ties
+            "cvss" if chosen => Some(SortKey::opt(g.worst)),
             "kev" => Some(SortKey::num(g.kev as f64)),
             "late" => Some(SortKey::num(g.late as f64)),
             _ => None,
@@ -2081,4 +2083,48 @@ fn settings(db: &Database, config: &crate::config::Config, scope: &Scope, new_ki
             p.muted { "Applications, subscriptions and notifications are deleted. The decision history stays in the audit view." }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applications_are_listed_by_their_highest_score() {
+        let entry = |app: &str, cve: &str, cvss: Option<f64>, kev: bool| TriageItem {
+            entry_id: 1,
+            cve_id: cve.into(),
+            status: "untreated".into(),
+            priority: None,
+            app_name: app.into(),
+            app_version: Some("1.0".into()),
+            org: "acme".into(),
+            project: "infra".into(),
+            cvss,
+            kev,
+            description: None,
+            group: String::new(),
+            version_unknown: false,
+            detected_at: "2026-01-01 00:00:00".into(),
+            decided_at: None,
+            accepted_until: None,
+            machines: vec!["web01".into(), "web02".into()],
+            deadline: None,
+        };
+        let groups = by_application(&[
+            entry("exploited", "CVE-1", Some(7.5), true),
+            entry("worst", "CVE-2", Some(5.0), false),
+            entry("worst", "CVE-3", Some(10.0), false),
+            entry("tied", "CVE-4", Some(9.8), false),
+            entry("tied-exploited", "CVE-5", Some(9.8), false),
+            entry("tied-exploited", "CVE-6", Some(9.8), true),
+            entry("unscored", "CVE-7", None, false),
+        ]);
+        // The highest score first, whatever is exploited below it; exploited leads at the same score
+        let order: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(order, ["worst", "tied-exploited", "tied", "exploited", "unscored"]);
+        // Each line names the CVE of its highest score, an exploited one first at the same score
+        assert_eq!((groups[0].worst_cve.as_str(), groups[0].worst, groups[0].cves), ("CVE-3", Some(10.0), 2));
+        assert_eq!((groups[1].worst_cve.as_str(), groups[1].kev), ("CVE-6", 1));
+    }
 }
