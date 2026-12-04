@@ -130,13 +130,14 @@ button that shows it and one that copies it (it is kept sealed with the key of t
 longer shown once expired). The same view shows the commands below with the address of your instance
 and the collector of its version (*Enroll a machine*).
 
-**In one line.** In the same view, *Give me the command* (under *Enroll a machine*) creates a token
-valid ten minutes for the organization or the project you choose, and shows one command to paste
-on the machine, as root: it does the steps 1 and 2 below with the collector of the version of
+**In one line.** In the same view, under *Enroll a machine*, the button beside the organization or
+project you choose creates a token valid ten minutes and fills the frame under it with one command
+to paste on the machine, as root: it does the steps 1 and 2 below with the collector of the version of
 your instance. The token is created when the button is pressed, and the same command can be pasted
 on several machines until it expires; each of them still waits for approval (step 3). The token is
 written in that command, so it stays in the shell history of the machine: it is worth nothing once
-expired, and only ever lets a machine ask. Step by step, the token is typed and written nowhere.
+expired, and only ever lets a machine ask. Step by step (folded under the command), the token is
+typed and written nowhere; the second step makes one, valid an hour.
 
 **2. On the machine** (Debian or Ubuntu, amd64 or arm64), as root:
 
@@ -174,8 +175,9 @@ will deliver, then `vulnizard-collector --config collector.toml` on a schedule.
 organization or of the project its token was made for (who manages a project only approves into
 that project), and a mark beside "Vulnizard" tells every member that a machine waits. Destinations that send the event *Machine
 waiting for approval* are told. Compare the fingerprint with the one the machine printed, then
-choose the project, the group (machines of a group are triaged together) and whether everything
-it reports is monitored. This creates the inventory source of the machine in the project.
+choose the project (by default the one its token asked), the group (machines of a group are
+triaged together) and whether everything it reports is monitored, and approve it with the button
+of its line — or tick several machines and approve or refuse them together. This creates the inventory source of the machine in the project.
 
 **4. Deliveries** — the timer runs `vulnizard-collector --config …` four times a day. Until the
 machine is approved, the collector says so and nothing is kept. Right after the approval,

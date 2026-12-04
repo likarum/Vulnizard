@@ -237,15 +237,15 @@ header.top a.icon, header.top button.icon, label.menu-btn {
   padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: none; color: var(--text); cursor: pointer;
 }
 /* The same in a list: save and remove */
-table.list button.icon {
+main :is(table.list, .card, .row) :is(button, a).icon {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px; vertical-align: middle;
   padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); cursor: pointer; font-size: 13px;
 }
-table.list button.icon svg.icon { width: 16px; height: 16px; }
-table.list button.icon.labelled { padding: 3px 8px; font-weight: 400; }
-table.list button.icon:hover { color: var(--accent); border-color: var(--accent); }
-table.list button.icon.danger { color: var(--danger); }
-table.list button.icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+main :is(table.list, .card, .row) :is(button, a).icon svg.icon { width: 16px; height: 16px; }
+main :is(table.list, .card, .row) :is(button, a).icon.labelled { padding: 3px 8px; font-weight: 400; }
+main :is(table.list, .card, .row) :is(button, a).icon:hover { color: var(--accent); border-color: var(--accent); }
+main :is(table.list, .card, .row) :is(button, a).icon.danger { color: var(--danger); }
+main :is(table.list, .card, .row) :is(button, a).icon.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 table.list td.icons { white-space: nowrap; }
 /* A package the advisories know under the name of an application */
 form.inline.candidate { display: block; margin-top: 4px; }
@@ -746,11 +746,23 @@ table.list th.act { width: 10%; }
 .secret button[aria-pressed="true"] svg.icon:first-child, .secret button.done svg.icon:first-child { display: none; }
 .secret button[aria-pressed="true"] svg.icon + svg.icon, .secret button.done svg.icon + svg.icon { display: inline; }
 .secret button.done { color: var(--ok); border-color: currentColor; }
+.secret button:disabled { opacity: .4; cursor: default; }
+.enroll h3 { margin: 0 0 8px; }
+.enroll form.row { margin: 8px 0; }
+details.steps { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+details.steps summary { cursor: pointer; font-weight: 600; }
+details.steps .secret { flex: 1 1 260px; }
+table.list th.tick, table.list td.tick { width: 32px; text-align: center; }
+.batch { margin: 8px 0; }
+table.waiting th:nth-child(3) { width: 32%; }
+table.waiting th:nth-child(4), table.waiting th:nth-child(6) { width: 11%; }
+table.waiting th.act { width: 84px; }
+/* The button that makes something, among those that only show or copy it */
+main :is(.card, .row) button.icon.make, .secret button.make { color: var(--accent); border-color: var(--accent); }
+main :is(.card, .row) button.icon.make:hover, .secret button.make:hover { background: var(--accent); color: var(--on-accent, #fff); }
 .command { display: flex; align-items: flex-start; gap: 8px; }
 .command code.token { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .command .secret { flex: none; }
-details.enroll summary { cursor: pointer; font-weight: 600; font-size: 16px; }
-details.enroll[open] summary { margin-bottom: 12px; }
 details.inline summary { cursor: pointer; list-style: none; }
 details.inline summary::-webkit-details-marker { display: none; }
 /* The decisions on a vulnerability are icons */

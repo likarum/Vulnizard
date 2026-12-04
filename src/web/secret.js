@@ -22,6 +22,14 @@
     });
   }
 
+  // A box in the head of a list ticks every line of it
+  document.addEventListener("change", function (event) {
+    var all = event.target;
+    if (!all.matches || !all.matches("input[data-check-all]")) return;
+    var boxes = all.closest("table").querySelectorAll("tbody input[type=checkbox]");
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = all.checked;
+  });
+
   document.addEventListener("click", function (event) {
     var button = event.target.closest("button[data-secret]");
     if (!button) return;

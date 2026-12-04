@@ -40,6 +40,10 @@ pub struct ProductQuery {
     app: Option<String>,
     /// Vulnerabilities: only the CVEs of this severity (a key of `charts::SEVERITIES`)
     severity: Option<String>,
+    /// Machines: enrollment token just made, whose command is shown
+    line: Option<String>,
+    /// Machines: enrollment token just made, shown to be typed
+    token: Option<String>,
 }
 
 /// Selected project, or all the user's projects, or those of them that
@@ -223,6 +227,8 @@ impl Scope {
             org: self.org.as_deref(),
             url: self.url("machines"),
             readable: self.summaries.iter().map(|p| p.id).collect(),
+            line: None,
+            token: None,
         }
     }
 
@@ -338,7 +344,7 @@ fn render(
         "vulnerabilities" => ("Vulnerabilities", vulnerabilities(db, user, &scope, q)?),
         "overdue" => ("Overdue", overdue(db, user, &scope, q)?),
         "applications" => ("Applications", applications(db, st, user, &scope, q)?),
-        "machines" => ("Machines", super::machines::view(db, st, user, &scope.machines())?),
+        "machines" => ("Machines", super::machines::view(db, st, user, &scope.machines().showing(q.line.as_deref(), q.token.as_deref()))?),
         "subscriptions" => ("Subscriptions", subscriptions(db, user, &scope)?),
         "history" => ("History", history(db, user, &scope, q)?),
         "audit" => ("Audit", audit(db, user, &scope, q)?),

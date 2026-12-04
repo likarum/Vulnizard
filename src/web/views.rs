@@ -174,7 +174,7 @@ pub fn beta(feature: &crate::beta::Feature) -> Markup {
     let title = format!("Beta: {}. Report a problem (opens a GitHub issue, already filled)", feature.untested);
     html! {
         a.beta href=(feature.issue_url()) target="_blank" rel="noreferrer noopener" title=(title) aria-label=(title) {
-            "beta" (icon("report"))
+            "beta" (icon("external"))
         }
     }
 }
@@ -339,6 +339,11 @@ pub fn icon(name: &str) -> Markup {
         "undo" => &["M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13-9.36L1 10"],
         "archive" => &["M21 8v13H3V8", "M1 3h22v5H1z", "M10 12h4"],
         "unarchive" => &["M21 8v13H3V8", "M1 3h22v5H1z", "M12 18v-6", "M9 15l3-3 3 3"],
+        "x" => &["M18 6L6 18", "M6 6l12 12"],
+        "plus" => &["M12 5v14", "M5 12h14"],
+        "terminal" => &["M4 17l6-6-6-6", "M12 19h8"],
+        "key" => &["M21 2l-2 2", "M11.4 11.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8z", "M11.4 11.6L15.5 7.5", "M15.5 7.5l3 3L22 7l-3-3"],
+        "external" => &["M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", "M15 3h6v6", "M10 14L21 3"],
         "sync" => &["M23 4v6h-6", "M1 20v-6h6", "M3.5 9a9 9 0 0 1 14.9-3.4L23 10", "M1 14l4.6 4.4A9 9 0 0 0 20.5 15"],
         _ => &[],
     };

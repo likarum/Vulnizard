@@ -49,18 +49,23 @@ before 1.0, a minor version may change behaviour.
   roles, on an organization or on a project. Machines are a view of the products, *Machines*, in
   the menu line of *My products*: it follows the project selector and shows what waits, what
   delivers, the enrollment tokens, and the commands to type on a machine to enroll it (with the
-  address of the instance and the collector of the version that runs), folded as soon as a
-  machine waits. Who manages the machines of an organization decides for all of them; who manages
+  address of the instance and the collector of the version that runs). The machines that wait
+  are a table, there when none does: one is approved or refused with the buttons of its line,
+  several by ticking them, each into the project its token asked unless another is named. Who manages the machines of an organization decides for all of them; who manages
   those of a project only creates tokens for it, approves into it the machines those tokens
   enrolled, and revokes the machines that deliver to it. A reader of a project sees the machines
   that deliver to it.
-- **A machine installed and enrolled in one line**: in the view *Machines*, *Give me the command*
-  creates an enrollment token valid ten minutes, for the organization or the project chosen, and
-  shows the command to paste on the machine as root, with a button that copies it: it installs
-  the collector of the version that runs and asks to be approved. The token is made when the
-  button is pressed, never by opening the page, and can be pasted on several machines until it
-  expires; each machine still waits for approval. An enrollment token now lives ten minutes to
-  thirty days (it was an hour at least).
+- **A machine installed and enrolled in one line**: in the view *Machines*, a button creates an
+  enrollment token valid ten minutes, for the organization or the project chosen, and fills the
+  frame under it with the command to paste on the machine as root, beside a button that copies
+  it: it installs the collector of the version that runs and asks to be approved. The token is
+  made when the button is pressed, never by opening the page, and can be pasted on several
+  machines until it expires; each machine still waits for approval. The steps with a token that
+  is typed are folded under it, and the second one makes its token (an hour) in a frame with the
+  buttons that show and copy it. An enrollment token now lives ten minutes to thirty days (it
+  was an hour at least).
+- **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
+  named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a
   token that still enrolls is listed hidden, with a button that shows it and one that copies it;
   it is kept sealed with the key of the instance, and no longer shown once expired. A token can be
