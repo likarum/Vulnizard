@@ -2,7 +2,7 @@
 
 `vulnizard-collector` reads the list of installed packages (name and version, nothing else) and
 delivers it to a Vulnizard server, signed with a key generated on the machine. The whole
-procedure is in [docs/inventory.md](https://github.com/likarum/Vulnizard/blob/main/docs/inventory.md#machines).
+procedure is in [the wiki](https://github.com/likarum/Vulnizard/wiki/Machines).
 
 As root (no `sudo` is needed anywhere), on Debian or Ubuntu:
 

@@ -1,6 +1,6 @@
 [package]
 name = "vulnizard"
-version = "0.3.11-staging.13"
+version = "0.3.11-staging.14"
 edition = "2021"
 default-run = "vulnizard"
 description = "Lightweight Vulnerability Intelligence Platform"

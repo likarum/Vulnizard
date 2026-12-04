@@ -27,13 +27,12 @@ if [ "$1" = configure ]; then
     # Said once, at the first installation, where nothing removes what is no longer needed:
     # packages left from earlier releases are reported, and judged, as long as they are installed
     if [ -z "$2" ] && ! apt-config dump 2>/dev/null | grep -q '^Unattended-Upgrade::Remove-Unused-Dependencies "true"'; then
-        version=$(dpkg-query -W -f='${Version}' vulnizard-collector 2>/dev/null | tr '~' '-')
         if [ -t 1 ]; then red=$(printf '\033[1;31m'); plain=$(printf '\033[0m'); else red=; plain=; fi
         printf '%s\n' \
             "${red}vulnizard-collector: packages left from earlier releases stay reported, with their vulnerabilities." \
             "unattended-upgrades can remove them by itself: in /etc/apt/apt.conf.d/50unattended-upgrades," \
             "set Unattended-Upgrade::Remove-Unused-Dependencies \"true\";" \
             "(Remove-Unused-Kernel-Packages, for old kernels, is on by default)." \
-            "Why and how: https://github.com/likarum/Vulnizard/blob/v${version:-main}/docs/inventory.md#keeping-a-machine-clean${plain}"
+            "Why and how: https://github.com/likarum/Vulnizard/wiki/Keeping-a-machine-clean${plain}"
     fi
 fi

@@ -42,7 +42,7 @@ It is also meant for AI assistants: the same data and the same rights through MC
 - **Logs that show tampering**: the security log and the audit of decisions are chained and export
   as signed files anyone can verify offline
 
-Details: [web interface](docs/web.md) · [administration, users and sign-in](docs/administration.md)
+Details: [web interface](https://github.com/likarum/Vulnizard/wiki/Web-interface) · [administration](https://github.com/likarum/Vulnizard/wiki/Administration) · [accounts and sign-in](https://github.com/likarum/Vulnizard/wiki/Accounts-and-sign-in)
 
 ## MCP server
 
@@ -52,14 +52,14 @@ Details: [web interface](docs/web.md) · [administration, users and sign-in](doc
 - **Write** (off by default): track an application, change its version, subscribe, record a decision
 - **Traced**: decisions made by an assistant are in the audit under the user's name
 
-Details: [MCP server](docs/mcp.md)
+Details: [MCP server](https://github.com/likarum/Vulnizard/wiki/MCP-server)
 
 ## Also
 
 - **Read-only REST API** with personal tokens
 - **Command line** to synchronize, search and print CVEs without the web server
 - **Inventory collection** (beta): machines report what they run instead of
-  typing versions by hand — [details](docs/inventory.md)
+  typing versions by hand — [details](https://github.com/likarum/Vulnizard/wiki/Inventory-sources)
 
 ## Quick start
 
@@ -94,17 +94,18 @@ cargo build --release
 ```
 
 The first import of the CVE database starts by itself and takes a while. Then open the address,
-sign in, and add what you run. Reverse proxy, HTTPS and settings: [deployment](docs/deployment.md).
+sign in, and add what you run. Reverse proxy, HTTPS and settings: [deployment](https://github.com/likarum/Vulnizard/wiki/Deployment-and-configuration).
 
 ## Documentation
 
-- [Web interface](docs/web.md)
-- [Administration, users and sign-in](docs/administration.md)
-- [MCP server](docs/mcp.md)
-- [Deployment and configuration](docs/deployment.md)
-- [Command line](docs/cli.md)
-- [Inventory collection (beta)](docs/inventory.md)
-- [What has been tested](https://github.com/likarum/Vulnizard/wiki/What-has-been-tested) — how far each feature was really verified
+The documentation is in the [wiki](https://github.com/likarum/Vulnizard/wiki):
+
+- [Installation](https://github.com/likarum/Vulnizard/wiki/Installation)
+- [Web interface](https://github.com/likarum/Vulnizard/wiki/Web-interface) and [triage](https://github.com/likarum/Vulnizard/wiki/Applications-and-triage)
+- [Administration](https://github.com/likarum/Vulnizard/wiki/Administration) and [deployment](https://github.com/likarum/Vulnizard/wiki/Deployment-and-configuration)
+- [MCP server](https://github.com/likarum/Vulnizard/wiki/MCP-server), [REST API](https://github.com/likarum/Vulnizard/wiki/REST-API) and [command line](https://github.com/likarum/Vulnizard/wiki/Command-line)
+- [Inventory collection (beta)](https://github.com/likarum/Vulnizard/wiki/Inventory-sources): [collector](https://github.com/likarum/Vulnizard/wiki/Collector) and [machines](https://github.com/likarum/Vulnizard/wiki/Machines)
+- [What has been tested](https://github.com/likarum/Vulnizard/wiki/What-has-been-tested): how far each feature was really verified
 
 ## Project
 

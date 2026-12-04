@@ -100,6 +100,9 @@ before 1.0, a minor version may change behaviour.
   changes. The collector waits until dpkg has been quiet for two minutes (`--settle 120`), so a
   long upgrade is delivered once. It took the next run of the timer, up to six hours. Turned on
   by the enrollment, and by the upgrade of the package on a machine already enrolled.
+- **The documentation is in the wiki**: <https://github.com/likarum/Vulnizard/wiki>, one page per
+  subject. The `docs/*.md` files are gone, and the links of the README and of the collector
+  package lead to the wiki.
 - **The vulnerabilities of a machine**: in the Machines view, the name of an approved machine
   opens the vulnerabilities of what it reports (`machine=` narrows the Vulnerabilities view, by
   application or by CVE).

@@ -3,7 +3,7 @@
 # to reach the server: everything else is closed.
 [Unit]
 Description=Vulnizard collector (delivers the list of installed packages)
-Documentation=https://github.com/likarum/Vulnizard/blob/main/docs/inventory.md
+Documentation=https://github.com/likarum/Vulnizard/wiki/Machines
 After=network-online.target
 Wants=network-online.target
 
