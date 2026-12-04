@@ -68,6 +68,12 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
+    /// While the machine waits for approval, try again (every minute for an
+    /// hour, then every ten minutes, a day at most) instead of leaving: the
+    /// inventory is delivered as soon as someone approves it
+    #[arg(long)]
+    wait_approval: bool,
+
     /// Write the inventory to a file instead of sending it
     #[arg(long)]
     output: Option<PathBuf>,
@@ -652,7 +658,32 @@ fn fingerprint(cli: &Cli) -> Result<()> {
 }
 
 /// Delivers as the enrolled machine: the body signed with its key
+/// How long a machine that waits for approval is tried again, and how often
+const WAIT_APPROVAL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn retry_delay(waited: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(if waited.as_secs() < 3600 { 60 } else { 600 })
+}
+
+/// Delivers as the enrolled machine. With `--wait-approval`, a machine that
+/// still waits is tried again until it is approved or a day has passed.
 fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, count: usize) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        if deliver_once(cli, state, identity, body.clone(), count)? {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if !cli.wait_approval || waited >= WAIT_APPROVAL {
+            return Ok(());
+        }
+        std::thread::sleep(retry_delay(waited));
+    }
+}
+
+/// One signed delivery: true when it was kept, false when the machine still
+/// waits for approval
+fn deliver_once(cli: &Cli, state: &State, identity: &Identity, body: String, count: usize) -> Result<bool> {
     if let Some(server) = cli.server.as_deref() {
         if server.trim_end_matches('/') != identity.server {
             bail!("this machine is enrolled at {}: it delivers nowhere else", identity.server);
@@ -675,7 +706,7 @@ fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, c
     )?;
     if status.is_success() {
         eprintln!("{count} component(s) sent: {answer}");
-        return Ok(());
+        return Ok(true);
     }
     // Not a failure of this machine: someone has yet to approve it
     if answer.get("state").and_then(serde_json::Value::as_str) == Some("pending") {
@@ -685,7 +716,7 @@ fn deliver_signed(cli: &Cli, state: &State, identity: &Identity, body: String, c
             identity.server,
             proto::fingerprint(key.public_key().as_ref())
         );
-        return Ok(());
+        return Ok(false);
     }
     bail!("the server refused the inventory (HTTP {status}): {}", said(&answer));
 }

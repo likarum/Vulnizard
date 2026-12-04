@@ -62,8 +62,11 @@ printf '%s\n' "$token" | runuser -u "$user" -- "$collector" enroll --server "$se
 unset token
 
 if [ -d /run/systemd/system ]; then
-    systemctl enable --now vulnizard-collector.timer >/dev/null 2>&1 \
-        && echo "The timer is on: the inventory leaves four times a day once the machine is approved." \
-        || echo "warning: the timer could not be enabled (systemctl enable --now vulnizard-collector.timer)" >&2
-    echo "Right after the approval, without waiting: systemctl start vulnizard-collector.service"
+    # The first delivery is started now: it waits for the approval, and leaves within a minute of it
+    if systemctl enable --now vulnizard-collector.timer >/dev/null 2>&1 \
+        && systemctl start --no-block vulnizard-collector.service >/dev/null 2>&1; then
+        echo "Nothing else to do here: the inventory leaves by itself once the machine is approved, then four times a day."
+    else
+        echo "warning: the deliveries could not be turned on (systemctl enable --now vulnizard-collector.timer)" >&2
+    fi
 fi

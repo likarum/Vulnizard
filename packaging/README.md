@@ -9,8 +9,8 @@ As root (no `sudo` is needed anywhere), on Debian or Ubuntu:
 ```bash
 apt install ./vulnizard-collector_amd64.deb
 vulnizard-collector-enroll https://vulnizard.example.org    # asks the enrollment token
-# compare the fingerprint it prints with the one Vulnizard shows, approve the machine there, then
-systemctl start vulnizard-collector.service                 # or wait for the timer
+# compare the fingerprint it prints with the one Vulnizard shows and approve the machine there:
+# the inventory leaves by itself within a minute, then four times a day
 ```
 
 What the package installs:
@@ -20,7 +20,7 @@ What the package installs:
 | `/usr/bin/vulnizard-collector` | the collector, one static binary |
 | `/usr/sbin/vulnizard-collector-enroll` | enrolls the machine: switches to the user of the collector, turns the timer on |
 | `/etc/vulnizard-collector/collector.toml` | what is collected; `vulnizard-collector --config … --dry-run` prints what would leave |
-| `vulnizard-collector.service`, `.timer` | one delivery four times a day |
+| `vulnizard-collector.service`, `.timer` | one delivery four times a day; the first one waits for the approval |
 | user `vulnizard-collector`, `/var/lib/vulnizard-collector` | owns the key, the identity and the counter of the machine, and nothing else |
 
 The service runs as that user with no capability, a read-only system, no home, no device, and

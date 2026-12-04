@@ -9,7 +9,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/vulnizard-collector --config /etc/vulnizard-collector/collector.toml
+# A machine that waits for approval is tried again (every minute, then every
+# ten minutes, a day at most): the inventory leaves as soon as it is approved
+ExecStart=/usr/bin/vulnizard-collector --config /etc/vulnizard-collector/collector.toml --wait-approval
+TimeoutStartSec=infinity
 
 # A user of its own, that owns nothing but its key and its counter
 User=vulnizard-collector

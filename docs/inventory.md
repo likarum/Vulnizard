@@ -179,9 +179,10 @@ choose the project (by default the one its token asked), the group (machines of 
 triaged together) and whether everything it reports is monitored, and approve it with the button
 of its line — or tick several machines and approve or refuse them together. This creates the inventory source of the machine in the project.
 
-**4. Deliveries** — the timer runs `vulnizard-collector --config …` four times a day. Until the
-machine is approved, the collector says so and nothing is kept. Right after the approval,
-`systemctl start vulnizard-collector.service` delivers without waiting for the timer.
+**4. Deliveries** — nothing more is typed on the machine. The enrollment starts the first delivery,
+which waits for the approval (`--wait-approval`: it asks again every minute for an hour, then
+every ten minutes, a day at most) and leaves within a minute of it; nothing is kept before. After
+that the timer runs `vulnizard-collector --config …` four times a day.
 
 Removing the package stops the timer; purging it (`apt purge vulnizard-collector`) erases the key:
 revoke the machine in Vulnizard.
