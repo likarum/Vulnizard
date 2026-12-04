@@ -672,6 +672,9 @@ mod tests {
         db.migrate_kept_enrollment_tokens().unwrap();
         db.migrate_components_by_application().unwrap();
         db.migrate_components_by_application().unwrap();
+        // v47 too: the table is built again once
+        db.migrate_components_per_version().unwrap();
+        db.migrate_components_per_version().unwrap();
         let kept: u8 = db.conn().query_row("SELECT permissions FROM custom_roles WHERE name = 'everything'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 127);
         assert!(!Role::from_bits(kept).unwrap().allows(Permission::ManageMachines));

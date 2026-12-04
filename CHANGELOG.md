@@ -12,6 +12,8 @@ before 1.0, a minor version may change behaviour.
   upgrade, marked beta. Nothing is collected until an owner or editor creates a source or an
   enrollment token. To keep it closed, set `[inventory] enabled = false`. The inventory sources
   now carry the beta mark, as the machines do (`inventory` in `database_status` and `/api/beta`).
+- **Schema v47**: a source keeps a component per version of a name (the table of components is
+  built again). Immediate.
 - **Schema v46**: an index on what reports an application. Immediate.
 - **Schema v45**: an enrollment token is kept sealed with the key of the instance and may name a
   project (two columns). Immediate. A token created by a staging build before v45 is known by its
@@ -77,6 +79,14 @@ before 1.0, a minor version may change behaviour.
   kernel images count now, under the source the advisories name, and when the kernel that runs is
   one of them it is the only one reported. Machines must run the collector of this version; their
   next delivery replaces what they reported.
+- **Every installed version of a package is judged** (#167). When binary packages built from
+  different versions of one source are installed together (a library of an earlier release never
+  removed, beside the current one), the dpkg collector reported one of them, whichever came
+  first: the old one raised advisories against a package whose current version is fixed, or the
+  current one hid the old library. The collector reports each version, and a source keeps a
+  component per version: each is a tracked application of its own, as two machines of a group at
+  different versions already were. A version that appears beside another is monitored or
+  ignored as its name already is. Machines must run the collector of this version.
 - **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
   named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a

@@ -300,7 +300,7 @@ fn image_release(package: &str) -> Option<&str> {
 
 /// Installed packages from the dpkg status file (`/var/lib/dpkg/status`).
 /// Advisories are published per **source** package and source version:
-/// binary packages built from the same source collapse into one component,
+/// binary packages built from the same source version collapse into one component,
 /// and a binary that has its own version numbering is reported with the
 /// version of its source (`Source: lvm2 (2.03.16-2)`).
 ///
@@ -367,7 +367,9 @@ fn parse_dpkg_status(status: &str, release: &str, running: Option<&str>) -> Vec<
     // What else a kernel source builds (`linux-doc`, `linux-perf`) is no kernel either
     others.retain(|(name, _)| !kernel_sources.contains(&kernel_source(name, release)));
     for (name, version) in images.into_iter().map(|(name, version, _)| (name, version)).chain(others) {
-        if out.iter().any(|c| c.name == name) {
+        // A source installed in several versions (a library of an earlier release beside
+        // the current one) is reported once per version: each is judged
+        if out.iter().any(|c| c.name == name && c.version.as_deref() == Some(version.as_str())) {
             continue;
         }
         out.push(Component { name, version: Some(version), ecosystem: Some(release.to_string()), ..Default::default() });
@@ -438,7 +440,8 @@ fn matches_any(patterns: &[String], name: &str) -> bool {
 
 /// Applies renames, vendors and filters, and merges duplicates
 fn finalize(config: &Config, collected: Vec<Component>, listening: &[String]) -> Vec<Component> {
-    let mut merged: BTreeMap<String, Component> = BTreeMap::new();
+    // By name, one component per version reported
+    let mut merged: BTreeMap<String, Vec<Component>> = BTreeMap::new();
     for mut component in collected {
         let original = component.name.to_lowercase();
         component.name = config.rename.get(&original).cloned().unwrap_or(original.clone());
@@ -451,30 +454,41 @@ fn finalize(config: &Config, collected: Vec<Component>, listening: &[String]) ->
         if let Some(vendor) = config.vendor.get(&component.name) {
             component.vendor = Some(vendor.clone());
         }
-        match merged.get_mut(&component.name) {
-            Some(existing) => {
-                // Same component seen twice: keep what each occurrence knows
-                existing.exposed |= component.exposed;
+        let known = merged.entry(component.name.clone()).or_default();
+        // Same component seen twice: keep what each occurrence knows. One seen without
+        // a version (a listening program) is the one seen with it, not another
+        let same = known.iter().position(|k| k.version == component.version || k.version.is_none() || component.version.is_none());
+        match same {
+            Some(at) => {
+                let existing = &mut known[at];
                 existing.version = existing.version.take().or(component.version);
                 existing.vendor = existing.vendor.take().or(component.vendor);
+                existing.ecosystem = existing.ecosystem.take().or(component.ecosystem);
+                existing.exposed |= component.exposed;
             }
-            None => {
-                merged.insert(component.name.clone(), component);
-            }
+            None => known.push(component),
         }
+    }
+    // What listens does under every version of its name
+    for versions in merged.values_mut() {
+        let exposed = versions.iter().any(|c| c.exposed);
+        versions.iter_mut().for_each(|c| c.exposed = exposed);
     }
     // A listening program not otherwise collected is still worth reporting
     for name in listening {
         let name = config.rename.get(name).cloned().unwrap_or_else(|| name.clone());
-        merged.entry(name.clone()).or_insert_with(|| Component {
-            vendor: config.vendor.get(&name).cloned(),
-            name,
-            exposed: true,
-            ..Default::default()
+        merged.entry(name.clone()).or_insert_with(|| {
+            vec![Component {
+                vendor: config.vendor.get(&name).cloned(),
+                name,
+                exposed: true,
+                ..Default::default()
+            }]
         });
     }
     merged
         .into_values()
+        .flatten()
         .filter(|c| config.filter.include.is_empty() || matches_any(&config.filter.include, &c.name))
         .filter(|c| !matches_any(&config.filter.exclude, &c.name))
         .collect()
@@ -1030,6 +1044,12 @@ mod tests {
         assert_eq!(seen(&debian, "Debian:13", Some("6.12.57+deb13-amd64"))[0], pair("linux", "6.12.57-1"));
         // A kernel that is not of this machine (a container): the installed images, never the headers
         assert_eq!(seen(&debian, "Debian:13", Some("6.8.0-45-generic"))[0], pair("linux", "6.12.48-1"));
+        // A library of an earlier release left beside the current one: both versions leave, each once
+        let libs = [pkg("libssl1.1", "openssl", "1.1.1w-0+deb11u1"), pkg("libssl3t64", "openssl", "3.5.1-1"), pkg("openssl", "openssl", "3.5.1-1")].concat();
+        assert_eq!(seen(&libs, "Debian:13", None), [pair("openssl", "1.1.1w-0+deb11u1"), pair("openssl", "3.5.1-1")]);
+        let config: Config = toml::from_str("[[collect]]\ntype = \"dpkg\"\n[[collect]]\ntype = \"listening\"").unwrap();
+        let sent = finalize(&config, parse_dpkg_status(&libs, "Debian:13", None), &["openssl".to_string()]);
+        assert_eq!(sent.iter().map(|c| (c.version.as_deref().unwrap(), c.exposed)).collect::<Vec<_>>(), [("1.1.1w-0+deb11u1", true), ("3.5.1-1", true)]);
         // Headers alone are no kernel: nothing is reported for it
         let headers = [pkg("linux-libc-dev", "linux", "6.12.57-1"), pkg("linux-headers-5.10.0-28-amd64", "linux", "5.10.209-2"), pkg("linux-doc", "linux", "6.12.57-1")].concat();
         assert!(seen(&headers, "Debian:13", Some("6.12.57+deb13-amd64")).is_empty());

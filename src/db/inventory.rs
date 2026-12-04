@@ -151,6 +151,23 @@ pub struct IngestOutcome {
 
 const MAX_COMPONENTS: usize = 5000;
 
+/// One version of a name, as a delivery gives it
+#[derive(Clone)]
+struct Delivered {
+    version: Option<String>,
+    vendor: Option<String>,
+    ecosystem: Option<String>,
+    exposed: bool,
+}
+
+/// One version of a name, as the source had it
+struct Kept {
+    id: i64,
+    version: Option<String>,
+    state: String,
+    application_id: Option<i64>,
+}
+
 fn clean(value: &Option<String>, max: usize) -> Option<String> {
     value
         .as_deref()
@@ -160,6 +177,44 @@ fn clean(value: &Option<String>, max: usize) -> Option<String> {
 }
 
 impl Database {
+    /// v47: a source reports a name once per version (a library of an
+    /// earlier release left beside the current one), where it held one
+    /// version per name. The table is built again without that constraint.
+    pub(super) fn migrate_components_per_version(&self) -> Result<()> {
+        let table: String = self.conn().query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'inventory_components'", [], |r| r.get(0))?;
+        if table.contains("UNIQUE (source_id, name)") {
+            self.conn().execute_batch(
+                "BEGIN;
+                 CREATE TABLE inventory_components_v47 (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     source_id INTEGER NOT NULL REFERENCES inventory_sources(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     version TEXT,
+                     vendor TEXT,
+                     ecosystem TEXT,
+                     -- listens on the network, as reported by the collector
+                     exposed INTEGER NOT NULL DEFAULT 0,
+                     state TEXT NOT NULL DEFAULT 'new' CHECK(state IN ('new', 'monitored', 'ignored')),
+                     application_id INTEGER,
+                     first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+                     last_seen TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO inventory_components_v47 (id, source_id, name, version, vendor, ecosystem, exposed, state, application_id, first_seen, last_seen)
+                 SELECT id, source_id, name, version, vendor, ecosystem, exposed, state, application_id, first_seen, last_seen FROM inventory_components;
+                 DROP TABLE inventory_components;
+                 ALTER TABLE inventory_components_v47 RENAME TO inventory_components;
+                 CREATE INDEX idx_components_state ON inventory_components(state);
+                 CREATE INDEX idx_components_application ON inventory_components(application_id);
+                 COMMIT;",
+            )?;
+        }
+        self.conn().execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_components_version ON inventory_components(source_id, name, COALESCE(version, ''));
+             INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '47');",
+        )?;
+        Ok(())
+    }
+
     pub(super) fn migrate_inventory(&self) -> Result<()> {
         let tx = self.write_tx()?;
         tx.execute_batch(INVENTORY_SCHEMA)?;
@@ -466,78 +521,119 @@ impl Database {
         // No enclosing transaction: version changes and removals run their own
         // (decision history). A delivery cut short is completed by the next one.
         let conn = self.conn();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // A name may come in several versions (a library of an earlier release left beside
+        // the current one): each is a component of its own. Delivered, by name, in order
+        let mut delivered: Vec<(String, Vec<Delivered>)> = Vec::new();
         for component in components {
             let Some(name) = clean(&Some(component.name.to_lowercase()), 100) else {
                 continue;
             };
-            if !seen.insert(name.clone()) {
-                continue;
+            let one = Delivered {
+                version: clean(&component.version, 64),
+                vendor: clean(&component.vendor, 100).map(|v| v.to_lowercase()),
+                ecosystem: clean(&component.ecosystem, 50),
+                exposed: component.exposed,
+            };
+            match delivered.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, versions)) if versions.iter().any(|v| v.version == one.version) => {}
+                Some((_, versions)) => versions.push(one),
+                None => delivered.push((name, vec![one])),
             }
-            let version = clean(&component.version, 64);
-            let vendor = clean(&component.vendor, 100).map(|v| v.to_lowercase());
-            let ecosystem = clean(&component.ecosystem, 50);
-            let existing: Option<(i64, Option<String>, String, Option<i64>)> = conn
-                .query_row(
-                    "SELECT id, version, state, application_id FROM inventory_components WHERE source_id = ?1 AND name = ?2",
-                    params![source.id, name],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            match existing {
-                Some((id, old_version, state, application_id)) => {
-                    conn.execute(
-                        "UPDATE inventory_components SET version = ?1, vendor = ?2, ecosystem = ?3, exposed = ?4,
-                                last_seen = datetime('now') WHERE id = ?5",
-                        params![version, vendor, ecosystem, component.exposed as i32, id],
-                    )?;
-                    if old_version != version {
-                        outcome.updated += 1;
-                    }
-                    match (state.as_str(), application_id) {
-                        ("monitored", Some(app_id)) if old_version != version => self.move_component(
-                            source,
-                            id,
-                            app_id,
-                            &name,
-                            version.as_deref(),
-                            vendor.as_deref(),
-                            ecosystem.as_deref(),
-                            &actor,
-                        )?,
-                        ("new", _) if source.auto_monitor => {
-                            self.attach_component(source, id, &name, version.as_deref(), vendor.as_deref(), ecosystem.as_deref())?
-                        }
-                        _ => {}
-                    }
+        }
+        for (name, mut versions) in delivered.clone() {
+            let mut existing: Vec<Kept> = {
+                let mut stmt = conn.prepare("SELECT id, version, state, application_id FROM inventory_components WHERE source_id = ?1 AND name = ?2 ORDER BY version, id")?;
+                let rows = stmt
+                    .query_map(params![source.id, name], |r| Ok(Kept { id: r.get(0)?, version: r.get(1)?, state: r.get(2)?, application_id: r.get(3)? }))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            let known_before = !existing.is_empty();
+            // What a version that appears beside the others inherits: chosen once for the name
+            let inherited = match (existing.iter().any(|k| k.state == "monitored"), existing.iter().all(|k| k.state == "ignored")) {
+                (true, _) => "monitored",
+                (false, true) if known_before => "ignored",
+                _ => "new",
+            };
+            // The versions still there
+            let mut same = Vec::new();
+            versions.retain(|v| match existing.iter().position(|k| k.version == v.version) {
+                Some(at) => {
+                    same.push((existing.remove(at), v.clone()));
+                    false
                 }
-                None => {
-                    conn.execute(
-                        "INSERT INTO inventory_components (source_id, name, version, vendor, ecosystem, exposed)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![source.id, name, version, vendor, ecosystem, component.exposed as i32],
-                    )?;
-                    let id = conn.last_insert_rowid();
-                    outcome.added += 1;
-                    if component.exposed || is_known_service(&name) {
-                        outcome.new_probable_services.push(match &version {
-                            Some(v) => format!("{name} {v}"),
-                            None => name.clone(),
-                        });
+                None => true,
+            });
+            for (kept, v) in same {
+                conn.execute(
+                    "UPDATE inventory_components SET vendor = ?1, ecosystem = ?2, exposed = ?3, last_seen = datetime('now') WHERE id = ?4",
+                    params![v.vendor, v.ecosystem, v.exposed as i32, kept.id],
+                )?;
+                if kept.state == "new" && source.auto_monitor {
+                    self.attach_component(source, kept.id, &name, v.version.as_deref(), v.vendor.as_deref(), v.ecosystem.as_deref())?;
+                }
+            }
+            // A version gone and one that appears: the component changed version
+            versions.sort_by(|a, b| a.version.cmp(&b.version));
+            let mut versions = versions.into_iter();
+            let mut gone = existing.into_iter();
+            loop {
+                match (gone.next(), versions.next()) {
+                    (Some(kept), Some(v)) => {
+                        conn.execute(
+                            "UPDATE inventory_components SET version = ?1, vendor = ?2, ecosystem = ?3, exposed = ?4,
+                                    last_seen = datetime('now') WHERE id = ?5",
+                            params![v.version, v.vendor, v.ecosystem, v.exposed as i32, kept.id],
+                        )?;
+                        outcome.updated += 1;
+                        match (kept.state.as_str(), kept.application_id) {
+                            ("monitored", Some(app_id)) => {
+                                self.move_component(source, kept.id, app_id, &name, v.version.as_deref(), v.vendor.as_deref(), v.ecosystem.as_deref(), &actor)?
+                            }
+                            ("new", _) if source.auto_monitor => {
+                                self.attach_component(source, kept.id, &name, v.version.as_deref(), v.vendor.as_deref(), v.ecosystem.as_deref())?
+                            }
+                            _ => {}
+                        }
                     }
-                    if source.auto_monitor {
-                        self.attach_component(source, id, &name, version.as_deref(), vendor.as_deref(), ecosystem.as_deref())?;
+                    // One version more of a name already there, or a name never seen
+                    (None, Some(v)) => {
+                        conn.execute(
+                            "INSERT INTO inventory_components (source_id, name, version, vendor, ecosystem, exposed, state)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![source.id, name, v.version, v.vendor, v.ecosystem, v.exposed as i32, if inherited == "ignored" { "ignored" } else { "new" }],
+                        )?;
+                        let id = conn.last_insert_rowid();
+                        outcome.added += 1;
+                        if !known_before && (v.exposed || is_known_service(&name)) {
+                            outcome.new_probable_services.push(match &v.version {
+                                Some(version) => format!("{name} {version}"),
+                                None => name.clone(),
+                            });
+                        }
+                        if inherited == "monitored" || (inherited == "new" && source.auto_monitor) {
+                            self.attach_component(source, id, &name, v.version.as_deref(), v.vendor.as_deref(), v.ecosystem.as_deref())?;
+                        }
                     }
+                    // One version less
+                    (Some(kept), None) => {
+                        conn.execute("DELETE FROM inventory_components WHERE id = ?1", params![kept.id])?;
+                        if let Some(app_id) = kept.application_id {
+                            self.release_application(source.project_id, app_id, &actor)?;
+                        }
+                        outcome.removed += 1;
+                    }
+                    (None, None) => break,
                 }
             }
         }
-        // What the source no longer reports
+        // The names the source no longer reports
         let gone: Vec<(i64, String, Option<i64>)> = {
             let mut stmt = conn.prepare("SELECT id, name, application_id FROM inventory_components WHERE source_id = ?1")?;
             let rows = stmt
                 .query_map(params![source.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows.into_iter().filter(|(_, name, _)| !seen.contains(name)).collect()
+            rows.into_iter().filter(|(_, name, _)| !delivered.iter().any(|(known, _)| known == name)).collect()
         };
         for (id, _, application_id) in gone {
             conn.execute("DELETE FROM inventory_components WHERE id = ?1", params![id])?;
@@ -793,7 +889,7 @@ mod tests {
                     component("widget", "1.0", false),
                     component("nginx", "1.30", false),
                     component("custom-daemon", "0.1", true),
-                    component("NGINX", "9.9", false), // duplicate name: first one wins
+                    component("NGINX", "1.30", false), // the same name in the same version: once
                 ],
             )
             .unwrap();
@@ -845,6 +941,79 @@ mod tests {
         assert_eq!(emptied.removed, 1);
         assert!(db.list_applications(project).unwrap().is_empty());
         assert!(db.lifecycle_events(alice, Some(project)).unwrap().iter().any(|e| e.kind == "removed"));
+    }
+
+    #[test]
+    fn a_name_installed_in_several_versions_is_a_component_per_version() {
+        let (db, _, project, source) = setup();
+        let versions = |db: &Database| -> Vec<(String, Option<String>, String)> {
+            let mut all: Vec<_> = db.list_candidates(project).unwrap().into_iter().map(|c| (c.name, c.version, c.state)).collect();
+            all.sort();
+            all
+        };
+        let v = |name: &str, version: &str, state: &str| (name.to_string(), Some(version.to_string()), state.to_string());
+        // A library of an earlier release left beside the current one: both are kept
+        let first = db.ingest_inventory(&source, &[component("widget", "1.0", false), component("widget", "3.0", false), component("libfoo", "1.0", false)]).unwrap();
+        assert_eq!((first.received, first.added), (3, 3));
+        assert_eq!(versions(&db), [v("libfoo", "1.0", "new"), v("widget", "1.0", "new"), v("widget", "3.0", "new")]);
+        // Monitored, each version is judged: the old one has the CVE the new one fixed
+        let ids: Vec<i64> = db.list_candidates(project).unwrap().iter().filter(|c| c.name == "widget").map(|c| c.id).collect();
+        assert_eq!(db.monitor_components(project, &ids).unwrap(), 2);
+        let mut apps: Vec<_> = db.list_applications(project).unwrap().into_iter().map(|a| a.version.unwrap()).collect();
+        apps.sort();
+        assert_eq!(apps, ["1.0", "3.0"]);
+        let triage = db.project_triage(project, false).unwrap();
+        assert_eq!((triage.len(), triage[0].app_version.as_deref()), (1, Some("1.0")));
+        // The same delivery again changes nothing
+        let again = db.ingest_inventory(&source, &[component("widget", "3.0", false), component("widget", "1.0", false), component("libfoo", "1.0", false)]).unwrap();
+        assert_eq!((again.added, again.updated, again.removed), (0, 0, 0));
+        // One of the two is upgraded: it follows, the other stays
+        let moved = db.ingest_inventory(&source, &[component("widget", "1.0", false), component("widget", "3.1", false), component("libfoo", "1.0", false)]).unwrap();
+        assert_eq!((moved.added, moved.updated, moved.removed), (0, 1, 0));
+        assert_eq!(versions(&db), [v("libfoo", "1.0", "new"), v("widget", "1.0", "monitored"), v("widget", "3.1", "monitored")]);
+        // A third version appears: monitored as the others of its name are
+        let third = db.ingest_inventory(&source, &[component("widget", "1.0", false), component("widget", "2.0", false), component("widget", "3.1", false), component("libfoo", "1.0", false)]).unwrap();
+        assert_eq!((third.added, third.updated), (1, 0));
+        assert!(versions(&db).contains(&v("widget", "2.0", "monitored")));
+        // The old library is removed at last: its application goes, with what it raised
+        let cleaned = db.ingest_inventory(&source, &[component("widget", "3.1", false), component("libfoo", "1.0", false)]).unwrap();
+        assert_eq!(cleaned.removed, 2);
+        assert_eq!(db.list_applications(project).unwrap().len(), 1);
+        assert!(db.project_triage(project, false).unwrap().is_empty());
+        // An ignored name stays ignored when another version of it shows
+        let libfoo: Vec<i64> = db.list_candidates(project).unwrap().iter().filter(|c| c.name == "libfoo").map(|c| c.id).collect();
+        db.ignore_components(project, &libfoo, &Actor::system("test")).unwrap();
+        db.ingest_inventory(&source, &[component("widget", "3.1", false), component("libfoo", "1.0", false), component("libfoo", "2.0", false)]).unwrap();
+        assert!(versions(&db).contains(&v("libfoo", "2.0", "ignored")));
+    }
+
+    #[test]
+    fn version_47_keeps_the_components_and_runs_again() {
+        let (db, _, project, source) = setup();
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_components_version;
+                 ALTER TABLE inventory_components RENAME TO moved;
+                 CREATE TABLE inventory_components (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL REFERENCES inventory_sources(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL, version TEXT, vendor TEXT, ecosystem TEXT, exposed INTEGER NOT NULL DEFAULT 0,
+                     state TEXT NOT NULL DEFAULT 'new' CHECK(state IN ('new', 'monitored', 'ignored')), application_id INTEGER,
+                     first_seen TEXT NOT NULL DEFAULT (datetime('now')), last_seen TEXT NOT NULL DEFAULT (datetime('now')),
+                     UNIQUE (source_id, name));
+                 DROP TABLE moved;",
+            )
+            .unwrap();
+        db.conn().execute("INSERT INTO inventory_components (source_id, name, version, state) VALUES (?1, 'widget', '1.0', 'ignored')", params![source.id]).unwrap();
+        db.migrate_components_per_version().unwrap();
+        db.migrate_components_per_version().unwrap();
+        let kept = db.list_candidates(project).unwrap();
+        assert_eq!((kept.len(), kept[0].name.as_str(), kept[0].state.as_str()), (1, "widget", "ignored"));
+        // A second version of the name is now accepted, the same one twice is not
+        let insert = |version: &str| db.conn().execute("INSERT INTO inventory_components (source_id, name, version) VALUES (?1, 'widget', ?2)", params![source.id, version]);
+        assert!(insert("2.0").is_ok() && insert("2.0").is_err());
+        let indexes: i64 = db.conn().query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_components_state', 'idx_components_application', 'idx_components_version')", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexes, 3);
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
     }
 
     #[test]

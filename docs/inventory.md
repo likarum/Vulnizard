@@ -15,7 +15,9 @@ Instead of typing versions by hand, a project can have **inventory sources** (*A
   repository, reads nothing else and never writes.
 
 The inventory is either `{"components":[{"name":"nginx","version":"1.30.6","vendor":"f5","exposed":true}]}`
-or a CycloneDX JSON SBOM. Each delivery replaces the previous list of the source.
+or a CycloneDX JSON SBOM. Each delivery replaces the previous list of the source. A name may come
+in several versions (a library of an earlier release left beside the current one): each version is
+a component of its own, judged apart.
 
 **Groups.** A source belongs to a group — a tag shared by the sources that are triaged together.
 Ten identical web servers in the group `web` show each package once ("2 sources", "10 sources"), and
@@ -79,7 +81,9 @@ openssh = "openbsd"
 
 The `dpkg` collector reads `/var/lib/dpkg/status`, which anyone may read: it runs no program and
 needs no privilege. It reports the *source* package and its version, as advisories are published —
-also for a binary package that has its own numbering. Of what the kernel sources build, only the
+also for a binary package that has its own numbering — once per version when packages built from
+several versions of a source are installed, since installed is all dpkg says: whether the old
+library is still loaded by something cannot be read without privilege. Of what the kernel sources build, only the
 kernel counts, and only the one that runs (as `uname -r` names it) when it is an installed
 package: headers and tools left from an earlier release are no kernel, and a newer kernel
 installed but not booted protects nothing. It is reported under the source the advisories name
