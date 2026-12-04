@@ -7309,6 +7309,12 @@ mod tests {
         // A viewer of the project sees the machine that delivers to it, and cannot revoke it
         let seen = app.get("/product/acme/infra?view=machines", Some(&viewer)).await.body;
         assert!(seen.contains("<strong>web01</strong>") && !seen.contains("#revoke-"), "{seen}");
+        // Its name opens the vulnerabilities of what it reports, and nothing of another source
+        assert!(seen.contains("<a href=\"/product/acme/infra?view=vulnerabilities&amp;machine=web01\" title=\"The vulnerabilities of what this machine reports\"><strong>web01</strong></a>"), "{seen}");
+        let its = app.get("/product/acme/infra?view=vulnerabilities&machine=web01", Some(&viewer)).await;
+        assert!(its.status == StatusCode::OK && its.body.contains("what the machine <strong>web01</strong> reports"), "{}", its.body);
+        let none = app.get("/product/acme/infra?view=vulnerabilities&machine=nobody&by=app", Some(&viewer)).await.body;
+        assert!(none.contains("what the machine <strong>nobody</strong> reports") && none.contains("Nothing to review."), "{none}");
         assert_eq!(app.post(&format!("/machines/{id}/revoke"), Some(&viewer), "").await.status, StatusCode::NOT_FOUND);
         let revoked = app.post(&format!("/machines/{id}/revoke"), Some(&admin), "back=/product/acme/infra?view%3Dmachines").await;
         assert_eq!((revoked.status, revoked.location.as_deref()), (StatusCode::SEE_OTHER, Some("/product/acme/infra?view=machines#approved")));

@@ -40,6 +40,8 @@ pub struct ProductQuery {
     app: Option<String>,
     /// Vulnerabilities: only the CVEs of this severity (a key of `charts::SEVERITIES`)
     severity: Option<String>,
+    /// Vulnerabilities: only what this machine (or other inventory source) reports
+    machine: Option<String>,
     /// Vulnerabilities: `app` lists the applications with their CVEs counted,
     /// `cve` every entry (default: by application once the list is long)
     by: Option<String>,
@@ -668,7 +670,8 @@ fn overview_charts(f: &crate::deadlines::Figures, last: &str, delays: &[String; 
             }
             div.card {
                 h3 { "Resolved " small { "last " (last) } }
-                (charts::stacked_rows(&single(per_severity(&|i| *resolved[i])), &[]))
+                // What was resolved, in the colour of what is closed: the colours of the severities are those of what is open
+                (charts::stacked_rows(&single(charts::SEVERITIES.iter().enumerate().map(|(i, (_, label, _))| Segment::new(*label, *resolved[i], "st-closed")).collect()), &[]))
             }
         }
     }
@@ -921,7 +924,8 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
     // Narrowed to one application or one severity, as the figures of the other views link to it
     let app = nonempty(&q.app);
     let severity = nonempty(&q.severity).and_then(|key| charts::SEVERITIES.iter().find(|(known, _, _)| *known == key));
-    let narrowed = app.is_some() || severity.is_some();
+    let machine = nonempty(&q.machine);
+    let narrowed = app.is_some() || severity.is_some() || machine.is_some();
     // By application: asked for, or by itself once the list to review is long. Never for
     // one application, nor for what is decided
     let by = nonempty(&q.by);
@@ -934,18 +938,23 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
     if let Some((key, _, _)) = severity {
         items.retain(|i| BANDS[band(i.cvss)] == *key);
     }
+    if let Some(machine) = &machine {
+        items.retain(|i| i.machines.iter().any(|name| name == machine));
+    }
     let grouped = may_group && (by.as_deref() == Some("app") || items.len() > GROUP_FROM);
     let groups = if grouped { by_application(&items) } else { Vec::new() };
     items.truncate(2000);
     // The narrowing stays when switching between the three lists
-    let narrowing = format!(
+    // The severity and the machine stay when one application is opened from the list by application
+    let kept = format!(
         "{}{}",
-        app.as_ref().map(|app| format!("&app={}", enc(app))).unwrap_or_default(),
-        severity.map(|(key, _, _)| format!("&severity={key}")).unwrap_or_default()
+        severity.map(|(key, _, _)| format!("&severity={key}")).unwrap_or_default(),
+        machine.as_ref().map(|machine| format!("&machine={}", enc(machine))).unwrap_or_default()
     );
+    let narrowing = format!("{}{kept}", app.as_ref().map(|app| format!("&app={}", enc(app))).unwrap_or_default());
     let shown = if overdue { "&show=overdue" } else if handled { "&show=handled" } else { "" };
     if grouped {
-        return Ok(applications_to_review(scope, groups, shown, &narrowing, severity.map(|(_, label, _)| *label), overdue));
+        return Ok(applications_to_review(scope, groups, shown, &kept, severity.map(|(_, label, _)| *label), machine.as_deref(), overdue));
     }
     let total = items.len();
     // Default order: the most severe first (#153; at the same score, the known exploited ones lead);
@@ -970,6 +979,8 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                 @if let Some(app) = &app { "the application " strong { (app) } }
                 @if app.is_some() && severity.is_some() { ", " }
                 @if let Some((_, label, _)) = severity { "the CVEs of severity " strong { (label) } }
+                @if (app.is_some() || severity.is_some()) && machine.is_some() { ", " }
+                @if let Some(machine) = &machine { "what the machine " strong { (machine) } " reports" }
                 " · " a href={ (base) (shown) } { "Show all" }
             }
         }
@@ -1106,7 +1117,7 @@ fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
 }
 
 /// The list to review by application: one line each, which opens its CVEs
-fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str, narrowing: &str, severity: Option<&str>, overdue: bool) -> Markup {
+fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str, narrowing: &str, severity: Option<&str>, machine: Option<&str>, overdue: bool) -> Markup {
     let base = scope.url("vulnerabilities");
     let (total, entries) = (groups.len(), groups.iter().map(|g| g.cves).sum::<usize>());
     // No column chosen: the order above, shown as what it is, the highest score first
@@ -1134,8 +1145,14 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
             a href={ (base) "&show=overdue" (narrowing) } class=[overdue.then_some("active")] { "Overdue" }
             a href={ (base) "&show=handled" (narrowing) } { "Decided (accepted, closed, not applicable)" }
         }
-        @if let Some(label) = severity {
-            p.narrowed { "Only the CVEs of severity " strong { (label) } " · " a href={ (base) (shown) } { "Show all" } }
+        @if severity.is_some() || machine.is_some() {
+            p.narrowed {
+                "Only "
+                @if let Some(label) = severity { "the CVEs of severity " strong { (label) } }
+                @if severity.is_some() && machine.is_some() { ", " }
+                @if let Some(machine) = machine { "what the machine " strong { (machine) } " reports" }
+                " · " a href={ (base) (shown) } { "Show all" }
+            }
         }
         div.chips.by {
             a.active href={ (base) (shown) (narrowing) "&by=app" } { "By application" }
@@ -1154,7 +1171,7 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
             }
             tbody {
                 @for g in &groups {
-                    @let cves = format!("{}&app={}{shown}{}&by=cve", product_url(Some((&g.org, &g.project)), "vulnerabilities"), enc(&g.name), severity_of(narrowing));
+                    @let cves = format!("{}&app={}{shown}{}&by=cve", product_url(Some((&g.org, &g.project)), "vulnerabilities"), enc(&g.name), narrowing);
                     tr {
                         td.app {
                             a href=(cves) title="The CVEs of this application" { (g.name) } " " span.muted { (g.version.as_deref().unwrap_or("")) }
@@ -1183,11 +1200,6 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
             "application together; decisions are taken on its CVEs, opened by its name."
         }
     }
-}
-
-/// The severity part of what narrows the list (`&severity=…`), kept in the links to one application
-fn severity_of(narrowing: &str) -> &str {
-    narrowing.find("&severity=").map_or("", |at| &narrowing[at..])
 }
 
 // ==========================================

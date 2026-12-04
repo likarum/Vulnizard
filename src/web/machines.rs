@@ -201,7 +201,12 @@ pub(super) fn view(db: &Database, st: &AppState, user: &crate::db::Account, with
             tbody {
                 @for m in &approved {
                     tr {
-                        td { strong { (m.name) } }
+                        td {
+                            @if let Some(project) = &m.project {
+                                a href={ (views::product_url(Some((&m.org, project)), "vulnerabilities")) "&machine=" (views::enc(&m.name)) }
+                                    title="The vulnerabilities of what this machine reports" { strong { (m.name) } }
+                            } @else { strong { (m.name) } }
+                        }
                         td { (fingerprint(m)) }
                         td title=(m.org) { (or_dash(&m.project)) }
                         td { (or_dash(&m.release)) }

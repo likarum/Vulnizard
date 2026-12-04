@@ -100,6 +100,11 @@ before 1.0, a minor version may change behaviour.
   changes. The collector waits until dpkg has been quiet for two minutes (`--settle 120`), so a
   long upgrade is delivered once. It took the next run of the timer, up to six hours. Turned on
   by the enrollment, and by the upgrade of the package on a machine already enrolled.
+- **The vulnerabilities of a machine**: in the Machines view, the name of an approved machine
+  opens the vulnerabilities of what it reports (`machine=` narrows the Vulnerabilities view, by
+  application or by CVE).
+- **Overview, Resolved**: the bars of what was resolved are drawn in the colour of what is
+  closed. They had the colours of the severities, which read as what is left.
 - **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
   named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a
