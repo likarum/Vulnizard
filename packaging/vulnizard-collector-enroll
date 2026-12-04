@@ -63,9 +63,10 @@ unset token
 
 if [ -d /run/systemd/system ]; then
     # The first delivery is started now: it waits for the approval, and leaves within a minute of it
-    if systemctl enable --now vulnizard-collector.timer >/dev/null 2>&1 \
+    if systemctl enable --now vulnizard-collector.timer vulnizard-collector.path >/dev/null 2>&1 \
         && systemctl start --no-block vulnizard-collector.service >/dev/null 2>&1; then
-        echo "Nothing else to do here: the inventory leaves by itself once the machine is approved, then four times a day."
+        echo "Nothing else to do here: the inventory leaves by itself once the machine is approved,"
+        echo "then four times a day and a few minutes after packages are installed, upgraded or removed."
     else
         echo "warning: the deliveries could not be turned on (systemctl enable --now vulnizard-collector.timer)" >&2
     fi

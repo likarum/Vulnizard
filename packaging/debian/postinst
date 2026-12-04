@@ -16,6 +16,10 @@ if [ "$1" = configure ]; then
         systemctl daemon-reload || true
         # The timer is turned on by the enrollment, not by the installation; an upgrade leaves it as it was
         systemctl try-restart vulnizard-collector.timer || true
+        # A machine enrolled before deliveries followed the upgrades of packages: they do from now on
+        if systemctl is-enabled --quiet vulnizard-collector.timer 2>/dev/null; then
+            systemctl enable --now vulnizard-collector.path >/dev/null 2>&1 || true
+        fi
     fi
     if [ ! -e /var/lib/vulnizard-collector/machine.json ]; then
         echo "vulnizard-collector: enroll this machine with: vulnizard-collector-enroll https://<your Vulnizard>"

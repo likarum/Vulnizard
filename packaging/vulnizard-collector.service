@@ -11,7 +11,9 @@ Wants=network-online.target
 Type=oneshot
 # A machine that waits for approval is tried again (every minute, then every
 # ten minutes, a day at most): the inventory leaves as soon as it is approved
-ExecStart=/usr/bin/vulnizard-collector --config /etc/vulnizard-collector/collector.toml --wait-approval
+# Started while packages are being upgraded, it reads their list once dpkg
+# has been quiet for two minutes
+ExecStart=/usr/bin/vulnizard-collector --config /etc/vulnizard-collector/collector.toml --wait-approval --settle 120
 TimeoutStartSec=infinity
 
 # A user of its own, that owns nothing but its key and its counter

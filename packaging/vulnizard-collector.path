@@ -1,0 +1,13 @@
+# Starts a delivery when the list of installed packages changes: an upgrade
+# shows in Vulnizard within minutes instead of at the next run of the timer.
+# The collector waits until dpkg has been quiet for two minutes (--settle),
+# so a long upgrade is delivered once, when it is over.
+[Unit]
+Description=Delivers the list of installed packages to Vulnizard when it changes
+
+[Path]
+PathChanged=/var/lib/dpkg/status
+Unit=vulnizard-collector.service
+
+[Install]
+WantedBy=paths.target

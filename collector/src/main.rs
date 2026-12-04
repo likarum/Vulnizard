@@ -74,6 +74,12 @@ struct Cli {
     #[arg(long)]
     wait_approval: bool,
 
+    /// Wait until the list of installed packages has not changed for this
+    /// many seconds (ten minutes at most) before reading it: started while
+    /// packages are being upgraded, the collector delivers once, when it is over
+    #[arg(long, default_value_t = 0, value_name = "SECONDS")]
+    settle: u64,
+
     /// Write the inventory to a file instead of sending it
     #[arg(long)]
     output: Option<PathBuf>,
@@ -504,7 +510,28 @@ fn inventory_body(components: &[Component], release: Option<&str>) -> Result<Str
     Ok(serde_json::to_string_pretty(&body)?)
 }
 
-fn collect(path: &Path) -> Result<(Vec<Component>, Option<String>)> {
+/// How long a list of packages that keeps changing is waited for
+const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long to wait before a file last written `age` ago has been still for `settle`
+fn still_to_wait(age: std::time::Duration, settle: std::time::Duration) -> Option<std::time::Duration> {
+    settle.checked_sub(age).filter(|left| !left.is_zero())
+}
+
+/// Waits until the file has not been written for `settle`. A file that
+/// cannot be read is not waited for: reading it will say why.
+fn wait_until_still(path: &Path, settle: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < SETTLE_AT_MOST {
+        let age = std::fs::metadata(path).and_then(|meta| meta.modified()).ok().and_then(|written| written.elapsed().ok());
+        match age.and_then(|age| still_to_wait(age, settle)) {
+            Some(left) => std::thread::sleep(left.min(SETTLE_AT_MOST - started.elapsed().min(SETTLE_AT_MOST)) + std::time::Duration::from_millis(100)),
+            None => return,
+        }
+    }
+}
+
+fn collect(path: &Path, settle: std::time::Duration) -> Result<(Vec<Component>, Option<String>)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let config: Config = toml::from_str(&text).context("invalid configuration")?;
     if config.collect.is_empty() {
@@ -517,7 +544,10 @@ fn collect(path: &Path) -> Result<(Vec<Component>, Option<String>)> {
         match collector {
             Collector::Images { files } => collected.extend(collect_images(files)?),
             Collector::Command { run } => collected.extend(collect_command(run)?),
-            Collector::Dpkg { release, status_file } => collected.extend(collect_dpkg(release.as_deref(), status_file.as_deref())?),
+            Collector::Dpkg { release, status_file } => {
+                wait_until_still(status_file.as_deref().unwrap_or(Path::new(DPKG_STATUS)), settle);
+                collected.extend(collect_dpkg(release.as_deref(), status_file.as_deref())?)
+            }
             Collector::Listening => listening = collect_listening()?,
             Collector::Static { components } => collected.extend(components.iter().cloned()),
         }
@@ -822,7 +852,7 @@ fn run(cli: &Cli) -> Result<()> {
         None => {}
     }
     let config = cli.config.as_deref().ok_or_else(|| anyhow!("--config is required: it lists what to collect"))?;
-    let (components, release) = collect(config)?;
+    let (components, release) = collect(config, std::time::Duration::from_secs(cli.settle))?;
     let body = inventory_body(&components, release.as_deref())?;
 
     if cli.dry_run {
@@ -1069,6 +1099,20 @@ mod tests {
         );
         assert_eq!(seen(&ubuntu, "Ubuntu:24.04:LTS", Some("6.8.0-45-generic"))[0], pair("linux", "6.8.0-45.45"));
         assert_eq!(kernel_source("linux-signed-hwe-6.8", "Ubuntu:24.04:LTS"), "linux-hwe-6.8");
+        // Started while packages change, the collector reads the list once it has been still long enough
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(still_to_wait(secs(10), secs(120)), Some(secs(110)));
+        assert_eq!(still_to_wait(secs(120), secs(120)), None);
+        assert_eq!(still_to_wait(secs(3600), secs(120)), None);
+        assert_eq!(still_to_wait(secs(5), secs(0)), None);
+        let dir = tempfile::TempDir::new().unwrap();
+        let status = dir.path().join("status");
+        std::fs::write(&status, "x").unwrap();
+        let begun = std::time::Instant::now();
+        wait_until_still(&status, secs(1));
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(900) && begun.elapsed() < secs(5));
+        wait_until_still(&dir.path().join("absent"), secs(60)); // nothing to wait for
+        assert!(begun.elapsed() < secs(5));
         // The kernel answers its own release
         assert!(running_kernel().is_some_and(|release| release.starts_with(|c: char| c.is_ascii_digit())));
     }

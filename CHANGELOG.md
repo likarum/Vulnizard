@@ -95,6 +95,11 @@ before 1.0, a minor version may change behaviour.
 - **The package of the collector says how old packages are removed**: at its first installation,
   where `unattended-upgrades` does not remove unused dependencies, it suggests the setting and
   links to *Keeping a machine clean* in the inventory documentation.
+- **An upgrade of packages is delivered when it is over**: the package of the collector watches
+  the list of installed packages (`vulnizard-collector.path`) and starts a delivery when it
+  changes. The collector waits until dpkg has been quiet for two minutes (`--settle 120`), so a
+  long upgrade is delivered once. It took the next run of the timer, up to six hours. Turned on
+  by the enrollment, and by the upgrade of the package on a machine already enrolled.
 - **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
   named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a

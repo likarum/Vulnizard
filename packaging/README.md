@@ -21,6 +21,7 @@ What the package installs:
 | `/usr/sbin/vulnizard-collector-enroll` | enrolls the machine: switches to the user of the collector, turns the timer on |
 | `/etc/vulnizard-collector/collector.toml` | what is collected; `vulnizard-collector --config … --dry-run` prints what would leave |
 | `vulnizard-collector.service`, `.timer` | one delivery four times a day; the first one waits for the approval |
+| `vulnizard-collector.path` | one delivery when the installed packages change, two minutes after dpkg went quiet |
 | user `vulnizard-collector`, `/var/lib/vulnizard-collector` | owns the key, the identity and the counter of the machine, and nothing else |
 
 The service runs as that user with no capability, a read-only system, no home, no device, and

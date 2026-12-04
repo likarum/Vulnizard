@@ -22,6 +22,7 @@ install -D -m 0755 "$here/vulnizard-collector-enroll" "$root/usr/sbin/vulnizard-
 install -D -m 0644 "$here/collector.toml" "$root/etc/vulnizard-collector/collector.toml"
 install -D -m 0644 "$here/vulnizard-collector.service" "$root/usr/lib/systemd/system/vulnizard-collector.service"
 install -D -m 0644 "$here/vulnizard-collector.timer" "$root/usr/lib/systemd/system/vulnizard-collector.timer"
+install -D -m 0644 "$here/vulnizard-collector.path" "$root/usr/lib/systemd/system/vulnizard-collector.path"
 install -D -m 0644 "$here/vulnizard-collector.sysusers" "$root/usr/lib/sysusers.d/vulnizard-collector.conf"
 install -D -m 0644 "$here/README.md" "$root/usr/share/doc/vulnizard-collector/README.md"
 install -D -m 0644 "$here/../LICENSE" "$root/usr/share/doc/vulnizard-collector/copyright"
