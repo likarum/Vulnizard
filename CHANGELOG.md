@@ -70,6 +70,13 @@ before 1.0, a minor version may change behaviour.
   `systemctl start vulnizard-collector.service`, or waiting for the timer.
 - **An inventory source deleted by MCP** (#166): `delete_inventory_source`, with write access and
   the permission to manage the project, as in the *Applications* view.
+- **The kernel a machine reports is the one that runs** (#168). The dpkg collector reported the
+  source `linux` for kernel headers and tools, so those left from an earlier release raised every
+  kernel advisory fixed since, and it reported the kernel image under its signed source
+  (`linux-signed-amd64`), which has no advisories: the kernel in service was never judged. Only
+  kernel images count now, under the source the advisories name, and when the kernel that runs is
+  one of them it is the only one reported. Machines must run the collector of this version; their
+  next delivery replaces what they reported.
 - **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
   named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a

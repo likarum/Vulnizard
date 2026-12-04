@@ -269,13 +269,52 @@ fn distro_release(os_release: &str) -> Result<String> {
     }
 }
 
+/// The source the advisories name for a kernel image: the signed sources
+/// (`linux-signed-amd64` on Debian, `linux-signed`, `linux-signed-hwe-6.8`
+/// on Ubuntu) only wrap the kernel built from `linux`, `linux-hwe-6.8`…
+fn kernel_source(source: &str, release: &str) -> String {
+    match source.strip_prefix("linux-signed") {
+        // Debian names the architecture after it; Ubuntu the flavour, kept
+        Some(_) if release.starts_with("Debian") => "linux".to_string(),
+        Some(rest) => format!("linux{rest}"),
+        None => source.to_string(),
+    }
+}
+
+/// Binary packages only the kernel sources build: headers, modules, tools.
+/// None of them is a kernel that runs.
+fn built_from_a_kernel(package: &str) -> bool {
+    package == "linux-libc-dev"
+        || ["linux-image-", "linux-headers-", "linux-modules-", "linux-kbuild-", "linux-tools-", "linux-cloud-tools-", "linux-buildinfo-"]
+            .iter()
+            .any(|prefix| package.starts_with(prefix))
+}
+
+/// The release of the kernel a `linux-image-…` package installs
+/// (`linux-image-6.12.57+deb13-amd64`, `linux-image-unsigned-6.8.0-45-generic`,
+/// `linux-image-6.1.0-28-amd64-unsigned`)
+fn image_release(package: &str) -> Option<&str> {
+    let release = package.strip_prefix("linux-image-")?;
+    Some(release.strip_prefix("unsigned-").unwrap_or(release).trim_end_matches("-unsigned"))
+}
+
 /// Installed packages from the dpkg status file (`/var/lib/dpkg/status`).
 /// Advisories are published per **source** package and source version:
 /// binary packages built from the same source collapse into one component,
 /// and a binary that has its own version numbering is reported with the
 /// version of its source (`Source: lvm2 (2.03.16-2)`).
-fn parse_dpkg_status(status: &str, release: &str) -> Vec<Component> {
+///
+/// Of what the kernel sources build, only the kernel counts: headers and
+/// tools left from an earlier release are no kernel. It is reported under
+/// the source the advisories name, and when the kernel that runs
+/// (`running`, as `uname -r` says it) is one of the installed images, it is
+/// the only one reported: a newer one installed and not booted protects nothing.
+fn parse_dpkg_status(status: &str, release: &str, running: Option<&str>) -> Vec<Component> {
     let mut out: Vec<Component> = Vec::new();
+    // Kernel images: (source the advisories name, version, release of the kernel)
+    let mut images: Vec<(String, String, String)> = Vec::new();
+    let mut kernel_sources: Vec<String> = vec!["linux".to_string()];
+    let mut others: Vec<(String, String)> = Vec::new();
     for stanza in status.split("\n\n") {
         let field = |name: &str| {
             stanza
@@ -292,7 +331,7 @@ fn parse_dpkg_status(status: &str, release: &str) -> Vec<Component> {
         let (Some(package), Some(version)) = (field("Package"), field("Version")) else {
             continue;
         };
-        let (name, version) = match field("Source") {
+        let (name, source_version) = match field("Source") {
             Some(source) => match source.split_once(' ') {
                 Some((name, rest)) => (name, rest.trim().trim_start_matches('(').trim_end_matches(')').trim()),
                 None => (source, version),
@@ -300,17 +339,55 @@ fn parse_dpkg_status(status: &str, release: &str) -> Vec<Component> {
             // Rebuilt without a change of source (`+b7`): the source version is the one before the mark
             None => (package, version.rsplit_once("+b").filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(version, |(base, _)| base)),
         };
-        if name.is_empty() || version.is_empty() || out.iter().any(|c| c.name == name) {
+        if name.is_empty() || source_version.is_empty() {
             continue;
         }
-        out.push(Component {
-            name: name.to_string(),
-            version: Some(version.to_string()),
-            ecosystem: Some(release.to_string()),
-            ..Default::default()
-        });
+        // The packages that only name a kernel to install (`linux-image-amd64`, `linux-generic`) are not one
+        let meta = name.starts_with("linux-meta") || name == "linux-base" || name == "linux-firmware";
+        if built_from_a_kernel(package) && !meta {
+            let source = kernel_source(name, release);
+            if !kernel_sources.contains(&source) {
+                kernel_sources.push(source.clone());
+            }
+            // A kernel release starts with a digit: `linux-image-amd64` only depends on one
+            if let Some(kernel) = image_release(package).filter(|kernel| kernel.starts_with(|c: char| c.is_ascii_digit())) {
+                // A signed source numbers itself apart (6.12.57+1): the image carries the version of the kernel
+                let version = if name.starts_with("linux-signed") { version } else { source_version };
+                images.push((source, version.to_string(), kernel.to_string()));
+            }
+            continue;
+        }
+        others.push((name.to_string(), source_version.to_string()));
+    }
+    if let Some(running) = running {
+        if images.iter().any(|(_, _, kernel)| kernel == running) {
+            images.retain(|(_, _, kernel)| kernel == running);
+        }
+    }
+    // What else a kernel source builds (`linux-doc`, `linux-perf`) is no kernel either
+    others.retain(|(name, _)| !kernel_sources.contains(&kernel_source(name, release)));
+    for (name, version) in images.into_iter().map(|(name, version, _)| (name, version)).chain(others) {
+        if out.iter().any(|c| c.name == name) {
+            continue;
+        }
+        out.push(Component { name, version: Some(version), ecosystem: Some(release.to_string()), ..Default::default() });
     }
     out
+}
+
+/// The release of the kernel that runs, as `uname -r` gives it. Asked to
+/// the kernel itself: the packaged service sees nothing of `/proc/sys`.
+fn running_kernel() -> Option<String> {
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+    // SAFETY: uname fills the structure it is given, which is zeroed and large enough by definition
+    let filled = unsafe { libc::uname(name.as_mut_ptr()) } == 0;
+    if !filled {
+        return None;
+    }
+    // SAFETY: filled by the kernel above, and zeroed before: every field ends with a NUL
+    let name = unsafe { name.assume_init() };
+    let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+    release.to_str().ok().map(str::to_string).filter(|release| !release.is_empty())
 }
 
 const DPKG_STATUS: &str = "/var/lib/dpkg/status";
@@ -322,7 +399,7 @@ fn collect_dpkg(release: Option<&str>, status_file: Option<&Path>) -> Result<Vec
     };
     let path = status_file.unwrap_or(Path::new(DPKG_STATUS));
     let status = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    Ok(parse_dpkg_status(&status, &release))
+    Ok(parse_dpkg_status(&status, &release, running_kernel().as_deref()))
 }
 
 /// Names of the programs listening on a non-loopback address (`ss -H -ltnp`)
@@ -894,7 +971,7 @@ mod tests {
                       Package: bash\nStatus: install ok installed\nVersion: 5.2.15-2+b7\n\n\
                       Package: nginx\nStatus: deinstall ok config-files\nVersion: 1.22.1-9\n\n\
                       broken stanza\n";
-        let components = parse_dpkg_status(status, "Debian:12");
+        let components = parse_dpkg_status(status, "Debian:12", None);
         let summary: Vec<(&str, Option<&str>, Option<&str>)> =
             components.iter().map(|c| (c.name.as_str(), c.version.as_deref(), c.ecosystem.as_deref())).collect();
         assert_eq!(
@@ -924,6 +1001,56 @@ mod tests {
         let sent = finalize(&config, components, &[]);
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].version.as_deref(), sent[0].ecosystem.as_deref()), (Some("1:9.2p1-2+deb12u3"), Some("Debian:12")));
+    }
+
+    #[test]
+    fn of_the_kernel_sources_only_the_kernel_that_runs_is_reported() {
+        let pkg = |package: &str, source: &str, version: &str| format!("Package: {package}\nStatus: install ok installed\nSource: {source}\nVersion: {version}\n\n");
+        // Debian: headers left from an earlier release, the libc headers, two images built from the signed source
+        let debian = [
+            pkg("linux-headers-5.10.0-28-amd64", "linux", "5.10.209-2"),
+            pkg("linux-kbuild-5.10", "linux", "5.10.209-2"),
+            pkg("linux-libc-dev", "linux", "6.12.57-1"),
+            pkg("linux-image-6.12.48+deb13-amd64", "linux-signed-amd64 (6.12.48+1)", "6.12.48-1"),
+            pkg("linux-image-6.12.57+deb13-amd64", "linux-signed-amd64 (6.12.57+1)", "6.12.57-1"),
+            pkg("linux-image-amd64", "linux-signed-amd64 (6.12.57+1)", "6.12.57-1"),
+            pkg("linux-base", "linux-base", "4.12"),
+            pkg("bash", "bash", "5.2.37-2"),
+        ]
+        .concat();
+        let seen = |status: &str, release: &str, running: Option<&str>| -> Vec<(String, String)> {
+            parse_dpkg_status(status, release, running).into_iter().map(|c| (c.name, c.version.unwrap())).collect()
+        };
+        let pair = |name: &str, version: &str| (name.to_string(), version.to_string());
+        // The kernel that runs, under the source the advisories name, with the version of the kernel
+        assert_eq!(
+            seen(&debian, "Debian:13", Some("6.12.48+deb13-amd64")),
+            [pair("linux", "6.12.48-1"), pair("linux-base", "4.12"), pair("bash", "5.2.37-2")]
+        );
+        assert_eq!(seen(&debian, "Debian:13", Some("6.12.57+deb13-amd64"))[0], pair("linux", "6.12.57-1"));
+        // A kernel that is not of this machine (a container): the installed images, never the headers
+        assert_eq!(seen(&debian, "Debian:13", Some("6.8.0-45-generic"))[0], pair("linux", "6.12.48-1"));
+        // Headers alone are no kernel: nothing is reported for it
+        let headers = [pkg("linux-libc-dev", "linux", "6.12.57-1"), pkg("linux-headers-5.10.0-28-amd64", "linux", "5.10.209-2"), pkg("linux-doc", "linux", "6.12.57-1")].concat();
+        assert!(seen(&headers, "Debian:13", Some("6.12.57+deb13-amd64")).is_empty());
+        // Ubuntu: the flavour of a signed source is kept, the unsigned image is the same kernel
+        let ubuntu = [
+            pkg("linux-image-6.8.0-45-generic", "linux-signed (6.8.0-45.45)", "6.8.0-45.45"),
+            pkg("linux-modules-6.8.0-45-generic", "linux", "6.8.0-45.45"),
+            pkg("linux-image-unsigned-6.11.0-29-generic", "linux-hwe-6.11", "6.11.0-29.29~24.04.1"),
+            pkg("linux-headers-6.11.0-29-generic", "linux-hwe-6.11", "6.11.0-29.29~24.04.1"),
+            pkg("linux-image-generic", "linux-meta", "6.8.0-45.45"),
+            pkg("linux-firmware", "linux-firmware", "20240318"),
+        ]
+        .concat();
+        assert_eq!(
+            seen(&ubuntu, "Ubuntu:24.04:LTS", Some("6.11.0-29-generic")),
+            [pair("linux-hwe-6.11", "6.11.0-29.29~24.04.1"), pair("linux-meta", "6.8.0-45.45"), pair("linux-firmware", "20240318")]
+        );
+        assert_eq!(seen(&ubuntu, "Ubuntu:24.04:LTS", Some("6.8.0-45-generic"))[0], pair("linux", "6.8.0-45.45"));
+        assert_eq!(kernel_source("linux-signed-hwe-6.8", "Ubuntu:24.04:LTS"), "linux-hwe-6.8");
+        // The kernel answers its own release
+        assert!(running_kernel().is_some_and(|release| release.starts_with(|c: char| c.is_ascii_digit())));
     }
 
     #[test]

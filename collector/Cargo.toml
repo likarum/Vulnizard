@@ -4,7 +4,7 @@
 [package]
 name = "vulnizard-collector"
 # The same number as the server (a test says so)
-version = "0.3.11-staging.6"
+version = "0.3.11-staging.7"
 edition = "2021"
 description = "Collects the names and versions of what is installed on a machine, for Vulnizard"
 license = "MIT"
@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 glob = "0.3.4"
 hex = "0.4.3"
+libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 ring = "0.17"

@@ -79,7 +79,12 @@ openssh = "openbsd"
 
 The `dpkg` collector reads `/var/lib/dpkg/status`, which anyone may read: it runs no program and
 needs no privilege. It reports the *source* package and its version, as advisories are published —
-also for a binary package that has its own numbering. `listening` runs `ss` and only sees the
+also for a binary package that has its own numbering. Of what the kernel sources build, only the
+kernel counts, and only the one that runs (as `uname -r` names it) when it is an installed
+package: headers and tools left from an earlier release are no kernel, and a newer kernel
+installed but not booted protects nothing. It is reported under the source the advisories name
+(`linux`, `linux-hwe-6.8`…), not under the signed source that wraps it. In a container, whose
+kernel is the host's, no kernel is reported unless an image is installed in it. `listening` runs `ss` and only sees the
 programs of other users with privileges the packaged service does not have: leave it out there, the
 well-known services are recognised by their name on the server.
 
