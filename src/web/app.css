@@ -757,6 +757,7 @@ table.list th.tick, table.list td.tick { width: 32px; text-align: center; }
 table.waiting th:nth-child(3) { width: 32%; }
 table.waiting th:nth-child(4), table.waiting th:nth-child(6) { width: 11%; }
 table.waiting th.act { width: 84px; }
+table.waiting .replaces { margin-top: 4px; color: var(--danger, #c0392b); font-size: 0.85em; white-space: normal; }
 /* The button that makes something, among those that only show or copy it */
 main :is(.card, .row) button.icon.make, .secret button.make { color: var(--accent); border-color: var(--accent); }
 main :is(.card, .row) button.icon.make:hover, .secret button.make:hover { background: var(--accent); color: var(--on-accent, #fff); }

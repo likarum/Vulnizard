@@ -12,6 +12,8 @@ before 1.0, a minor version may change behaviour.
   upgrade, marked beta. Nothing is collected until an owner or editor creates a source or an
   enrollment token. To keep it closed, set `[inventory] enabled = false`. The inventory sources
   now carry the beta mark, as the machines do (`inventory` in `database_status` and `/api/beta`).
+- **Schema v48**: a machine may wait to take the place of an approved one (one column, two
+  indexes). Immediate.
 - **Schema v47**: a source keeps a component per version of a name (the table of components is
   built again). Immediate.
 - **Schema v46**: an index on what reports an application. Immediate.
@@ -30,6 +32,17 @@ before 1.0, a minor version may change behaviour.
 
 ### Added
 
+- **A machine whose key was lost takes its place back** (#174). A machine that enrolls under the
+  name of an approved one, with another key, is no longer refused: it waits, marked as asking to
+  replace that key, and changes nothing until someone approves it. Approving revokes the key it
+  replaces and keeps the inventory source, its project and what was decided there. One at a time;
+  the name of a machine that still waits stays refused. MCP: `replaces_key` in `list_machines`.
+  A machine approved after a revocation takes over the source the revoked one left in the
+  project, where the approval failed on a source of the same name.
+- **The collector package keeps the key of the machine when it is purged** (#174), so that
+  `apt purge '~o'` does not cost an enrollment: installed again, the package delivers as before.
+  To forget a machine, remove `/var/lib/vulnizard-collector` and revoke it.
+- **The service of a machine that is not enrolled is skipped**, where it failed (#174).
 - **An instance says what build it runs.** `--version`, the footer and the MCP tool
   `database_status` (`commit`, `channel`) give the commit the binary was built from; the Nix flake
   passes it by itself, a Docker build takes `--build-arg VULNIZARD_COMMIT=…`. The branch `staging`

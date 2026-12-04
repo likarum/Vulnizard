@@ -23,6 +23,15 @@ if [ "$1" = configure ]; then
     fi
     if [ ! -e /var/lib/vulnizard-collector/machine.json ]; then
         echo "vulnizard-collector: enroll this machine with: vulnizard-collector-enroll https://<your Vulnizard>"
+        echo "vulnizard-collector: nothing is delivered until then."
+    elif [ -e /var/lib/vulnizard-collector/.delivering ]; then
+        # Removed then installed again, with its identity kept: it delivers as before
+        rm -f /var/lib/vulnizard-collector/.delivering
+        if [ -d /run/systemd/system ]; then
+            systemctl enable --now vulnizard-collector.timer vulnizard-collector.path >/dev/null 2>&1 || true
+            systemctl start --no-block vulnizard-collector.service >/dev/null 2>&1 || true
+        fi
+        echo "vulnizard-collector: this machine is already enrolled, its deliveries are on again."
     fi
     # Said once, at the first installation, where nothing removes what is no longer needed:
     # packages left from earlier releases are reported, and judged, as long as they are installed

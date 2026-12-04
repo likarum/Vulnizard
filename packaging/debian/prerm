@@ -1,5 +1,9 @@
 #!/bin/sh
 set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # Remembers that deliveries were on, for the package installed again
+    if systemctl is-enabled --quiet vulnizard-collector.timer 2>/dev/null && [ -e /var/lib/vulnizard-collector/machine.json ]; then
+        touch /var/lib/vulnizard-collector/.delivering 2>/dev/null || true
+    fi
     systemctl disable --now vulnizard-collector.timer vulnizard-collector.path >/dev/null 2>&1 || true
 fi

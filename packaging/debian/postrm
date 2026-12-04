@@ -3,7 +3,12 @@ set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
-if [ "$1" = purge ]; then
-    # The key of the machine goes with it: revoke the machine in Vulnizard
+if [ "$1" = purge ] && [ -e /var/lib/vulnizard-collector/machine.json ]; then
+    # The identity of the machine is not a configuration file: it stays, so that the package
+    # installed again delivers as the same machine. A purge of leftover packages (apt purge '~o')
+    # would otherwise cost an enrollment and an approval.
+    echo "vulnizard-collector: the key of this machine is kept in /var/lib/vulnizard-collector."
+    echo "To forget this machine: rm -r /var/lib/vulnizard-collector, and revoke it in Vulnizard."
+elif [ "$1" = purge ]; then
     rm -rf /var/lib/vulnizard-collector
 fi

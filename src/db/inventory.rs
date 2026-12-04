@@ -1006,6 +1006,7 @@ mod tests {
         db.conn().execute("INSERT INTO inventory_components (source_id, name, version, state) VALUES (?1, 'widget', '1.0', 'ignored')", params![source.id]).unwrap();
         db.migrate_components_per_version().unwrap();
         db.migrate_components_per_version().unwrap();
+        db.migrate_machine_replacements().unwrap();
         let kept = db.list_candidates(project).unwrap();
         assert_eq!((kept.len(), kept[0].name.as_str(), kept[0].state.as_str()), (1, "widget", "ignored"));
         // A second version of the name is now accepted, the same one twice is not

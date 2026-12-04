@@ -405,7 +405,7 @@ fn write_tool_definitions() -> Vec<Value> {
         ),
         write_tool(
             "approve_machine",
-            "Approve a machine that waits (see list_machines) into a project of its organization: it then delivers its inventory there. The fingerprint is the one the machine printed when it enrolled (`vulnizard-collector fingerprint`), as the person who has access to the machine read it: it must be the one Vulnizard holds, or nothing is approved. Needs the permission to manage machines.",
+            "Approve a machine that waits (see list_machines) into a project of its organization: it then delivers its inventory there. The fingerprint is the one the machine printed when it enrolled (`vulnizard-collector fingerprint`), as the person who has access to the machine read it: it must be the one Vulnizard holds, or nothing is approved. A machine listed with `replaces_key` asks to take the place of the approved machine of the same name: approve it only when the key of that machine was lost, since approving revokes that key and keeps its inventory and its project. Needs the permission to manage machines.",
             json!({
                 "org": org,
                 "machine": { "type": "string", "description": "Name of the machine" },
@@ -888,6 +888,7 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                         "machine": m.name, "state": if m.state == "pending" { "waiting" } else { m.state.as_str() }, "fingerprint": m.fingerprint,
                         "project": m.project, "asked_project": m.proposed_project.map(|(_, name)| name), "release": m.release, "collector": m.collector_version, "enrolled_from": m.enrolled_from,
                         "enrolled": m.enrolled_at, "last_delivery": m.last_seen_at, "decided_by": m.decided_by,
+                        "replaces_key": m.replaces,
                     })
                 })
                 .collect();
@@ -900,7 +901,10 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             let machine = db
                 .list_machines(org_id)?
                 .into_iter()
-                .find(|m| m.name == wanted && m.state != "revoked")
+                .filter(|m| m.name == wanted && m.state != "revoked")
+                // Two machines may hold a name: the approved one, and one that waits to take its place.
+                // Revoking is for the approved one, approving and refusing for the one that waits
+                .max_by_key(|m| (m.state == "pending") != (name == "revoke_machine"))
                 .ok_or_else(|| anyhow!("no machine '{wanted}' waits or is approved in '{org}' (see list_machines)"))?;
             match name {
                 "approve_machine" => {
@@ -908,7 +912,11 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
                     if req_str(args, "fingerprint")? != machine.fingerprint {
                         return Err(anyhow!("the fingerprint is not the one of '{wanted}': nothing was approved"));
                     }
-                    let project = req_str(args, "project")?;
+                    // A machine that takes the place of another keeps its project
+                    let project = match (&machine.replaces, &machine.proposed_project) {
+                        (Some(_), Some((_, held))) => held.as_str(),
+                        _ => req_str(args, "project")?,
+                    };
                     let project_id = db.find_project(&org, project)?.ok_or_else(|| anyhow!("project '{org}/{project}' not found (see list_projects)"))?;
                     let group = opt_str(args, "group").unwrap_or("");
                     if group.chars().count() > 64 || group.chars().any(char::is_control) {

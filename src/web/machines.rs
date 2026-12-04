@@ -468,7 +468,14 @@ fn waiting_table(rights: &Rights, waiting: &[&Machine], selected: Option<i64>, b
                         tr {
                             td.tick { input type="checkbox" name="ids" value=(m.id) aria-label={ "Tick " (m.name) }; }
                             td { strong { (m.name) } " " span.muted { "· " (m.org) } }
-                            td { (fingerprint(m)) }
+                            td {
+                                (fingerprint(m))
+                                @if let Some(old) = &m.replaces {
+                                    div.replaces title="Approve it only if the key of this machine was lost (package purged, machine reinstalled). Approving revokes the key it replaces and keeps its inventory." {
+                                        "Asks to replace the approved machine of this name, key " code { (old) }
+                                    }
+                                }
+                            }
                             td { (or_dash(&m.release)) }
                             td { (or_dash(&m.enrolled_from)) }
                             td { span title={ (m.enrolled_at) " UTC" } { (views::time_ago(&m.enrolled_at)) } }
@@ -650,6 +657,8 @@ pub struct ApproveForm {
 /// its token asked when the form names none
 fn approve_one(db: &Database, rights: &Rights, machine: &Machine, project: &str, group: &str, monitor: bool, actor: &Actor) -> Result<(), AppError> {
     let project_id: i64 = match (project.trim(), &machine.proposed_project) {
+        // A machine that takes the place of another keeps its project
+        (_, Some((held, _))) if machine.replaces.is_some() => *held,
         ("", Some((asked, _))) => *asked,
         ("", None) => return Err(AppError::Bad(format!("Choose a project for {}: its token asked none.", machine.name))),
         (named, _) => named.parse().map_err(|_| AppError::Bad("Choose a project.".into()))?,

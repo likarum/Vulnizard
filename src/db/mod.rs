@@ -275,7 +275,7 @@ fn elapsed(since: std::time::Instant) -> String {
 
 /// The version of the schema this build brings a database to
 #[cfg(test)]
-pub const SCHEMA_VERSION: i64 = 47;
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// One step of a schema upgrade, timed: when it is left with the version
 /// reached, the log says so and how long it took. A step that fails says
@@ -913,6 +913,12 @@ impl Database {
             self.migrate_components_per_version()?;
         }
 
+        if schema_version < 48 {
+            tracing::info!("Upgrading database schema to v48 (a machine may take the place of one whose key was lost)");
+            let _step = UpgradeStep::begin(self, 48);
+            self.migrate_machine_replacements()?;
+        }
+
         // The normalized table is filled once, from the products the CVEs
         // already name. Both questions stop at the first row: counting the two
         // tables took several seconds at every start, with the service not
@@ -1080,6 +1086,7 @@ impl Database {
         self.migrate_kept_enrollment_tokens()?;
         self.migrate_components_by_application()?;
         self.migrate_components_per_version()?;
+        self.migrate_machine_replacements()?;
 
         tracing::info!("Database initialized successfully");
         Ok(())

@@ -28,6 +28,10 @@ The service runs as that user with no capability, a read-only system, no home, n
 the network as its only way out (`systemd-analyze security vulnizard-collector.service`). It
 reads `/var/lib/dpkg/status`, which anyone may read, and runs no program.
 
+Removing or purging the package keeps the key of the machine in `/var/lib/vulnizard-collector`:
+installed again, it delivers as the same machine. To forget the machine, remove that directory
+and revoke the machine in Vulnizard.
+
 ## Building the package
 
 ```bash

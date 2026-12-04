@@ -55,8 +55,16 @@ CREATE TABLE IF NOT EXISTS machines (
     decided_by TEXT,
     last_seen_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_machines_name ON machines(organization_id, name) WHERE state != 'revoked';
 CREATE INDEX IF NOT EXISTS idx_machines_source ON machines(source_id);
+"#;
+
+/// v48: a machine that asks under the name of an approved one, with another
+/// key, waits to take its place (`replaces`). The name stays unique among
+/// the machines that replace none, and a machine has one replacement at most.
+const REPLACEMENT_SCHEMA: &str = r#"
+DROP INDEX IF EXISTS idx_machines_name;
+CREATE UNIQUE INDEX idx_machines_name ON machines(organization_id, name) WHERE state != 'revoked' AND replaces IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_machines_replaces ON machines(replaces) WHERE replaces IS NOT NULL;
 "#;
 
 /// Machines an organization may have waiting at once: beyond it, enrollment
@@ -113,8 +121,12 @@ pub struct Machine {
     /// Project it delivers to, once approved
     pub project: Option<String>,
     pub project_id: Option<i64>,
-    /// Project its enrollment token named, proposed to who approves it
+    /// Project proposed to who approves it: the one of the machine it
+    /// replaces, else the one its enrollment token named
     pub proposed_project: Option<(i64, String)>,
+    /// Fingerprint of the approved machine of the same name whose place it
+    /// asks to take: approving it revokes that key
+    pub replaces: Option<String>,
 }
 
 /// What a machine says of itself when it enrolls
@@ -172,13 +184,16 @@ const MACHINE_SELECT: &str = "
     SELECT m.id, m.uid, m.organization_id, o.name, m.name, m.public_key, m.fingerprint,
            CASE WHEN m.state = 'approved' AND m.source_id IS NULL THEN 'pending' ELSE m.state END,
            m.release, m.collector_version, m.enrolled_from, m.enrolled_at, m.decided_at, m.decided_by, m.last_seen_at,
-           m.source_id, p.name, p.id, asked.id, asked.name
+           m.source_id, p.name, p.id, COALESCE(held.id, asked.id), COALESCE(held.name, asked.name), old.fingerprint
     FROM machines m
     JOIN organizations o ON o.id = m.organization_id
     LEFT JOIN inventory_sources s ON s.id = m.source_id
     LEFT JOIN projects p ON p.id = s.project_id
     LEFT JOIN enrollment_tokens t ON t.id = m.enrolled_with
-    LEFT JOIN projects asked ON asked.id = t.project_id AND asked.archived_at IS NULL";
+    LEFT JOIN projects asked ON asked.id = t.project_id AND asked.archived_at IS NULL
+    LEFT JOIN machines old ON old.id = m.replaces
+    LEFT JOIN inventory_sources held_by ON held_by.id = old.source_id
+    LEFT JOIN projects held ON held.id = held_by.project_id AND held.archived_at IS NULL";
 
 /// SQL: the machine `m` waits for someone to assign it
 const WAITING: &str = "(m.state = 'pending' OR (m.state = 'approved' AND m.source_id IS NULL))";
@@ -203,6 +218,7 @@ fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
         project: r.get(16)?,
         project_id: r.get(17)?,
         proposed_project: r.get::<_, Option<i64>>(18)?.zip(r.get::<_, Option<String>>(19)?),
+        replaces: r.get(20)?,
     })
 }
 
@@ -246,6 +262,20 @@ impl Database {
         })();
         self.conn().execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")?;
         result
+    }
+
+    /// v48: a machine may wait to take the place of an approved one of the
+    /// same name (its key was lost). Runs again without harm.
+    pub(super) fn migrate_machine_replacements(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        let there: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('machines') WHERE name = 'replaces')", [], |r| r.get(0))?;
+        if !there {
+            tx.execute_batch("ALTER TABLE machines ADD COLUMN replaces INTEGER REFERENCES machines(id) ON DELETE SET NULL;")?;
+        }
+        tx.execute_batch(REPLACEMENT_SCHEMA)?;
+        tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '48')", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// v45: an enrollment token is kept sealed, so that who manages the
@@ -447,21 +477,31 @@ impl Database {
             )?;
             return Ok(Err(EnrollRefusal::KeyKnown));
         }
-        let taken: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM machines WHERE organization_id = ?1 AND name = ?2 AND state != 'revoked')",
-            params![org_id, request.name],
-            |r| r.get(0),
-        )?;
-        if taken {
-            drop(tx);
-            self.log_security_event(
-                &actor,
-                None,
-                "machine_name_conflict",
-                Some(&format!("{org}: another key ({fingerprint}) asked for the name '{}' from {from}", request.name)),
-            )?;
-            return Ok(Err(EnrollRefusal::NameTaken));
-        }
+        // Who holds the name, and whether it can be replaced: an approved
+        // machine that nobody asks to replace yet. Nothing changes for it
+        // until someone approves the newcomer.
+        let holder: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT h.id, h.state = 'approved' AND NOT EXISTS(SELECT 1 FROM machines r WHERE r.replaces = h.id)
+                 FROM machines h WHERE h.organization_id = ?1 AND h.name = ?2 AND h.state != 'revoked' AND h.replaces IS NULL",
+                params![org_id, request.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let replaces = match holder {
+            None => None,
+            Some((id, true)) => Some(id),
+            Some((_, false)) => {
+                drop(tx);
+                self.log_security_event(
+                    &actor,
+                    None,
+                    "machine_name_conflict",
+                    Some(&format!("{org}: another key ({fingerprint}) asked for the name '{}' from {from}", request.name)),
+                )?;
+                return Ok(Err(EnrollRefusal::NameTaken));
+            }
+        };
         let waiting: i64 =
             tx.query_row(&format!("SELECT COUNT(*) FROM machines m WHERE m.organization_id = ?1 AND {WAITING}"), params![org_id], |r| r.get(0))?;
         if waiting >= MAX_PENDING_MACHINES {
@@ -470,8 +510,8 @@ impl Database {
         let (uid, _) = crate::auth::new_token();
         let uid = uid[..32].to_string();
         tx.execute(
-            "INSERT INTO machines (uid, organization_id, name, public_key, fingerprint, release, collector_version, enrolled_from, enrolled_with)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO machines (uid, organization_id, name, public_key, fingerprint, release, collector_version, enrolled_from, enrolled_with, replaces)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 uid,
                 org_id,
@@ -481,11 +521,21 @@ impl Database {
                 reported(request.release, 40),
                 reported(request.collector_version, 40),
                 reported(request.from, 64),
-                token_id
+                token_id,
+                replaces
             ],
         )?;
         tx.commit()?;
-        self.log_security_event(&actor, None, "machine_enrolled", Some(&format!("{org}: '{}' ({fingerprint}) from {from}, waiting for approval", request.name)))?;
+        if replaces.is_some() {
+            self.log_security_event(
+                &actor,
+                None,
+                "machine_name_conflict",
+                Some(&format!("{org}: another key ({fingerprint}) asked for the name '{}' from {from}: it waits to take the place of the approved machine", request.name)),
+            )?;
+        } else {
+            self.log_security_event(&actor, None, "machine_enrolled", Some(&format!("{org}: '{}' ({fingerprint}) from {from}, waiting for approval", request.name)))?;
+        }
         Ok(Ok(Enrolled { uid, state: "pending".into(), fingerprint, org_id, org, new: true }))
     }
 
@@ -568,10 +618,61 @@ impl Database {
             bail!("The project is archived: it no longer receives inventories");
         }
         let tx = self.write_tx()?;
-        let source_id =
-            self.create_inventory_source(project_id, &machine.name, group, "push", &serde_json::json!({ "auto_monitor": auto_monitor, "machine": true }), None)?;
+        // The machine whose place it takes: its key is revoked, and the
+        // inventory source it fed, with what was decided there, goes on
+        let old: Option<(i64, String, Option<i64>, Option<String>)> = tx
+            .query_row(
+                "SELECT old.id, old.fingerprint, old.source_id, p.name FROM machines m JOIN machines old ON old.id = m.replaces
+                 LEFT JOIN inventory_sources s ON s.id = old.source_id LEFT JOIN projects p ON p.id = s.project_id
+                 WHERE m.id = ?1 AND old.state = 'approved'",
+                params![machine_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((old_id, old_fingerprint, old_source, old_project)) = old {
+            tx.execute(
+                "UPDATE machines SET state = 'revoked', source_id = NULL, decided_at = datetime('now'), decided_by = ?2 WHERE id = ?1",
+                params![old_id, actor.name],
+            )?;
+            let (source_id, project) = match (old_source, old_project) {
+                (Some(source_id), Some(project)) => (source_id, project),
+                _ => (
+                    self.create_inventory_source(project_id, &machine.name, group, "push", &serde_json::json!({ "auto_monitor": auto_monitor, "machine": true }), None)?,
+                    project,
+                ),
+            };
+            tx.execute(
+                "UPDATE machines SET state = 'approved', replaces = NULL, source_id = ?2, decided_at = datetime('now'), decided_by = ?3 WHERE id = ?1",
+                params![machine_id, source_id, actor.name],
+            )?;
+            tx.commit()?;
+            return self.log_security_event(
+                actor,
+                None,
+                "machine_approved",
+                Some(&format!(
+                    "{}: '{}' ({}) takes the place of the key {old_fingerprint}, revoked, and delivers to the project {project}",
+                    machine.org, machine.name, machine.fingerprint
+                )),
+            );
+        }
+        // The source a revoked machine of this name fed in this project (a
+        // source without a token, that no machine feeds any more) goes on
+        // with what was decided there, instead of refusing the name
+        let left: Option<i64> = tx
+            .query_row(
+                "SELECT s.id FROM inventory_sources s WHERE s.project_id = ?1 AND s.name = ?2 AND s.kind = 'push' AND s.token_hash IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM machines m WHERE m.source_id = s.id)",
+                params![project_id, machine.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let source_id = match left {
+            Some(id) => id,
+            None => self.create_inventory_source(project_id, &machine.name, group, "push", &serde_json::json!({ "auto_monitor": auto_monitor, "machine": true }), None)?,
+        };
         tx.execute(
-            "UPDATE machines SET state = 'approved', source_id = ?2, decided_at = datetime('now'), decided_by = ?3 WHERE id = ?1",
+            "UPDATE machines SET state = 'approved', replaces = NULL, source_id = ?2, decided_at = datetime('now'), decided_by = ?3 WHERE id = ?1",
             params![machine_id, source_id, actor.name],
         )?;
         tx.commit()?;
@@ -603,10 +704,14 @@ impl Database {
         let Some(machine) = machine else {
             return Ok(false);
         };
-        self.conn().execute(
-            "UPDATE machines SET state = 'revoked', source_id = NULL, decided_at = datetime('now'), decided_by = ?2 WHERE id = ?1",
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE machines SET state = 'revoked', source_id = NULL, replaces = NULL, decided_at = datetime('now'), decided_by = ?2 WHERE id = ?1",
             params![machine_id, actor.name],
         )?;
+        // A machine that waited to take its place now waits for itself
+        tx.execute("UPDATE machines SET replaces = NULL WHERE replaces = ?1", params![machine_id])?;
+        tx.commit()?;
         self.log_security_event(actor, None, "machine_revoked", Some(&format!("{}: '{}' ({})", machine.org, machine.name, machine.fingerprint)))?;
         Ok(true)
     }
@@ -675,6 +780,7 @@ mod tests {
         // v47 too: the table is built again once
         db.migrate_components_per_version().unwrap();
         db.migrate_components_per_version().unwrap();
+        db.migrate_machine_replacements().unwrap();
         let kept: u8 = db.conn().query_row("SELECT permissions FROM custom_roles WHERE name = 'everything'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 127);
         assert!(!Role::from_bits(kept).unwrap().allows(Permission::ManageMachines));
@@ -744,5 +850,75 @@ mod tests {
         let id = db.list_machines(acme).unwrap()[0].id;
         assert!(db.accept_delivery(id, 5).unwrap() && !db.accept_delivery(id, 5).unwrap() && !db.accept_delivery(id, 4).unwrap());
         assert!(db.accept_delivery(id, 6).unwrap());
+    }
+
+    #[test]
+    fn a_machine_whose_key_was_lost_takes_its_place_back_once_approved() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let acme = db.create_org("acme", owner).unwrap();
+        let infra = db.create_org_project(acme, owner, "infra", None).unwrap();
+        let actor = Actor::user(owner, "owner");
+        let token = crate::auth::hash_token(&db.create_enrollment_token(acme, None, "fleet", 60, &actor).unwrap());
+        let ask = |name: &str, k: u8| {
+            let key = [k; proto::PUBLIC_KEY_BYTES];
+            db.enroll_machine(&token, &EnrollmentRequest { name, public_key: &key, release: None, collector_version: None, from: None }).unwrap()
+        };
+        let by_key = |k: u8| {
+            let key = proto::encode(&[k; proto::PUBLIC_KEY_BYTES]);
+            db.list_machines(acme).unwrap().into_iter().find(|m| m.public_key == key).unwrap()
+        };
+        ask("web01", 1).unwrap();
+        // While the first one waits, the name is refused to another key
+        assert_eq!(ask("web01", 2), Err(EnrollRefusal::NameTaken));
+        db.approve_machine(acme, by_key(1).id, infra, "web", true, &actor).unwrap();
+        let source = by_key(1).source_id.unwrap();
+
+        // Approved, another key under its name waits to take its place: nothing changes for the first
+        let asked = ask("web01", 2).unwrap();
+        assert!(asked.new && asked.state == "pending");
+        let waiting = by_key(2);
+        assert_eq!(waiting.replaces.as_deref(), Some(by_key(1).fingerprint.as_str()));
+        assert_eq!(waiting.proposed_project.as_ref().map(|(id, _)| *id), Some(infra));
+        assert!(by_key(1).state == "approved" && by_key(1).source_id == Some(source));
+        // One at a time, and the same key asking again gets what it has
+        assert_eq!(ask("web01", 3), Err(EnrollRefusal::NameTaken));
+        assert!(!ask("web01", 2).unwrap().new);
+
+        // Refused, it leaves no trace and another may ask
+        assert!(db.refuse_machine(acme, waiting.id, &actor).unwrap());
+        assert!(by_key(1).state == "approved");
+        ask("web01", 3).unwrap();
+
+        // Approved, it takes the source and the project; the key it replaces is revoked
+        db.approve_machine(acme, by_key(3).id, infra, "", true, &actor).unwrap();
+        let new = by_key(3);
+        assert!(new.state == "approved" && new.source_id == Some(source) && new.replaces.is_none());
+        assert!(by_key(1).state == "revoked" && by_key(1).source_id.is_none());
+        let sources: i64 = db.conn().query_row("SELECT COUNT(*) FROM inventory_sources", [], |r| r.get(0)).unwrap();
+        assert_eq!(sources, 1);
+        let said: String = db.conn().query_row("SELECT detail FROM security_events WHERE event = 'machine_approved' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(said.contains("takes the place of the key"), "{said}");
+
+        // Revoking the one that is replaced frees the one that waits: it is approved as a new machine
+        ask("web01", 4).unwrap();
+        assert!(db.revoke_machine(acme, new.id, &actor).unwrap());
+        assert!(by_key(4).replaces.is_none() && by_key(4).state == "pending");
+        db.approve_machine(acme, by_key(4).id, infra, "", true, &actor).unwrap();
+        // The source the revoked one left in the project goes on
+        assert_eq!(by_key(4).source_id, Some(source));
+    }
+
+    #[test]
+    fn version_48_runs_again_and_keeps_names_unique() {
+        let db = Database::open_in_memory().unwrap();
+        db.migrate_machine_replacements().unwrap();
+        db.migrate_machine_replacements().unwrap();
+        assert_eq!(db.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
+        let owner = db.create_account("owner", None, "h", false).unwrap();
+        let acme = db.create_org("acme", owner).unwrap();
+        let insert = |key: &str| db.conn().execute("INSERT INTO machines (uid, organization_id, name, public_key, fingerprint) VALUES (?1, ?2, 'web01', ?1, 'f')", params![key, acme]);
+        insert("a").unwrap();
+        assert!(insert("b").is_err());
     }
 }

@@ -5,6 +5,8 @@
 Description=Vulnizard collector (delivers the list of installed packages)
 Documentation=https://github.com/likarum/Vulnizard/wiki/Machines
 After=network-online.target
+# A machine that is not enrolled has nothing to deliver: the unit is skipped, it does not fail
+ConditionPathExists=/var/lib/vulnizard-collector/machine.json
 Wants=network-online.target
 
 [Service]
