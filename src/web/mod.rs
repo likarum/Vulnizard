@@ -5040,17 +5040,20 @@ mod tests {
         let by_cve = app.get("/product/acme/infra?view=vulnerabilities", Some(&owner)).await.body;
         assert!(by_cve.contains("<a class=\"active\" href=\"/product/acme/infra?view=vulnerabilities&amp;by=cve\">By CVE</a>"), "{by_cve}");
         let grouped = app.get("/product/acme/infra?view=vulnerabilities&by=app", Some(&owner)).await.body;
-        assert!(grouped.contains("<table class=\"list fit byapp\">") && !grouped.contains("CVE-2024-4343</a>"), "{grouped}");
+        assert!(grouped.contains("<table class=\"list fit byapp\">"), "{grouped}");
         let cves = "/product/acme/infra?view=vulnerabilities&amp;app=widget&amp;by=cve";
         assert!(grouped.contains(&format!("<a href=\"{cves}\" title=\"The CVEs of this application\">widget</a> <span class=\"muted\">1.0</span>")), "{grouped}");
-        assert!(grouped.contains(&format!("<td class=\"num\"><a href=\"{cves}\">2</a></td>")) && grouped.contains(">9.1 Critical<"), "{grouped}");
+        // The CVE with the highest score, and how many others
+        assert!(grouped.contains("<td class=\"cve\"><a href=\"/cve/CVE%2D2024%2D4343\">CVE-2024-4343</a></td>") && grouped.contains(">9.1 Critical<"), "{grouped}");
+        assert!(grouped.contains(&format!("<td class=\"num\"><a href=\"{cves}\" title=\"Every CVE of this application\">+1</a></td>")) && !grouped.contains("CVE-2024-4344"), "{grouped}");
         assert!(grouped.contains("<span class=\"tag late\" title=\"Past their remediation deadline\">1</span>"), "{grouped}");
         assert!(grouped.contains("2 entries to review on 1 application"), "{grouped}");
         let opened = app.get("/product/acme/infra?view=vulnerabilities&app=widget&by=cve", Some(&owner)).await.body;
         assert!(opened.contains("CVE-2024-4343</a>") && opened.contains("CVE-2024-4344</a>"));
         // Only what is late, by application too; nothing of the decided list
         let late_apps = app.get("/product?view=vulnerabilities&show=overdue&by=app", Some(&owner)).await.body;
-        assert!(late_apps.contains("<td class=\"num\"><a href=\"/product/acme/infra?view=vulnerabilities&amp;app=widget&amp;show=overdue&amp;by=cve\">1</a></td>"), "{late_apps}");
+        assert!(late_apps.contains("<a href=\"/product/acme/infra?view=vulnerabilities&amp;app=widget&amp;show=overdue&amp;by=cve\" title=\"The CVEs of this application\">widget</a>"), "{late_apps}");
+        assert!(late_apps.contains("CVE-2024-4343</a>") && !late_apps.contains("title=\"Every CVE of this application\""), "one overdue CVE: no other to count");
         assert!(late_apps.contains("<td class=\"project\">"), "the project is named for all projects");
         assert!(app.get("/product/acme/infra?view=vulnerabilities&show=handled&by=app", Some(&owner)).await.body.contains("<table class=\"list fit decided\">"));
         // Somebody else's projects are not theirs to list

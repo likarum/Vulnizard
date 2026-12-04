@@ -37,8 +37,8 @@ database behind the three-line button, which unrolls them as a menu over the pag
     severity, in time or overdue, average time to resolve, resolutions of the period
   - *Vulnerabilities*: CVEs affecting the deployed versions. Those still to review are listed
     first (the default filter), the most severe at the top; the other filters list those overdue
-    and those already decided. *By application* gives one line per application instead — its
-    CVEs counted, the worst score, the known exploited and the overdue ones — and is the default
+    and those already decided. *By application* gives one line per application instead — the
+    CVE with the highest score, how many others, the known exploited and the overdue ones — and is the default
     above a hundred entries; the name of an application opens its CVEs. The decisions are icons, named by their tooltip:
     **Close** once fixed, **accept the risk** with a justification, or mark **not applicable**.
     *Close* is offered for applications added by hand only: one reported by a collector closes

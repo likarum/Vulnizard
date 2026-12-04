@@ -1054,7 +1054,10 @@ struct AppGroup {
     group: String,
     machines: Vec<String>,
     cves: usize,
+    /// The CVE with the highest score (a known exploited one first at the same score), and that score
+    worst_cve: String,
     worst: Option<f64>,
+    worst_kev: bool,
     kev: usize,
     late: usize,
 }
@@ -1076,7 +1079,9 @@ fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
                 group: item.group.clone(),
                 machines: item.machines.clone(),
                 cves: 0,
-                worst: None,
+                worst_cve: item.cve_id.clone(),
+                worst: item.cvss,
+                worst_kev: item.kev,
                 kev: 0,
                 late: 0,
             });
@@ -1086,10 +1091,10 @@ fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
         group.cves += 1;
         group.kev += usize::from(item.kev);
         group.late += usize::from(item.deadline.is_some_and(|d| d.is_overdue()));
-        group.worst = match (group.worst, item.cvss) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let (held, this) = (group.worst.unwrap_or(-1.0), item.cvss.unwrap_or(-1.0));
+        if this > held || (this == held && item.kev && !group.worst_kev) {
+            (group.worst_cve, group.worst, group.worst_kev) = (item.cve_id.clone(), item.cvss, item.kev);
+        }
     }
     groups.sort_by(|a, b| {
         (b.kev > 0).cmp(&(a.kev > 0))
@@ -1136,13 +1141,13 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
         }
         (listing.filter_box("Filter: application, version, machine, project…", groups.len(), total))
         table.list.fit.byapp {
-            (views::columns(if show_machine { "- machine project num cvss fig num" } else { "- project num cvss fig num" }, scope.all()))
+            (views::columns(if show_machine { "- machine project cve cvss num fig num" } else { "- project cve cvss num fig num" }, scope.all()))
             thead {
                 tr {
                     (listing.th("app", "Application"))
                     @if show_machine { (listing.th("machine", "Machine")) }
                     @if scope.all() { (listing.th("project", "Project")) }
-                    (listing.th("cves", "CVEs")) (listing.th("cvss", "Worst")) (listing.th("kev", "KEV")) (listing.th("late", "Overdue"))
+                    th { "Worst CVE" } (listing.th("cvss", "CVSS")) (listing.th("cves", "Others")) (listing.th("kev", "KEV")) (listing.th("late", "Overdue"))
                 }
             }
             tbody {
@@ -1153,20 +1158,27 @@ fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str,
                             a href=(cves) title="The CVEs of this application" { (g.name) } " " span.muted { (g.version.as_deref().unwrap_or("")) }
                             @if !g.group.is_empty() { " " span.tag title="Group of inventory sources its decisions hold for" { (g.group) } }
                         }
-                        @if show_machine { td.machine title=(g.machines.join(", ")) { (g.machines.join(", ")) } }
+                        @if show_machine {
+                            td.machine.nowrap title=(g.machines.join(", ")) {
+                                @if let Some(first) = g.machines.first() { (first) }
+                                @if g.machines.len() > 1 { " " span.muted { "+" (g.machines.len() - 1) } }
+                            }
+                        }
                         @if scope.all() { td.project { a href=(product_url(Some((&g.org, &g.project)), "vulnerabilities")) title=(g.project) { (g.project) } } }
-                        td.num { a href=(cves) { (g.cves) } }
+                        td.cve { a href={ "/cve/" (enc(&g.worst_cve)) } { (g.worst_cve) } }
                         td.nowrap.cvss { (views::cvss_badge(g.worst)) }
+                        td.num { @if g.cves > 1 { a href=(cves) title="Every CVE of this application" { "+" (g.cves - 1) } } }
                         td.num { @if g.kev > 0 { span.tag.kev title="Known to be exploited" { (g.kev) } } }
                         td.num { @if g.late > 0 { span.tag.late title="Past their remediation deadline" { (g.late) } } }
                     }
                 }
-                @if groups.is_empty() { tr { td colspan=(5 + usize::from(scope.all()) + usize::from(show_machine)) .muted { "Nothing to review." } } }
+                @if groups.is_empty() { tr { td colspan=(6 + usize::from(scope.all()) + usize::from(show_machine)) .muted { "Nothing to review." } } }
             }
         }
         p.muted {
             (entries) " " (if entries == 1 { "entry" } else { "entries" }) " to review on " (total) " " (if total == 1 { "application" } else { "applications" })
-            ": an upgrade closes the entries of an application together. Decisions are taken on its CVEs, opened by its name."
+            ": each line gives the CVE with the highest score and how many others there are. An upgrade closes the entries of an "
+            "application together; decisions are taken on its CVEs, opened by its name."
         }
     }
 }

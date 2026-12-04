@@ -88,8 +88,8 @@ before 1.0, a minor version may change behaviour.
   different versions already were. A version that appears beside another is monitored or
   ignored as its name already is. Machines must run the collector of this version.
 - **Vulnerabilities by application**: the list to review (and the overdue one) can be read by
-  application — one line each with its CVEs counted, the worst score, the known exploited and the
-  overdue ones, the ones that matter most first — and is by itself above a hundred entries: an
+  application — one line each with the CVE of the highest score, how many others there are, the
+  known exploited and the overdue ones, the ones that matter most first — and is by itself above a hundred entries: an
   upgrade closes the entries of a package together. The name opens its CVEs, where decisions are
   taken; *By CVE* gives the list as it was (`by=app`, `by=cve`).
 - **The package of the collector says how old packages are removed**: at its first installation,
