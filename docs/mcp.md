@@ -86,7 +86,8 @@ The target of a destination (address, URL, topic) is never returned.
 
 Write tools (off by default: *Admin → MCP* for HTTP, `--allow-write` for stdio): `create_project`,
 `subscribe`, `unsubscribe`, `add_application`, `update_application_version`, `choose_components`
-(monitor or ignore discovered components), `request_sync` (administrators, HTTP only) and
+(monitor or ignore discovered components), `delete_inventory_source` (by its name; what only it
+reported stops being tracked, and a machine that fed it waits for approval again), `request_sync` (administrators, HTTP only) and
 `set_cve_status` (close, accept a risk with a justification, mark not applicable; `until` gives
 the last day an acceptance holds, after which the entry goes back to review). Decisions made
 through MCP are recorded in the audit history under the user's name. The entries of

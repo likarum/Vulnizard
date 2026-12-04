@@ -6391,7 +6391,7 @@ mod tests {
     /// Overview: allowed (`CONFINED_ROUTES`, `CONFINED_API`, `mcp::CONFINED_TOOLS`)
     /// or refused, which is what happens to anything not listed there
     const CLASSIFIED_ROUTES: usize = 149;
-    const CLASSIFIED_TOOLS: usize = 30;
+    const CLASSIFIED_TOOLS: usize = 31;
 
     /// A route with its parameters filled: the project the executive holds, and 1 for the rest
     fn filled(route: &str) -> String {

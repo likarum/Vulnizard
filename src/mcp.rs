@@ -50,7 +50,7 @@ pub struct Mcp<'a> {
 }
 
 /// Tools of the inventory, closed while the feature is not enabled
-const INVENTORY_TOOLS: [&str; 6] = ["list_inventory", "choose_components", "list_machines", "approve_machine", "refuse_machine", "revoke_machine"];
+const INVENTORY_TOOLS: [&str; 7] = ["list_inventory", "choose_components", "delete_inventory_source", "list_machines", "approve_machine", "refuse_machine", "revoke_machine"];
 
 /// A project the caller may act on, with the caller's role in it
 struct Target {
@@ -339,8 +339,8 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 /// Write tools that remove something or decide on a CVE: a client asks the
 /// person before calling them, where it may call the others by itself
-const DESTRUCTIVE_TOOLS: [&str; 6] =
-    ["set_cve_status", "unsubscribe", "choose_components", "update_application_version", "refuse_machine", "revoke_machine"];
+const DESTRUCTIVE_TOOLS: [&str; 7] =
+    ["set_cve_status", "unsubscribe", "choose_components", "delete_inventory_source", "update_application_version", "refuse_machine", "revoke_machine"];
 
 fn write_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     let mut t = tool(name, description, properties, required);
@@ -396,6 +396,12 @@ fn write_tool_definitions() -> Vec<Value> {
                 "action": { "type": "string", "enum": ["monitor", "ignore"] },
             }),
             &["project", "names", "action"],
+        ),
+        write_tool(
+            "delete_inventory_source",
+            "Delete an inventory source of a project (see list_inventory), by its name. What only this source reported stops being tracked (the history of its CVEs is kept); what other sources of its group still report stays. A machine that fed it goes back to waiting for approval. Needs the permission to manage the project.",
+            json!({ "org": org, "project": project, "source": { "type": "string", "description": "Name of the source, as list_inventory gives it" } }),
+            &["project", "source"],
         ),
         write_tool(
             "approve_machine",
@@ -958,6 +964,22 @@ fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
             };
             json!({ "changed": done, "unknown": unknown })
         }
+        "delete_inventory_source" => {
+            let target = self.target(args)?;
+            self.need(&target, Permission::ManageProjects)?;
+            let wanted = req_str(args, "source")?;
+            let mut named: Vec<_> = db.list_inventory_sources(target.id)?.into_iter().filter(|s| s.name == wanted).collect();
+            let source = match named.len() {
+                0 => return Err(anyhow!("no inventory source '{wanted}' in this project (see list_inventory)")),
+                1 => named.remove(0),
+                // A name is not an identity here: deleting the wrong one is not undone
+                _ => return Err(anyhow!("several inventory sources are named '{wanted}' in this project: delete it in the web interface")),
+            };
+            if !db.delete_inventory_source(target.id, source.id, &self.actor())? {
+                return Err(anyhow!("no inventory source '{wanted}' in this project (see list_inventory)"));
+            }
+            json!({ "deleted": source.name, "components": source.components })
+        }
         "request_sync" => {
             if !self.sees_internals() {
                 return Err(anyhow!("only instance administrators can start a synchronization"));
@@ -1315,7 +1337,7 @@ mod tests {
         let db = db();
         let list = call(&db, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 31);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(!t["description"].as_str().unwrap().is_empty());
@@ -1412,6 +1434,15 @@ mod tests {
         assert_eq!(owner_mcp.call_tool("refuse_machine", &json!({ "org": "acme", "machine": "db01" })).unwrap()["refused"], "db01");
         assert_eq!(owner_mcp.call_tool("revoke_machine", &json!({ "org": "acme", "machine": "web01" })).unwrap()["revoked"], "web01");
         assert!(owner_mcp.call_tool("revoke_machine", &json!({ "org": "acme", "machine": "web01" })).is_err());
+        // What the machine reported stays until its inventory source is deleted: by who manages the project, by its name
+        let source = db.list_inventory_sources(project).unwrap()[0].name.clone();
+        let delete = |mcp: &Mcp, name: &str| mcp.call_tool("delete_inventory_source", &json!({ "org": "acme", "project": "infra", "source": name }));
+        assert!(delete(&as_user(reader, "reader", true), &source).is_err());
+        assert!(delete(&owner_mcp, "no-such-source").unwrap_err().to_string().contains("see list_inventory"));
+        assert_eq!(db.list_inventory_sources(project).unwrap().len(), 1);
+        assert_eq!(delete(&owner_mcp, &source).unwrap()["deleted"], source);
+        assert!(db.list_inventory_sources(project).unwrap().is_empty());
+        assert!(delete(&owner_mcp, &source).is_err());
         let after = owner_mcp.call_tool("list_machines", &json!({ "org": "acme" })).unwrap();
         assert_eq!((after.as_array().unwrap().len(), after[0]["state"].as_str()), (1, Some("revoked")));
         // The decisions carry the name of who took them
@@ -1436,7 +1467,7 @@ mod tests {
                 "list_notifications", "get_security_log", "database_status",
                 // write
                 "create_project", "subscribe", "unsubscribe", "add_application",
-                "choose_components", "approve_machine", "refuse_machine", "revoke_machine", "request_sync", "set_cve_status",
+                "choose_components", "delete_inventory_source", "approve_machine", "refuse_machine", "revoke_machine", "request_sync", "set_cve_status",
                 "update_application_version",
             ]
         );
