@@ -40,6 +40,9 @@ pub struct ProductQuery {
     app: Option<String>,
     /// Vulnerabilities: only the CVEs of this severity (a key of `charts::SEVERITIES`)
     severity: Option<String>,
+    /// Vulnerabilities: `app` lists the applications with their CVEs counted,
+    /// `cve` every entry (default: by application once the list is long)
+    by: Option<String>,
     /// Machines: enrollment token just made, whose command is shown
     line: Option<String>,
     /// Machines: enrollment token just made, shown to be typed
@@ -919,14 +922,20 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
     let app = nonempty(&q.app);
     let severity = nonempty(&q.severity).and_then(|key| charts::SEVERITIES.iter().find(|(known, _, _)| *known == key));
     let narrowed = app.is_some() || severity.is_some();
-    // What is narrowed afterwards is read whole, so that nothing is cut before
-    let mut items = if overdue { scope.overdue(db, user)? } else { scope.triage(db, user, handled, if narrowed { -1 } else { 2000 })? };
+    // By application: asked for, or by itself once the list to review is long. Never for
+    // one application, nor for what is decided
+    let by = nonempty(&q.by);
+    let may_group = !handled && app.is_none() && by.as_deref() != Some("cve");
+    // What is narrowed or counted afterwards is read whole, so that nothing is cut before
+    let mut items = if overdue { scope.overdue(db, user)? } else { scope.triage(db, user, handled, if narrowed || may_group { -1 } else { 2000 })? };
     if let Some(app) = &app {
         items.retain(|i| i.app_name == *app);
     }
     if let Some((key, _, _)) = severity {
         items.retain(|i| BANDS[band(i.cvss)] == *key);
     }
+    let grouped = may_group && (by.as_deref() == Some("app") || items.len() > GROUP_FROM);
+    let groups = if grouped { by_application(&items) } else { Vec::new() };
     items.truncate(2000);
     // The narrowing stays when switching between the three lists
     let narrowing = format!(
@@ -935,6 +944,9 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
         severity.map(|(key, _, _)| format!("&severity={key}")).unwrap_or_default()
     );
     let shown = if overdue { "&show=overdue" } else if handled { "&show=handled" } else { "" };
+    if grouped {
+        return Ok(applications_to_review(scope, groups, shown, &narrowing, severity.map(|(_, label, _)| *label), overdue));
+    }
     let total = items.len();
     // Default order: the most severe first (#153; at the same score, the known exploited ones lead);
     // the most overdue first among the overdue
@@ -959,6 +971,12 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
                 @if app.is_some() && severity.is_some() { ", " }
                 @if let Some((_, label, _)) = severity { "the CVEs of severity " strong { (label) } }
                 " · " a href={ (base) (shown) } { "Show all" }
+            }
+        }
+        @if may_group {
+            div.chips.by {
+                a href={ (base) (shown) (narrowing) "&by=app" } { "By application" }
+                a.active href={ (base) (shown) (narrowing) "&by=cve" } { "By CVE" }
             }
         }
         (listing.filter_box("Filter: CVE, application, project, text…", items.len(), total))
@@ -1021,6 +1039,141 @@ fn vulnerabilities(db: &Database, user: &Account, scope: &Scope, q: &ProductQuer
             }
         }
     })
+}
+
+/// From how many entries the list to review is shown by application unless
+/// asked otherwise: an upgrade closes the entries of a package together
+const GROUP_FROM: usize = 100;
+
+/// An application with what is to review on it
+struct AppGroup {
+    org: String,
+    project: String,
+    name: String,
+    version: Option<String>,
+    group: String,
+    machines: Vec<String>,
+    cves: usize,
+    worst: Option<f64>,
+    kev: usize,
+    late: usize,
+}
+
+/// The entries, counted by application (one line per project, name, version
+/// and group), the ones that matter most first: known exploited, then the
+/// worst score, then the number of CVEs
+fn by_application(items: &[TriageItem]) -> Vec<AppGroup> {
+    let mut groups: Vec<AppGroup> = Vec::new();
+    let mut index: HashMap<(&str, &str, &str, Option<&str>, &str), usize> = HashMap::new();
+    for item in items {
+        let key = (item.org.as_str(), item.project.as_str(), item.app_name.as_str(), item.app_version.as_deref(), item.group.as_str());
+        let at = *index.entry(key).or_insert_with(|| {
+            groups.push(AppGroup {
+                org: item.org.clone(),
+                project: item.project.clone(),
+                name: item.app_name.clone(),
+                version: item.app_version.clone(),
+                group: item.group.clone(),
+                machines: item.machines.clone(),
+                cves: 0,
+                worst: None,
+                kev: 0,
+                late: 0,
+            });
+            groups.len() - 1
+        });
+        let group = &mut groups[at];
+        group.cves += 1;
+        group.kev += usize::from(item.kev);
+        group.late += usize::from(item.deadline.is_some_and(|d| d.is_overdue()));
+        group.worst = match (group.worst, item.cvss) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    groups.sort_by(|a, b| {
+        (b.kev > 0).cmp(&(a.kev > 0))
+            .then(b.worst.unwrap_or(-1.0).total_cmp(&a.worst.unwrap_or(-1.0)))
+            .then(b.cves.cmp(&a.cves))
+            .then(a.name.cmp(&b.name))
+    });
+    groups
+}
+
+/// The list to review by application: one line each, which opens its CVEs
+fn applications_to_review(scope: &Scope, mut groups: Vec<AppGroup>, shown: &str, narrowing: &str, severity: Option<&str>, overdue: bool) -> Markup {
+    let base = scope.url("vulnerabilities");
+    let (total, entries) = (groups.len(), groups.iter().map(|g| g.cves).sum::<usize>());
+    // No column chosen: the order above, the ones that matter most first
+    let listing = Listing::from_page("worst", true);
+    listing.apply(
+        &mut groups,
+        |g| format!("{} {} {} {} {}", g.name, g.version.as_deref().unwrap_or(""), g.group, g.project, g.machines.join(" ")),
+        |g, key| match key {
+            "app" => Some(SortKey::text(&g.name)),
+            "machine" => Some(SortKey::text(g.machines.join(" "))),
+            "project" => Some(SortKey::text(&g.project)),
+            "cves" => Some(SortKey::num(g.cves as f64)),
+            "cvss" => Some(SortKey::opt(g.worst)),
+            "kev" => Some(SortKey::num(g.kev as f64)),
+            "late" => Some(SortKey::num(g.late as f64)),
+            _ => None,
+        },
+    );
+    let show_machine = groups.iter().any(|g| !g.machines.is_empty());
+    html! {
+        div.chips {
+            a href={ (base) (narrowing) } class=[(!overdue).then_some("active")] { "To review" }
+            a href={ (base) "&show=overdue" (narrowing) } class=[overdue.then_some("active")] { "Overdue" }
+            a href={ (base) "&show=handled" (narrowing) } { "Decided (accepted, closed, not applicable)" }
+        }
+        @if let Some(label) = severity {
+            p.narrowed { "Only the CVEs of severity " strong { (label) } " · " a href={ (base) (shown) } { "Show all" } }
+        }
+        div.chips.by {
+            a.active href={ (base) (shown) (narrowing) "&by=app" } { "By application" }
+            a href={ (base) (shown) (narrowing) "&by=cve" } { "By CVE" }
+        }
+        (listing.filter_box("Filter: application, version, machine, project…", groups.len(), total))
+        table.list.fit.byapp {
+            (views::columns(if show_machine { "- machine project num cvss fig num" } else { "- project num cvss fig num" }, scope.all()))
+            thead {
+                tr {
+                    (listing.th("app", "Application"))
+                    @if show_machine { (listing.th("machine", "Machine")) }
+                    @if scope.all() { (listing.th("project", "Project")) }
+                    (listing.th("cves", "CVEs")) (listing.th("cvss", "Worst")) (listing.th("kev", "KEV")) (listing.th("late", "Overdue"))
+                }
+            }
+            tbody {
+                @for g in &groups {
+                    @let cves = format!("{}&app={}{shown}{}&by=cve", product_url(Some((&g.org, &g.project)), "vulnerabilities"), enc(&g.name), severity_of(narrowing));
+                    tr {
+                        td.app {
+                            a href=(cves) title="The CVEs of this application" { (g.name) } " " span.muted { (g.version.as_deref().unwrap_or("")) }
+                            @if !g.group.is_empty() { " " span.tag title="Group of inventory sources its decisions hold for" { (g.group) } }
+                        }
+                        @if show_machine { td.machine title=(g.machines.join(", ")) { (g.machines.join(", ")) } }
+                        @if scope.all() { td.project { a href=(product_url(Some((&g.org, &g.project)), "vulnerabilities")) title=(g.project) { (g.project) } } }
+                        td.num { a href=(cves) { (g.cves) } }
+                        td.nowrap.cvss { (views::cvss_badge(g.worst)) }
+                        td.num { @if g.kev > 0 { span.tag.kev title="Known to be exploited" { (g.kev) } } }
+                        td.num { @if g.late > 0 { span.tag.late title="Past their remediation deadline" { (g.late) } } }
+                    }
+                }
+                @if groups.is_empty() { tr { td colspan=(5 + usize::from(scope.all()) + usize::from(show_machine)) .muted { "Nothing to review." } } }
+            }
+        }
+        p.muted {
+            (entries) " " (if entries == 1 { "entry" } else { "entries" }) " to review on " (total) " " (if total == 1 { "application" } else { "applications" })
+            ": an upgrade closes the entries of an application together. Decisions are taken on its CVEs, opened by its name."
+        }
+    }
+}
+
+/// The severity part of what narrows the list (`&severity=…`), kept in the links to one application
+fn severity_of(narrowing: &str) -> &str {
+    narrowing.find("&severity=").map_or("", |at| &narrowing[at..])
 }
 
 // ==========================================

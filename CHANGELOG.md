@@ -87,6 +87,14 @@ before 1.0, a minor version may change behaviour.
   component per version: each is a tracked application of its own, as two machines of a group at
   different versions already were. A version that appears beside another is monitored or
   ignored as its name already is. Machines must run the collector of this version.
+- **Vulnerabilities by application**: the list to review (and the overdue one) can be read by
+  application — one line each with its CVEs counted, the worst score, the known exploited and the
+  overdue ones, the ones that matter most first — and is by itself above a hundred entries: an
+  upgrade closes the entries of a package together. The name opens its CVEs, where decisions are
+  taken; *By CVE* gives the list as it was (`by=app`, `by=cve`).
+- **The package of the collector says how old packages are removed**: at its first installation,
+  where `unattended-upgrades` does not remove unused dependencies, it suggests the setting and
+  links to *Keeping a machine clean* in the inventory documentation.
 - **Buttons of the Machines view are icons** (make, copy, show, approve, refuse, revoke, remove),
   named in their title, and the mark *beta* carries the icon of a link that opens elsewhere.
 - **Enrollment tokens are read again and made for a project.** Where machines are managed, a

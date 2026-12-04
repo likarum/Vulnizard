@@ -201,6 +201,35 @@ project until its inventory source is deleted there. A machine that was reinstal
 may have been copied, is revoked, then enrolls again with `enroll --new-key`. Deleting the
 inventory source of a machine in its project sends the machine back to waiting.
 
+### Keeping a machine clean
+
+Everything installed is reported and judged, whether something still uses it or not: that cannot
+be read without privilege. A machine upgraded from release to release keeps what nothing removes —
+libraries whose package changed name with their ABI (`libssl1.1` beside `libssl3`), headers of
+kernels long gone. They no longer receive fixes, stay loadable, and each raises its own entries.
+Removing them is the fix; Debian and Ubuntu have what it takes, and none of it runs by itself for
+what earlier releases left:
+
+- **What nothing needs any more** — `apt autoremove --purge` removes the dependencies installed
+  automatically that nothing depends on, old kernels and their headers included.
+  `unattended-upgrades` does it at each run with, in a file of `/etc/apt/apt.conf.d/`:
+
+  ```
+  Unattended-Upgrade::Remove-Unused-Dependencies "true";
+  Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";   // the default
+  ```
+
+  The package of the collector suggests it at its first installation when it is not set.
+- **What no repository provides any more** — `apt list '~o'` lists the packages that are in no
+  configured repository: what earlier releases left, and what was installed from a file. The
+  release notes of Debian ask to purge them after each upgrade of release (`apt purge '~o'`).
+  Read the list first: **the collector itself is in it** when it was installed from its `.deb`,
+  and purging it erases the key of the machine.
+- **What is still held** — `apt rdepends --installed <package>` names what keeps an old package:
+  another leftover goes with it; a program still in use is to upgrade or replace first.
+
+At the next delivery, what was removed leaves the inventory and its entries close by themselves.
+
 A machine that delivered nothing for `[inventory] machine_silent_days` days (7 by default) is a
 defect of the instance, shown beside the name like the others.
 

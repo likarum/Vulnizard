@@ -5035,7 +5035,26 @@ mod tests {
             // The rule is said under the list, with the delays that apply
             assert!(page.contains("7 days for a critical CVE, 30 for high, 90 for medium, 180 for low") && page.contains("without a score follows the medium delay"), "{scope}");
         }
+        // By application: one line with its CVEs counted, the worst score and what is late, opening its CVEs.
+        // A short list stays by CVE unless asked
+        let by_cve = app.get("/product/acme/infra?view=vulnerabilities", Some(&owner)).await.body;
+        assert!(by_cve.contains("<a class=\"active\" href=\"/product/acme/infra?view=vulnerabilities&amp;by=cve\">By CVE</a>"), "{by_cve}");
+        let grouped = app.get("/product/acme/infra?view=vulnerabilities&by=app", Some(&owner)).await.body;
+        assert!(grouped.contains("<table class=\"list fit byapp\">") && !grouped.contains("CVE-2024-4343</a>"), "{grouped}");
+        let cves = "/product/acme/infra?view=vulnerabilities&amp;app=widget&amp;by=cve";
+        assert!(grouped.contains(&format!("<a href=\"{cves}\" title=\"The CVEs of this application\">widget</a> <span class=\"muted\">1.0</span>")), "{grouped}");
+        assert!(grouped.contains(&format!("<td class=\"num\"><a href=\"{cves}\">2</a></td>")) && grouped.contains(">9.1 Critical<"), "{grouped}");
+        assert!(grouped.contains("<span class=\"tag late\" title=\"Past their remediation deadline\">1</span>"), "{grouped}");
+        assert!(grouped.contains("2 entries to review on 1 application"), "{grouped}");
+        let opened = app.get("/product/acme/infra?view=vulnerabilities&app=widget&by=cve", Some(&owner)).await.body;
+        assert!(opened.contains("CVE-2024-4343</a>") && opened.contains("CVE-2024-4344</a>"));
+        // Only what is late, by application too; nothing of the decided list
+        let late_apps = app.get("/product?view=vulnerabilities&show=overdue&by=app", Some(&owner)).await.body;
+        assert!(late_apps.contains("<td class=\"num\"><a href=\"/product/acme/infra?view=vulnerabilities&amp;app=widget&amp;show=overdue&amp;by=cve\">1</a></td>"), "{late_apps}");
+        assert!(late_apps.contains("<td class=\"project\">"), "the project is named for all projects");
+        assert!(app.get("/product/acme/infra?view=vulnerabilities&show=handled&by=app", Some(&owner)).await.body.contains("<table class=\"list fit decided\">"));
         // Somebody else's projects are not theirs to list
+        assert!(!app.get("/product?view=vulnerabilities&show=overdue&by=app", Some(&stranger)).await.body.contains("widget"));
         assert!(!app.get("/product?view=vulnerabilities&show=overdue", Some(&stranger)).await.body.contains("CVE-2024-4343"));
         assert_eq!(app.get("/product/acme/infra?view=vulnerabilities&show=overdue", Some(&stranger)).await.status, StatusCode::NOT_FOUND);
 
