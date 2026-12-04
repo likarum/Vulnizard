@@ -761,7 +761,7 @@ table.waiting th.act { width: 84px; }
 main :is(.card, .row) button.icon.make, .secret button.make { color: var(--accent); border-color: var(--accent); }
 main :is(.card, .row) button.icon.make:hover, .secret button.make:hover { background: var(--accent); color: var(--on-accent, #fff); }
 .command { display: flex; align-items: flex-start; gap: 8px; }
-.command code.token { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.command code.token { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; min-height: 42px; }
 .command .secret { flex: none; }
 details.inline summary { cursor: pointer; list-style: none; }
 details.inline summary::-webkit-details-marker { display: none; }

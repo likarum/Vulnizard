@@ -390,7 +390,7 @@ fn enrollment_card(
             }
             div.command {
                 code.token {
-                    @if let Some(command) = &command { (command) } @else { span.muted { "The command to paste shows here." } }
+                    @if let Some(command) = &command { (command) }
                 }
                 span.secret {
                     input type="hidden" value=[&command];

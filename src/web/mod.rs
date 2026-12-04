@@ -7115,7 +7115,7 @@ mod tests {
         assert!(review.body.contains(&format!("vulnizard-collector-enroll {server}")));
         // The steps are folded until a token is made for them; the frames of the command and of the token are there, empty
         assert!(review.body.contains("<details class=\"steps\" id=\"steps\">"), "{}", review.body);
-        assert!(review.body.contains("The command to paste shows here.") && review.body.contains("placeholder=\"No token yet\""));
+        assert!(review.body.contains("<code class=\"token\"></code>") && review.body.contains("placeholder=\"No token yet\""));
         assert!(review.body.contains("title=\"Copy the command\" aria-label=\"Copy the command\" disabled"));
         // The table of what waits is there when nothing does
         assert!(review.body.contains("No machine is waiting.") && review.body.contains("action=\"/machines/decide\""));
